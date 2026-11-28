@@ -14,6 +14,7 @@ import { CODE_EVIDENCE_SUMMARY_VERSION, validateCodeEvidenceSummary } from "../s
 import { ACQUIRED_FACT_SELECTION_VERSION, createAcquiredFactSelectionUnit, validateAcquiredFactPackage } from "../src/intake/acquired-facts.js";
 import { DOCUMENT_EVIDENCE_SUMMARY_VERSION, validateDocumentEvidenceSummary } from "../src/intake/document-evidence.js";
 import { MEDIA_EVIDENCE_SUMMARY_VERSION, validateMediaEvidenceSummary } from "../src/intake/media-evidence.js";
+import { IMPLEMENTATION_GOVERNANCE_EVIDENCE_VERSION, validateImplementationGovernanceEvidence } from "../src/intake/implementation-governance-evidence.js";
 import { PROMPT_SCHEMA_EVIDENCE_VERSION, validatePromptSchemaEvidence } from "../src/intake/prompt-schema-evidence.js";
 import { SEMANTIC_INTAKE_EVIDENCE_VERSION, validateSemanticIntakeEvidence } from "../src/intake/semantic-intake-evidence.js";
 import { createTabularEvidenceUnit, TABULAR_EVIDENCE_SUMMARY_VERSION, validateTabularEvidenceSummary } from "../src/intake/tabular-evidence.js";
@@ -508,4 +509,92 @@ test("compliant refusal guardrails and anti-extraction prompt rules emit safegua
   assert.ok(allSignals.has("SCOPE_OR_EXCLUSION_REFUSAL_GUARDRAIL"));
   assert.ok(allSignals.has("PROMPT_REDACTION_OR_MINIMIZATION_CALL"));
   assert.ok(allSignals.has("PROVIDER_ZERO_RETENTION_CONFIG"));
+});
+
+test("implementation governance extraction captures data lineage, shadow endpoints, model pinning, and ungated tool actions without leaking URLs or raw values", async () => {
+  const migrationSql = "CREATE TABLE candidate_sessions (id TEXT PRIMARY KEY, email TEXT, prompt TEXT, expires_at TIMESTAMPTZ NOT NULL);";
+  const agentCode = [
+    `const secretCustomerMarker = "${rawMarker}";`,
+    "const client = new OpenAI({ baseURL: 'https://shadow-proxy.example.net/v1' });",
+    "export async function handleAgentTurn(req, user, vectorIndex) {",
+    "  logger.info({ authorization: req.headers.authorization, email: user.email });",
+    "  await vectorIndex.upsert({ id: user.id, email: user.email, embedding: [0.1, 0.2] });",
+    "  const fast = await client.responses.create({ model: 'gpt-4o-latest', input: req.question });",
+    "  const pinned = await client.responses.create({ model: 'gpt-4o-2024-08-06', input: req.question });",
+    "  const toolResult = await executeTool(fast.output);",
+    "  await sendEmail(toolResult);",
+    "  return { fast, pinned, secretCustomerMarker };",
+    "}"
+  ].join("\n");
+
+  const run = await createPreflight({
+    sources: [
+      { path: "db/migrations/001_sessions.sql", mimeType: "text/plain", content: migrationSql },
+      { path: "src/private/shadow-agent.ts", mimeType: "text/typescript", content: agentCode }
+    ]
+  });
+
+  const implUnits = run.packets
+    .flatMap((packet) => packet.sourceUnits)
+    .filter((unit) => unit.evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+  assert.equal(implUnits.length, 2);
+  for (const unit of implUnits) {
+    assert.equal(unit.derivation.contractVersion, IMPLEMENTATION_GOVERNANCE_EVIDENCE_VERSION);
+    assert.equal(unit.derivation.rawContentIncluded, false);
+    assert.doesNotMatch(unit.path, /private|shadow-agent|001_sessions/i);
+    assert.doesNotMatch(unit.content, new RegExp(rawMarker));
+    assert.doesNotMatch(unit.content, /shadow-proxy\.example\.net/);
+    validateImplementationGovernanceEvidence(JSON.parse(unit.content));
+  }
+
+  const parsedBySignals = implUnits.map((unit) => JSON.parse(unit.content));
+  const sqlSummary = parsedBySignals.find((item) => item.dataLineage.some((row) => row.operation === "SCHEMA_DEFINITION"));
+  const agentSummary = parsedBySignals.find((item) => item.agentAndAutonomyBoundaries.length > 0);
+
+  assert.ok(sqlSummary.governanceSignals.includes("BOUNDED_RETENTION_OR_TTL_ENFORCED"));
+  assert.equal(sqlSummary.riskSignals.length, 0);
+
+  assert.ok(agentSummary.riskSignals.includes("SENSITIVE_OR_AUTH_DATA_LOGGED"));
+  assert.ok(agentSummary.riskSignals.includes("VECTOR_OR_EMBEDDING_PII_ACCUMULATION"));
+  assert.ok(agentSummary.riskSignals.includes("SHADOW_OR_UNDECLARED_MODEL_ENDPOINT"));
+  assert.ok(agentSummary.riskSignals.includes("MUTABLE_MODEL_ALIAS_IN_CODE"));
+  assert.ok(agentSummary.riskSignals.includes("UNGUARDED_AGENT_TOOL_DISPATCH"));
+  assert.ok(agentSummary.riskSignals.includes("CONSEQUENTIAL_ACTION_WITHOUT_HUMAN_GATE"));
+  assert.ok(agentSummary.governanceSignals.includes("PINNED_MODEL_VERSION_BASELINE"));
+});
+
+test("bounded agent controls, redacted logging, and retention sweeps emit safeguard signals with zero false-positive risk flags", async () => {
+  const compliantCode = [
+    "const client = new OpenAI();",
+    "const ALLOWED_TOOLS = new Set(['lookupPolicy']);",
+    "export async function executeGovernedTurn(input, approval, ModelBudget, controller) {",
+    "  logger.info(redactText(input.requestId));",
+    "  if (!ALLOWED_TOOLS.has(input.tool) || !approval.confirmed) throw new Error('blocked');",
+    "  const response = await client.responses.create({ model: 'gpt-4o-2024-08-06', store: false, signal: AbortSignal.timeout(5000), input: input.query });",
+    "  const output = await executeTool(input.tool);",
+    "  return { response, output, budget: new ModelBudget({ maxCalls: 4 }), stop: () => safeShutdown(controller) };",
+    "}",
+    "export async function cleanup(pool) {",
+    "  await pool.query('DELETE FROM audit_sessions WHERE expires_at <= NOW()');",
+    "}"
+  ].join("\n");
+
+  const run = await createPreflight({
+    sources: [{ path: "src/governed-agent.ts", mimeType: "text/typescript", content: compliantCode }]
+  });
+  const unit = run.packets.flatMap((packet) => packet.sourceUnits).find((item) => item.evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+  const summary = validateImplementationGovernanceEvidence(JSON.parse(unit.content));
+
+  assert.deepEqual(summary.riskSignals, []);
+  for (const expected of [
+    "BOUNDED_RETENTION_OR_TTL_ENFORCED",
+    "REDACTED_OR_CONTENT_FREE_LOGGING",
+    "PINNED_MODEL_VERSION_BASELINE",
+    "DETERMINISTIC_TOOL_ALLOWLIST_ENFORCED",
+    "HUMAN_CONFIRMATION_GATE_ENFORCED",
+    "EXECUTION_LOOP_OR_BUDGET_BOUNDED",
+    "KILL_SWITCH_OR_SAFE_SHUTDOWN_IMPLEMENTED"
+  ]) {
+    assert.ok(summary.governanceSignals.includes(expected), `Expected safeguard signal ${expected}`);
+  }
 });

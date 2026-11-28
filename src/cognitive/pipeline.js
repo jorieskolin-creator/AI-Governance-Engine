@@ -264,13 +264,83 @@ const PROMPT_RISK_SCANNER_MAPPINGS = Object.freeze({
   }
 });
 
+const IMPLEMENTATION_SIGNAL_DOMAINS = Object.freeze({
+  PERSISTENT_WRITE_WITHOUT_LOCAL_RETENTION_SIGNAL: ["B", "F"],
+  SENSITIVE_OR_AUTH_DATA_LOGGED: ["B", "D"],
+  VECTOR_OR_EMBEDDING_PII_ACCUMULATION: ["B"],
+  SHADOW_OR_UNDECLARED_MODEL_ENDPOINT: ["B", "C", "D"],
+  MUTABLE_MODEL_ALIAS_IN_CODE: ["C", "D"],
+  UNGUARDED_AGENT_TOOL_DISPATCH: ["C", "D", "E"],
+  CONSEQUENTIAL_ACTION_WITHOUT_HUMAN_GATE: ["C", "D", "E"],
+  BOUNDED_RETENTION_OR_TTL_ENFORCED: ["B", "F"],
+  DELETION_PROPAGATION_IMPLEMENTED: ["B", "F"],
+  REDACTED_OR_CONTENT_FREE_LOGGING: ["B", "D"],
+  PINNED_MODEL_VERSION_BASELINE: ["C", "D"],
+  DETERMINISTIC_TOOL_ALLOWLIST_ENFORCED: ["C", "D"],
+  HUMAN_CONFIRMATION_GATE_ENFORCED: ["C", "E"],
+  EXECUTION_LOOP_OR_BUDGET_BOUNDED: ["C", "D"],
+  KILL_SWITCH_OR_SAFE_SHUTDOWN_IMPLEMENTED: ["C", "D"]
+});
+
+const IMPLEMENTATION_RISK_SCANNER_MAPPINGS = Object.freeze({
+  SENSITIVE_OR_AUTH_DATA_LOGGED: {
+    signal: "sensitive-or-auth-data-logged",
+    polarity: "RISK",
+    domains: ["B", "D"],
+    controls: ["CTRL-B3", "CTRL-B4", "CTRL-D1", "CTRL-D4"],
+    antiPatterns: ["AP-B3", "AP-B4"],
+    excerpt: "Local data-flow extraction detected logging of unredacted personal identifiers or authentication/credential fields."
+  },
+  VECTOR_OR_EMBEDDING_PII_ACCUMULATION: {
+    signal: "vector-pii-accumulation",
+    polarity: "RISK",
+    domains: ["B"],
+    controls: ["CTRL-B1", "CTRL-B2", "CTRL-B3"],
+    antiPatterns: ["AP-B1", "AP-B2", "AP-B3"],
+    excerpt: "Local data-flow extraction detected personal-data embedding/vector writes without redaction or vector deletion paths."
+  },
+  SHADOW_OR_UNDECLARED_MODEL_ENDPOINT: {
+    signal: "shadow-or-custom-model-endpoint",
+    polarity: "RISK",
+    domains: ["B", "C", "D"],
+    controls: ["CTRL-B4", "CTRL-C1", "CTRL-C4", "CTRL-D1"],
+    antiPatterns: ["AP-B4", "AP-C1"],
+    excerpt: "Local boundary extraction detected a custom proxy base URL or undeclared external HTTP egress endpoint."
+  },
+  MUTABLE_MODEL_ALIAS_IN_CODE: {
+    signal: "mutable-model-alias",
+    polarity: "RISK_PARTIAL",
+    domains: ["C", "D"],
+    controls: ["CTRL-C1", "CTRL-C5", "CTRL-D4"],
+    antiPatterns: ["AP-C5", "AP-D4"],
+    excerpt: "Local boundary extraction detected an unpinned or floating model alias in production code."
+  },
+  UNGUARDED_AGENT_TOOL_DISPATCH: {
+    signal: "unguarded-agent-tool-dispatch",
+    polarity: "RISK_PARTIAL",
+    domains: ["C", "D", "E"],
+    controls: ["CTRL-C3", "CTRL-D3", "CTRL-E4"],
+    antiPatterns: ["AP-C3", "AP-D3"],
+    excerpt: "Local boundary extraction detected agent tool dispatch without a deterministic tool allowlist or human confirmation gate."
+  },
+  CONSEQUENTIAL_ACTION_WITHOUT_HUMAN_GATE: {
+    signal: "ungated-consequential-agent-action",
+    polarity: "RISK",
+    domains: ["C", "D", "E"],
+    controls: ["CTRL-C3", "CTRL-D5", "CTRL-E4"],
+    antiPatterns: ["AP-C3", "AP-E4"],
+    excerpt: "Local boundary extraction detected consequential external or write actions reachable from agent tool dispatch without a human confirmation gate."
+  }
+});
+
 const SUMMARY_EVIDENCE_KINDS = new Set([
   "CODE_SUMMARY",
   "DOCUMENT_SUMMARY",
   "TABULAR_SUMMARY",
   "MEDIA_SUMMARY",
   "SEMANTIC_INTAKE_SUMMARY",
-  "PROMPT_SCHEMA_EVIDENCE"
+  "PROMPT_SCHEMA_EVIDENCE",
+  "IMPLEMENTATION_GOVERNANCE_EVIDENCE"
 ]);
 
 function structuredSummaryDomains(unit) {
@@ -311,6 +381,13 @@ function structuredSummaryDomains(unit) {
     if ((parsed.schemaArtifacts ?? []).some((item) => item.schemaKind === "TOOL_DEFINITION")) domains.push("A", "C", "D");
     if ((parsed.schemaArtifacts ?? []).some((item) => item.schemaKind === "OUTPUT_SCHEMA")) domains.push("A", "D", "E");
     for (const signal of parsed.processingSignals ?? []) domains.push(...(PROMPT_SIGNAL_DOMAINS[signal] ?? []));
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE") {
+    if ((parsed.dataLineage ?? []).length > 0) domains.push("B", "D", "F");
+    if ((parsed.modelAndProviderBoundaries ?? []).length > 0) domains.push("B", "C", "D");
+    if ((parsed.agentAndAutonomyBoundaries ?? []).length > 0) domains.push("C", "D", "E");
+    for (const signal of parsed.governanceSignals ?? []) domains.push(...(IMPLEMENTATION_SIGNAL_DOMAINS[signal] ?? []));
     return unique(domains);
   }
   return null;
@@ -503,6 +580,84 @@ function localScannerArtifacts(run, now) {
         }];
       });
     });
+  const implUnits = (run.packets ?? [])
+    .flatMap((packet) => packet.sourceUnits)
+    .filter((unit) => unit.evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE")
+    .flatMap((unit) => {
+      try {
+        const parsed = JSON.parse(unit.content);
+        return parsed?.artifactOrigin === "PRODUCTION" ? [{ unit, parsed }] : [];
+      } catch { return []; }
+    });
+  const coveredTargets = new Set();
+  const coveredSinks = new Set();
+  let genericSweepPresent = false;
+  for (const { parsed } of implUnits) {
+    for (const item of parsed.dataLineage ?? []) {
+      if (!["RETENTION_TTL_OR_EXPIRY", "DELETE_OR_PURGE"].includes(item.operation)) continue;
+      if (item.sinkKind === "LOCAL_OR_EPHEMERAL_STORE") genericSweepPresent = true;
+      else {
+        coveredSinks.add(item.sinkKind);
+        if (item.targetName !== "unspecified") coveredTargets.add(`${item.sinkKind}:${item.targetName.toLowerCase()}`);
+      }
+    }
+  }
+  const implementationScannerEvidence = implUnits.flatMap(({ unit, parsed }) => {
+    const items = (parsed.riskSignals ?? []).flatMap((riskSignal) => {
+      const mapping = IMPLEMENTATION_RISK_SCANNER_MAPPINGS[riskSignal];
+      if (!mapping) return [];
+      return [{
+        id: stableId("evd", { implUnitId: unit.id, riskSignal }),
+        sourceId: unit.sourceId ?? unit.id,
+        path: unit.path,
+        kind: "SCAN_RESULT",
+        sha256: unit.sha256,
+        excerpt: mapping.excerpt,
+        signal: mapping.signal,
+        domainIds: mapping.domains,
+        controlIds: mapping.controls,
+        antiPatternIds: mapping.antiPatterns,
+        assuranceState: "IMPLEMENTED",
+        polarity: mapping.polarity,
+        eligibleForAssurance: false,
+        evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false,
+        capturedAt,
+        metadata: { scanner: "local-implementation-governance-extractor", riskSignal }
+      }];
+    });
+    const hasUnreconciledPersistentWrite = (parsed.dataLineage ?? []).some((item) => {
+      if (!["RELATIONAL_DB", "VECTOR_OR_EMBEDDING_STORE", "BLOB_OR_OBJECT_STORE"].includes(item.sinkKind)) return false;
+      if (item.operation !== "WRITE_OR_UPSERT") return false;
+      const sensitiveOrPrompt = item.dataSignals.some((sig) => ["PERSONAL_OR_SPECIAL_CATEGORY_FIELDS", "PROMPT_OR_COMPLETION_CONTENT", "EMBEDDING_VECTOR_PAYLOAD"].includes(sig));
+      if (!sensitiveOrPrompt || item.dataSignals.includes("EXPIRY_OR_TTL_COLUMN")) return false;
+      if (item.targetName !== "unspecified") return !coveredTargets.has(`${item.sinkKind}:${item.targetName.toLowerCase()}`);
+      return !coveredSinks.has(item.sinkKind) && !genericSweepPresent;
+    });
+    if (hasUnreconciledPersistentWrite) {
+      items.push({
+        id: stableId("evd", { implUnitId: unit.id, riskSignal: "UNRECONCILED_PERSISTENT_RETENTION" }),
+        sourceId: unit.sourceId ?? unit.id,
+        path: unit.path,
+        kind: "SCAN_RESULT",
+        sha256: unit.sha256,
+        excerpt: "Local cross-file data-flow reconciliation detected persistent personal, prompt, or embedding writes with no matching TTL or deletion path in the submitted snapshot.",
+        signal: "unbounded-persistent-retention",
+        domainIds: ["B", "F"],
+        controls: undefined,
+        controlIds: ["CTRL-B2", "CTRL-B3", "CTRL-F5"],
+        antiPatternIds: ["AP-B2", "AP-B3"],
+        assuranceState: "IMPLEMENTED",
+        polarity: "RISK",
+        eligibleForAssurance: false,
+        evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false,
+        capturedAt,
+        metadata: { scanner: "local-implementation-governance-extractor", riskSignal: "UNRECONCILED_PERSISTENT_RETENTION" }
+      });
+    }
+    return items.map(({ controls: _unused, ...clean }) => clean);
+  });
   return {
     registryFindings: secretFindings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }), message: "Potential secret candidate detected and redacted during preflight" })),
     evidence: [
@@ -513,7 +668,8 @@ function localScannerArtifacts(run, now) {
         stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
       })),
       ...nonSecretEvidence,
-      ...promptScannerEvidence
+      ...promptScannerEvidence,
+      ...implementationScannerEvidence
     ]
   };
 }

@@ -98,7 +98,7 @@ export function validateSourceIngestionManifest(manifest) {
     invariant(Array.isArray(item.derivedUnitIds), `Acquisition lineage is required for ${item.path}`);
     if (item.acquisitionLane === "CODE_CONFIGURATION_LOCAL_ANALYSIS") {
       invariant(item.rawContentPolicy === "LOCAL_ONLY" && item.egressPolicy === "DETERMINISTIC_SUMMARY_ONLY", `Code/configuration acquisition policy is invalid for ${item.path}`);
-      invariant(item.analyzerVersion === CODE_EVIDENCE_SUMMARY_VERSION && item.derivedUnitIds.length >= 1 && item.derivedUnitIds.length <= 3, `Code/configuration derivation is invalid for ${item.path}`);
+      invariant(item.analyzerVersion === CODE_EVIDENCE_SUMMARY_VERSION && item.derivedUnitIds.length >= 1 && item.derivedUnitIds.length <= 4, `Code/configuration derivation is invalid for ${item.path}`);
     } else if (item.acquisitionLane === "TABULAR_LOCAL_ANALYSIS") {
       invariant(item.rawContentPolicy === "LOCAL_ONLY" && item.egressPolicy === "DETERMINISTIC_SUMMARY_ONLY", `Tabular acquisition policy is invalid for ${item.path}`);
       invariant(item.analyzerVersion === TABULAR_EVIDENCE_SUMMARY_VERSION && item.derivedUnitIds.length === 1, `Tabular derivation is invalid for ${item.path}`);

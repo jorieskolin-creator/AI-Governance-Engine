@@ -43,7 +43,7 @@ function languageFamily(path) {
   if ([".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd"].includes(extension)) return "SHELL";
   if ([".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".swift"].includes(extension)) return "NATIVE";
   if ([".vue", ".svelte", ".astro", ".css"].includes(extension)) return "WEB_TEMPLATE";
-  if ([".graphql", ".gql", ".prisma", ".proto"].includes(extension)) return "SCHEMA";
+  if ([".graphql", ".gql", ".prisma", ".proto", ".sql"].includes(extension)) return "SCHEMA";
   if ([".tf", ".yaml", ".yml", ".toml"].includes(extension) || /(?:^|\/)(?:dockerfile|makefile|procfile)(?:\.|$)/i.test(path)) return "INFRASTRUCTURE_CONFIGURATION";
   if ([".json", ".xml", ".ini", ".properties", ".conf", ".cfg"].includes(extension) || /(?:^|\/)\.env(?:\.|$)/i.test(path)) return "GENERIC_CONFIGURATION";
   return "OTHER";

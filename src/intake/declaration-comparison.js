@@ -2,6 +2,7 @@ import { classifyArtifact, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { discoverSolutionProfile, flattenDossier } from "../core/solution-profile.js";
 import { discoverDeclaredTopics } from "./documentation-input.js";
+import { scanImplementationGovernance } from "./implementation-governance-evidence.js";
 import { scanSourcePromptAndSchemaSignals } from "./prompt-schema-evidence.js";
 
 export const COMPARISON_VERSION = "intake-source-comparison/1.1.0";
@@ -215,6 +216,90 @@ function compareCodebaseImplementation(snapshot, units) {
   }
 
   const retentionLeakUnits = unitsWithPromptSignal("PROMPT_RETENTION_OR_LOGGING_RISK");
+  const implScannedUnits = codeUnits.map((unit) => ({
+    unit,
+    scanned: scanImplementationGovernance({
+      path: unit.path,
+      sourceKind: unit.evidenceKind ?? "CODE",
+      content: unit.content
+    })
+  })).filter(({ scanned }) => scanned.artifactOrigin === "PRODUCTION");
+
+  const retentionCoveredTargets = new Set();
+  const retentionCoveredSinks = new Set();
+  let hasGenericEphemeralSweep = false;
+  for (const { scanned } of implScannedUnits) {
+    for (const item of scanned.dataLineage) {
+      if (!["RETENTION_TTL_OR_EXPIRY", "DELETE_OR_PURGE"].includes(item.operation)) continue;
+      if (item.sinkKind === "LOCAL_OR_EPHEMERAL_STORE") hasGenericEphemeralSweep = true;
+      else {
+        retentionCoveredSinks.add(item.sinkKind);
+        if (item.targetName !== "unspecified") retentionCoveredTargets.add(`${item.sinkKind}:${item.targetName.toLowerCase()}`);
+      }
+    }
+  }
+
+  const unboundedPersistentWriteUnits = implScannedUnits.filter(({ scanned }) =>
+    scanned.dataLineage.some((item) => {
+      if (!["RELATIONAL_DB", "VECTOR_OR_EMBEDDING_STORE", "BLOB_OR_OBJECT_STORE"].includes(item.sinkKind)) return false;
+      if (item.operation !== "WRITE_OR_UPSERT") return false;
+      const sensitiveOrPrompt = item.dataSignals.some((sig) => ["PERSONAL_OR_SPECIAL_CATEGORY_FIELDS", "PROMPT_OR_COMPLETION_CONTENT", "EMBEDDING_VECTOR_PAYLOAD"].includes(sig));
+      if (!sensitiveOrPrompt) return false;
+      if (item.dataSignals.includes("EXPIRY_OR_TTL_COLUMN")) return false;
+      if (item.targetName !== "unspecified") {
+        return !retentionCoveredTargets.has(`${item.sinkKind}:${item.targetName.toLowerCase()}`);
+      }
+      return !retentionCoveredSinks.has(item.sinkKind) && !hasGenericEphemeralSweep;
+    })
+  ).map(({ unit }) => unit);
+
+  const personalStorageOrLogUnits = implScannedUnits.filter(({ scanned }) =>
+    scanned.dataLineage.some((item) =>
+      item.operation === "WRITE_OR_UPSERT"
+      && item.dataSignals.includes("PERSONAL_OR_SPECIAL_CATEGORY_FIELDS")
+      && !item.dataSignals.includes("REDACTED_OR_HASHED_PAYLOAD")
+    )
+  ).map(({ unit }) => unit);
+
+  if (dossier.data?.personalData === false && !unminimizedPersonalUnits.length && personalStorageOrLogUnits.length) {
+    rows.push(comparison(
+      "data.personalData",
+      "CODEBASE_IMPLEMENTATION",
+      false,
+      [{ value: "PERSONAL_DATA_PERSISTED_OR_LOGGED_IN_CODE", citations: personalStorageOrLogUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "HIGH"
+    ));
+  }
+
+  const shadowEndpointUnits = implScannedUnits
+    .filter(({ scanned }) => scanned.riskSignals.includes("SHADOW_OR_UNDECLARED_MODEL_ENDPOINT"))
+    .map(({ unit }) => unit);
+  if (integrationScope && !OFFLINE_OR_NO_INTEGRATION_DECLARATION.test(integrationScope) && shadowEndpointUnits.length && !/\b(?:proxy|gateway|custom endpoint|webhook|external http)\b/i.test(integrationScope)) {
+    rows.push(comparison(
+      "operatingBoundary.integrationScope",
+      "CODEBASE_IMPLEMENTATION",
+      integrationScope,
+      [{ value: "SHADOW_OR_UNDECLARED_ENDPOINT_PRESENT", citations: shadowEndpointUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "HIGH"
+    ));
+  }
+
+  const ungatedConsequentialUnits = implScannedUnits
+    .filter(({ scanned }) => scanned.riskSignals.includes("CONSEQUENTIAL_ACTION_WITHOUT_HUMAN_GATE"))
+    .map(({ unit }) => unit);
+  if (dossier.agent?.irreversibleActions === false && ungatedConsequentialUnits.length) {
+    rows.push(comparison(
+      "agent.irreversibleActions",
+      "CODEBASE_IMPLEMENTATION",
+      false,
+      [{ value: "UNGATED_CONSEQUENTIAL_AGENT_ACTION", citations: ungatedConsequentialUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "CRITICAL"
+    ));
+  }
+
   if (minimization && /\b(?:retain|retention|purge|delete|ttl|expire|minimi[sz]|no\s+log)/i.test(minimization)) {
     const retentionUnits = codeUnits.filter((unit) => RETENTION_CODE_PATTERN.test(unit.content));
     if (retentionLeakUnits.length) {
@@ -223,6 +308,15 @@ function compareCodebaseImplementation(snapshot, units) {
         "CODEBASE_IMPLEMENTATION",
         minimization,
         [{ value: "PROMPT_RETENTION_OR_RAW_LOGGING_DETECTED", citations: retentionLeakUnits.slice(0, 5).map(cite) }],
+        "CONTRADICTED",
+        "HIGH"
+      ));
+    } else if (unboundedPersistentWriteUnits.length) {
+      rows.push(comparison(
+        "declaredTopics.minimization",
+        "CODEBASE_IMPLEMENTATION",
+        minimization,
+        [{ value: "PERSISTENT_STORAGE_WITHOUT_RETENTION_OR_DELETION", citations: unboundedPersistentWriteUnits.slice(0, 5).map(cite) }],
         "CONTRADICTED",
         "HIGH"
       ));

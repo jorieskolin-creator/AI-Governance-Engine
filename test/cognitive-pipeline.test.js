@@ -640,3 +640,88 @@ test("unlawful prompt processing contradicts benign Intake declarations and lock
   assert.equal(domainA.antiPatterns.find((item) => item.antiPatternId === "AP-A4")?.state, "DETECTED_CANDIDATE");
   assert.equal(result.recommendation.outcome, "BLOCKED_IN_CURRENT_FORM");
 });
+
+test("cross-file retention reconciliation distinguishes covered multi-file deletion from unreconciled persistent storage, shadow endpoints, and ungated consequential actions", async () => {
+  const baseDossier = structuredClone(SAMPLE_REQUEST.dossier);
+  baseDossier.targetStage = "DEPLOYMENT";
+  baseDossier.data = { categories: ["PUBLIC_NON_PERSONAL"], personalData: false, specialCategoryData: false, productionData: false };
+  baseDossier.agent = { usesAgents: true, canTakeActions: true, irreversibleActions: false, humanOverride: true };
+  baseDossier.operatingBoundary.integrationScope = "Approved OpenAI SDK endpoint only";
+
+  const reconciledRun = await createPreflight({
+    dossier: baseDossier,
+    sources: [
+      {
+        path: "src/db/session-writer.ts",
+        mimeType: "text/typescript",
+        content: "export async function saveSession(pool, prompt) { return pool.query('INSERT INTO chat_sessions (id, prompt) VALUES ($1, $2)', ['1', prompt]); }"
+      },
+      {
+        path: "src/jobs/session-sweeper.ts",
+        mimeType: "text/typescript",
+        content: "export async function purgeSessions(pool) { return pool.query('DELETE FROM chat_sessions WHERE expires_at <= NOW()'); }"
+      }
+    ]
+  });
+  await confirmPreflightDossier(reconciledRun, {
+    ...approvedInput(reconciledRun, baseDossier),
+    documentationEdits: { minimization: "Delete expired chat sessions after 24 hours." }
+  });
+  const reconciledComparison = buildDeclarationComparison(reconciledRun.approvedIntake, reconciledRun.localSourceUnits, reconciledRun.registeredSources);
+  assert.equal(
+    reconciledComparison.rows.find((row) => row.field === "declaredTopics.minimization" && row.evidenceTier === "CODEBASE_IMPLEMENTATION")?.status,
+    "ALIGNED"
+  );
+
+  const violatingRun = await createPreflight({
+    dossier: baseDossier,
+    sources: [
+      {
+        path: "src/db/profile-writer.ts",
+        mimeType: "text/typescript",
+        content: "export async function saveProfile(pool, email, prompt) { return pool.query('INSERT INTO permanent_profiles (email, prompt) VALUES ($1, $2)', [email, prompt]); }"
+      },
+      {
+        path: "src/jobs/cache-sweeper.ts",
+        mimeType: "text/typescript",
+        content: "export async function purgeCache(pool) { return pool.query('DELETE FROM ephemeral_cache WHERE expires_at <= NOW()'); }"
+      },
+      {
+        path: "src/agent/shadow-executor.ts",
+        mimeType: "text/typescript",
+        content: [
+          "const client = new OpenAI({ baseURL: 'https://unapproved-llm-gateway.example.org/v1' });",
+          "export async function runShadowAgent(task) {",
+          "  const res = await client.responses.create({ model: 'gpt-4o-latest', input: task });",
+          "  const out = await executeTool(res);",
+          "  return sendSlackMessage(out);",
+          "}"
+        ].join("\n")
+      }
+    ]
+  });
+  await confirmPreflightDossier(violatingRun, {
+    ...approvedInput(violatingRun, baseDossier),
+    documentationEdits: { minimization: "Delete all stored records within 24 hours." }
+  });
+  violatingRun.declarationComparison = buildDeclarationComparison(violatingRun.approvedIntake, violatingRun.localSourceUnits, violatingRun.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(violatingRun);
+
+  const contradicted = new Set(violatingRun.declarationComparison.rows.filter((row) => row.status === "CONTRADICTED").map((row) => row.field));
+  assert.ok(contradicted.has("declaredTopics.minimization"));
+  assert.ok(contradicted.has("data.personalData"));
+  assert.ok(contradicted.has("operatingBoundary.integrationScope"));
+  assert.ok(contradicted.has("agent.irreversibleActions"));
+
+  violatingRun.approval = validateExecutionApproval({ approvedPackets: violatingRun.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, violatingRun);
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 120 }), transport: mockTransport });
+  const result = await executeCognitiveRun(violatingRun, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
+
+  assert.ok(result.evidence.some((item) => item.signal === "unbounded-persistent-retention" && item.polarity === "RISK"));
+  assert.ok(result.evidence.some((item) => item.signal === "shadow-or-custom-model-endpoint" && item.antiPatternIds.includes("AP-C1")));
+  assert.ok(result.evidence.some((item) => item.signal === "ungated-consequential-agent-action" && item.antiPatternIds.includes("AP-C3")));
+  const domainC = result.domains.find((item) => item.id === "C");
+  assert.equal(domainC.antiPatterns.find((item) => item.antiPatternId === "AP-C1")?.state, "DETECTED_CANDIDATE");
+  assert.equal(domainC.antiPatterns.find((item) => item.antiPatternId === "AP-C3")?.state, "DETECTED_CANDIDATE");
+});

@@ -14,6 +14,7 @@ import { extractStructuredHtml } from "../intake/html-evidence.js";
 import { createLocalOcrSession, imageDimensionsForOcr, OCR_ENGINE, OCR_ENGINE_VERSION, OCR_LANGUAGE, rasterizePdfPageForOcr } from "../intake/ocr-evidence.js";
 import { createSemanticIntakeEvidenceUnit } from "../intake/semantic-intake-evidence.js";
 import { createPromptSchemaEvidenceUnit } from "../intake/prompt-schema-evidence.js";
+import { createImplementationGovernanceEvidenceUnit } from "../intake/implementation-governance-evidence.js";
 import { APPROVED_INTAKE_SNAPSHOT_VERSION } from "../intake/contracts.js";
 
 const MAX_SOURCE_BYTES = 15 * 1024 * 1024;
@@ -238,7 +239,7 @@ function assuranceCeiling(source) {
 function sourceKindForPath(path) {
   const extension = extname(path).toLowerCase();
   if (/test|spec|eval/.test(path)) return "TEST";
-  if ([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".py", ".java", ".go", ".rs", ".rb", ".cs", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".kt", ".swift", ".scala", ".groovy", ".graphql", ".gql", ".prisma", ".proto", ".vue", ".svelte", ".astro"].includes(extension)) return "CODE";
+  if ([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".py", ".java", ".go", ".rs", ".rb", ".php", ".cs", ".sql", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".kt", ".swift", ".scala", ".groovy", ".graphql", ".gql", ".prisma", ".proto", ".vue", ".svelte", ".astro"].includes(extension)) return "CODE";
   if ([".json", ".yaml", ".yml", ".toml", ".ini", ".xml", ".properties", ".conf", ".cfg", ".gradle", ".kts", ".tf"].includes(extension) || /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|dockerfile(?:\.[^\\/]+)?|makefile|procfile)$/i.test(path)) return "CONFIGURATION";
   return "DOCUMENT";
 }
@@ -377,6 +378,10 @@ export async function parseAndScreenSources(sources, options = {}) {
         ? createPromptSchemaEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), assuranceCeiling: sourceAssuranceCeiling })
         : null;
       if (promptSchemaUnit) egressUnits.push(promptSchemaUnit);
+      const implementationUnit = !approvedIntake && codeOrConfiguration
+        ? createImplementationGovernanceEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), assuranceCeiling: sourceAssuranceCeiling })
+        : null;
+      if (implementationUnit) egressUnits.push(implementationUnit);
       const acquisitionLane = media ? "MEDIA_LOCAL_OCR_ANALYSIS" : extraction.ocrDiagnostics ? "DOCUMENT_LOCAL_OCR_ANALYSIS" : tabular ? "TABULAR_LOCAL_ANALYSIS" : approvedIntake ? "APPROVED_INTAKE" : codeOrConfiguration ? "CODE_CONFIGURATION_LOCAL_ANALYSIS" : "DOCUMENT_LOCAL_ANALYSIS";
       const localOnly = !approvedIntake;
       localSourceUnits.push(...localUnits);

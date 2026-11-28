@@ -1,5 +1,5 @@
 import { extname } from "node:path";
-import { invariant } from "../contracts.js";
+import { ASSURANCE_STATES, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 
 export const CODE_EVIDENCE_SUMMARY_VERSION = "code-evidence-summary-1.0.0";
@@ -92,7 +92,8 @@ export function validateCodeEvidenceSummary(summary) {
   return summary;
 }
 
-export function createCodeEvidenceUnit({ sourceId, sourceHash, path, sourceKind, content, findings = [] }) {
+export function createCodeEvidenceUnit({ sourceId, sourceHash, path, sourceKind, content, findings = [], assuranceCeiling = "IMPLEMENTED" }) {
+  invariant(ASSURANCE_STATES.includes(assuranceCeiling) && assuranceCeiling !== "FORMALLY_APPROVED", "Code evidence assurance ceiling is invalid");
   const bytes = Buffer.byteLength(content, "utf8");
   const lines = content ? content.replaceAll("\r\n", "\n").split("\n").length : 0;
   const artifactType = sourceKind === "CONFIGURATION" ? "CONFIGURATION" : sourceKind === "TEST" ? "TEST_CODE" : "CODE";
@@ -119,7 +120,7 @@ export function createCodeEvidenceUnit({ sourceId, sourceHash, path, sourceKind,
     mimeType: "application/json",
     evidenceKind: "CODE_SUMMARY",
     evidenceClass: "DERIVED_OBSERVATION",
-    assuranceCeiling: "IMPLEMENTED",
+    assuranceCeiling,
     locator: "deterministic-summary",
     sha256: sha256(rendered),
     content: rendered,

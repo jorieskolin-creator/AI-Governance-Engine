@@ -669,6 +669,7 @@ export function flattenDossier(dossier) {
 export function buildDocumentationReadiness(profile, targetStage, sourceIngestion = null, comparison = null) {
   const statuses = {};
   const comparedConflicts = (comparison?.rows ?? []).filter((row) => row.status === "CONTRADICTED");
+  const unverifiedCodeRows = (comparison?.rows ?? []).filter((row) => row.status === "UNVERIFIED_IN_CODE");
   const comparedFields = new Set(comparedConflicts.map((row) => row.field));
   for (const field of deployRequiredFields) {
     const item = profile.fields[field];
@@ -718,7 +719,7 @@ export function buildDocumentationReadiness(profile, targetStage, sourceIngestio
     DECLARED_REFERENCE_VERIFICATION: "submitted source snapshot (missing referenced path)"
   }[evidenceTier] ?? "submitted source");
   const hasComparisonConflicts = conflictingFields.length > 0 || comparedConflicts.length > 0;
-  const incompleteForDeployment = values.some((value) => !["DOCUMENTED_AND_CONFIRMED", "NOT_APPLICABLE"].includes(value)) || hasComparisonConflicts || missingImplementationScope || sourceCoverageReviewRequired || questionnaireUnknowns.length > 0 || unsupportedNegativeAnswers.length > 0 || questionnaireConflicts.length > 0;
+  const incompleteForDeployment = values.some((value) => !["DOCUMENTED_AND_CONFIRMED", "NOT_APPLICABLE"].includes(value)) || hasComparisonConflicts || unverifiedCodeRows.length > 0 || missingImplementationScope || sourceCoverageReviewRequired || questionnaireUnknowns.length > 0 || unsupportedNegativeAnswers.length > 0 || questionnaireConflicts.length > 0;
   const contradictions = [...profile.contradictions, ...comparedConflicts.filter((row) => !["README_DOCUMENTATION", "ADDITIONAL_DOCUMENTATION"].includes(row.evidenceTier) || !profile.contradictions.some((item) => item.field === row.field))
     .map((row) => ({
       id: stableId("intake-comparison-conflict", { comparison: comparison.comparisonHash, field: row.field, evidenceTier: row.evidenceTier }),

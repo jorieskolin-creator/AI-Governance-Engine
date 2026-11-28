@@ -1,4 +1,4 @@
-import { invariant } from "../contracts.js";
+import { ASSURANCE_STATES, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 
 export const MEDIA_EVIDENCE_SUMMARY_VERSION = "media-evidence-summary-1.1.0";
@@ -46,7 +46,8 @@ export function validateMediaEvidenceSummary(summary) {
   return summary;
 }
 
-export function createMediaEvidenceUnit({ sourceId, sourceHash, mimeType, byteSize, ocrDiagnostics }) {
+export function createMediaEvidenceUnit({ sourceId, sourceHash, mimeType, byteSize, ocrDiagnostics, assuranceCeiling = "DECLARED" }) {
+  invariant(ASSURANCE_STATES.includes(assuranceCeiling) && assuranceCeiling !== "FORMALLY_APPROVED", "Media evidence assurance ceiling is invalid");
   const ocrState = ocrDiagnostics?.qualifiedCount ? "QUALIFIED" : ocrDiagnostics?.reviewRequiredCount ? "REVIEW_REQUIRED" : "FAILED";
   const executionState = ocrDiagnostics?.failedCount ? ocrDiagnostics.failedCount === ocrDiagnostics.attemptedCount ? "FAILED" : "COMPLETED_WITH_LIMITATIONS" : "COMPLETED";
   const summary = validateMediaEvidenceSummary({
@@ -70,7 +71,7 @@ export function createMediaEvidenceUnit({ sourceId, sourceHash, mimeType, byteSi
     mimeType: "application/json",
     evidenceKind: "MEDIA_SUMMARY",
     evidenceClass: "DERIVED_METADATA",
-    assuranceCeiling: "DECLARED",
+    assuranceCeiling,
     locator: "deterministic-summary",
     sha256: sha256(rendered),
     content: rendered,

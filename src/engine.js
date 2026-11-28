@@ -1,6 +1,6 @@
 import { validateDossier, validateSources } from "./contracts.js";
 import { sha256, newId } from "./core/hash.js";
-import { buildSourceRegistry, declaredDocumentationEvidence, dossierEvidence, dossierRiskEvidence } from "./core/source-registry.js";
+import { buildSourceRegistry, declarationComparisonEvidence, declaredDocumentationEvidence, dossierEvidence, dossierRiskEvidence, registeredSourceMetadataEvidence } from "./core/source-registry.js";
 import { evaluateApplicability } from "./core/applicability.js";
 import { assessAntiPatterns, assessControls, groupDomainResults } from "./core/assessment.js";
 import { evaluateHardGates } from "./core/hard-gates.js";
@@ -177,9 +177,11 @@ export async function assessVerifiedSolution(input, options = {}) {
     evidence: [], findings: input.registryFindings ?? []
   };
   const evidence = [
+    ...registeredSourceMetadataEvidence(input.registeredSources ?? [], startedAt),
     ...dossierEvidence(dossier, startedAt),
     ...dossierRiskEvidence(dossier, startedAt),
     ...declaredDocumentationEvidence(input.declaredDocumentation, input.declarationComparison, startedAt),
+    ...declarationComparisonEvidence(input.declarationComparison, startedAt),
     ...(input.lockedEvidence ?? [])
   ];
   const solutionProfile = input.solutionProfile ?? discoverSolutionProfile([], dossier, input.fieldConfirmations ?? {});

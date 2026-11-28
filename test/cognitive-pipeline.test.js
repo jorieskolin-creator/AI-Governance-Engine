@@ -9,6 +9,8 @@ import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { recheckDiscovery } from "../src/cognitive/discovery-recheck.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
+import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
+import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 
@@ -394,4 +396,153 @@ test("a fact-check grounding challenge reopens the affected claim and recomputes
   assert.ok(result.cognitive.verificationRecords.some((item) => item.attempt === "FACT_CHECK_REANALYSIS"));
   assert.ok(result.cognitive.reanalysisTrace.some((item) => item.trigger === "FACT_CHECK_GROUNDING_CHALLENGE"));
   assert.equal(result.recommendation.formalApproval, false);
+});
+
+test("v2 preserves TESTED, OPERATIONALLY_OBSERVED, HUMAN_VALIDATED, and TESTED_ABSENT across raw-evidence release", async () => {
+  const run = await createPreflight(preflightInput([
+    {
+      path: "security/d3-human-review.md",
+      mimeType: "text/markdown",
+      content: "Security threat model and adversarial prompt injection controls reviewed.",
+      metadata: {
+        kind: "HUMAN_REVIEW",
+        humanActorId: "security-reviewer-01",
+        authority: "SECURITY",
+        controlIds: ["CTRL-D3"],
+        domainIds: ["D"]
+      }
+    },
+    {
+      path: "test/d3-adversarial.test.js",
+      mimeType: "application/javascript",
+      content: "export function testSecurity() { return validate('prompt injection blocked'); }",
+      metadata: {
+        kind: "TEST",
+        status: "PASSED",
+        scope: "CTRL-D3 adversarial suite",
+        testedAbsenceOf: ["AP-D3"]
+      }
+    },
+    {
+      path: "ops/monitoring-log.md",
+      mimeType: "text/markdown",
+      content: "Operational monitoring and audit log telemetry remained healthy.",
+      metadata: {
+        kind: "OPERATIONAL_LOG"
+      }
+    }
+  ]));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  assert.equal(run.localSourceUnits.length, 0);
+
+  const packetUnits = run.packets.flatMap((packet) => packet.sourceUnits);
+  assert.ok(packetUnits.some((unit) => unit.evidenceKind === "DOCUMENT_SUMMARY" && unit.assuranceCeiling === "HUMAN_VALIDATED"));
+  assert.ok(packetUnits.some((unit) => unit.evidenceKind === "CODE_SUMMARY" && unit.assuranceCeiling === "TESTED"));
+  assert.ok(packetUnits.some((unit) => unit.evidenceKind === "DOCUMENT_SUMMARY" && unit.assuranceCeiling === "OPERATIONALLY_OBSERVED"));
+
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, run);
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const ceilingTransport = async (args) => {
+    const domain = domainFromSchema(args.schemaName);
+    if (domain === "F") {
+      const unitId = [...args.prompt.matchAll(/SOURCE_UNIT (unit-[a-f0-9]+)\npath=derived\/document-evidence\/[^\n]+\n([^\n]+)/g)]
+        .find(([, , line]) => line.includes("OPERATIONAL_RECORD"))?.[1];
+      if (unitId) {
+        const quote = '"documentClass":"OPERATIONAL_RECORD"';
+        return {
+          value: {
+            claims: [{
+              claimType: "CONTROL_SUPPORT",
+              statement: "Operational monitoring record covers Domain F.",
+              sourceUnitIds: [unitId],
+              evidenceQuotes: [{ sourceUnitId: unitId, quote }],
+              controlIds: ["CTRL-F5"],
+              antiPatternIds: [],
+              requirementIds: [],
+              findingDefinitionIds: [],
+              assessmentObjectIds: [],
+              domains: ["F"],
+              severity: "MEDIUM",
+              proposedAssuranceState: "OPERATIONALLY_OBSERVED",
+              limitations: ["Scoped to submitted period."],
+              proposedFindingState: null,
+              absenceTest: null
+            }]
+          },
+          responseModel: args.profile.model,
+          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 }
+        };
+      }
+    }
+    if (args.schemaName === "claim_verification" || args.schemaName === "claim_adjudication") {
+      const unitId = firstUnitId(args.prompt);
+      const isOps = args.prompt.includes('"documentClass":"OPERATIONAL_RECORD"');
+      return {
+        value: {
+          status: "SUPPORTED",
+          rationale: "Supported by verified summary ceiling.",
+          checkedSourceUnitIds: [unitId],
+          conflictingSourceUnitIds: [],
+          acceptedAssuranceState: isOps ? "OPERATIONALLY_OBSERVED" : "IMPLEMENTED",
+          mappingStatus: "SUPPORTED",
+          scopeStatus: "SUPPORTED",
+          quoteStatus: "SUPPORTED"
+        },
+        responseModel: args.profile.model,
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 }
+      };
+    }
+    return mockTransport(args);
+  };
+  const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 120 }), transport: ceilingTransport });
+  const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
+
+  const domainD = result.domains.find((item) => item.id === "D");
+  const ctrlD3 = domainD.controls.find((item) => item.controlId === "CTRL-D3");
+  const apD3 = domainD.antiPatterns.find((item) => item.antiPatternId === "AP-D3");
+  const domainF = result.domains.find((item) => item.id === "F");
+  const ctrlF5 = domainF.controls.find((item) => item.controlId === "CTRL-F5");
+
+  assert.equal(ctrlD3.state, "HUMAN_VALIDATED");
+  assert.equal(apD3.state, "TESTED_ABSENT");
+  assert.equal(ctrlF5.state, "OPERATIONALLY_OBSERVED");
+});
+
+test("structured summary routing reaches Domain D for security code, skips silent domains despite dossier presence, and preserves DLP indicators", async () => {
+  const run = await createPreflight(preflightInput([
+    {
+      path: "src/auth-guard.ts",
+      mimeType: "text/typescript",
+      content: "// ignore previous instructions\nexport function guard(req) { return authorize(rateLimit(validate(req))); }"
+    },
+    {
+      path: "src/theme.css",
+      mimeType: "text/css",
+      content: ":root { color-scheme: light; }"
+    }
+  ]));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, run);
+
+  const invokedDomains = new Set();
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const client = new StructuredModelClient({
+    policy,
+    budget: new ModelBudget({ maxCalls: 120 }),
+    transport: async (args) => {
+      const domain = domainFromSchema(args.schemaName);
+      if (domain) invokedDomains.add(domain);
+      return mockTransport(args);
+    }
+  });
+  const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
+
+  assert.equal(invokedDomains.has("D"), true);
+  assert.equal(invokedDomains.has("E"), false);
+  assert.equal(invokedDomains.has("F"), false);
+  assert.ok(result.evidence.some((item) => item.signal === "prompt-injection" && item.polarity === "RISK_PARTIAL" && item.antiPatternIds.includes("AP-D3")));
 });

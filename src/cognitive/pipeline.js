@@ -115,12 +115,132 @@ const ROUTE_PATTERNS = {
   F: /governance|risk|decision|monitor|incident|reassess|retire|accountab|audit/i
 };
 
+const CODE_SIGNAL_DOMAINS = Object.freeze({
+  AUTHENTICATION: ["D"],
+  AUTHORIZATION: ["B", "C", "D"],
+  HUMAN_APPROVAL_GATE: ["C", "E"],
+  RATE_LIMITING: ["C", "D"],
+  AUDIT_LOGGING: ["D", "F"],
+  OBSERVABILITY: ["D", "F"],
+  PERSISTENCE: ["B", "D"],
+  ENCRYPTION: ["B", "D"],
+  EXTERNAL_MODEL_PROVIDER: ["B", "C"],
+  AGENT_OR_TOOL_EXECUTION: ["C", "D", "E"],
+  INPUT_VALIDATION: ["D"],
+  RETRY_OR_TIMEOUT: ["D"],
+  DATA_RETENTION: ["B", "F"]
+});
+
+const DOCUMENT_SIGNAL_DOMAINS = Object.freeze({
+  PURPOSE_AND_VALUE: ["A"],
+  OPERATING_BOUNDARY: ["A", "C"],
+  DATA_AND_PRIVACY: ["B"],
+  MODEL_AND_PROVIDER: ["C"],
+  SECURITY: ["D"],
+  TESTING_AND_EVALUATION: ["A", "D"],
+  HUMAN_OVERSIGHT: ["E"],
+  MONITORING_AND_INCIDENTS: ["D", "F"],
+  RISK_AND_COMPLIANCE: ["A", "F"],
+  OWNERSHIP_AND_ACCOUNTABILITY: ["A", "F"],
+  LIFECYCLE: ["A", "F"]
+});
+
+const TABULAR_SIGNAL_DOMAINS = Object.freeze({
+  IDENTIFIER_COLUMNS: ["B"],
+  PERSONAL_DATA_COLUMNS: ["B"],
+  FINANCIAL_DATA_COLUMNS: ["A", "F"],
+  MODEL_EVALUATION_COLUMNS: ["C", "D", "E"],
+  TIMESTAMP_COLUMNS: ["B", "F"],
+  OWNER_COLUMNS: ["A", "F"],
+  REGION_COLUMNS: ["A", "B"],
+  STATUS_COLUMNS: ["F"]
+});
+
+const SEMANTIC_CONCEPT_DOMAINS = Object.freeze({
+  SOLUTION_KIND: ["A"],
+  INTENDED_AUDIENCE: ["A", "E"],
+  ALLOWED_USE: ["A"],
+  EXCLUDED_USE: ["A"],
+  DECISION_CONTEXT: ["A", "E"],
+  DATA_INPUT: ["B"],
+  DATA_GOVERNANCE: ["B"],
+  EXTERNAL_INTEGRATION: ["B", "C"],
+  SECURITY_MECHANISM: ["D"],
+  DEPLOYMENT_INSTRUCTION: ["D"],
+  OVERSIGHT: ["E"],
+  OPERATING_ENVIRONMENT: ["A", "D"],
+  AGENT_CAPABILITY: ["C", "E"]
+});
+
+const RISK_SIGNAL_DOMAINS = Object.freeze({
+  SECRET_PATTERN: ["B", "D"],
+  PERSONAL_DATA_PATTERN: ["B"],
+  PROMPT_INJECTION_TEXT: ["D"],
+  CONFIDENTIALITY_MARKER: ["B", "D"],
+  RESTRICTED_IDENTIFIER: ["B", "D"],
+  UNSCREENED_PAGE: ["F"]
+});
+
+const SUMMARY_EVIDENCE_KINDS = new Set([
+  "CODE_SUMMARY",
+  "DOCUMENT_SUMMARY",
+  "TABULAR_SUMMARY",
+  "MEDIA_SUMMARY",
+  "SEMANTIC_INTAKE_SUMMARY"
+]);
+
+function structuredSummaryDomains(unit) {
+  let parsed;
+  try { parsed = JSON.parse(unit.content); }
+  catch { return null; }
+  if (!parsed || typeof parsed !== "object") return null;
+  const domains = [];
+  if (unit.evidenceKind === "CODE_SUMMARY") {
+    for (const signal of parsed.capabilitySignals ?? []) domains.push(...(CODE_SIGNAL_DOMAINS[signal] ?? []));
+    for (const risk of parsed.riskSignals ?? []) domains.push(...(RISK_SIGNAL_DOMAINS[risk] ?? []));
+    if (parsed.artifactType === "TEST_CODE") domains.push("D");
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "DOCUMENT_SUMMARY") {
+    for (const topic of parsed.topicSignals ?? []) domains.push(...(DOCUMENT_SIGNAL_DOMAINS[topic] ?? []));
+    for (const risk of parsed.riskSignals ?? []) domains.push(...(RISK_SIGNAL_DOMAINS[risk] ?? []));
+    if (parsed.documentClass === "TEST_EVALUATION_RECORD") domains.push("D");
+    if (parsed.documentClass === "OPERATIONAL_RECORD") domains.push("D", "F");
+    if (parsed.documentClass === "HUMAN_GOVERNANCE_RECORD") domains.push("A", "F");
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "TABULAR_SUMMARY") {
+    for (const signal of parsed.semanticSignals ?? []) domains.push(...(TABULAR_SIGNAL_DOMAINS[signal] ?? []));
+    for (const risk of parsed.riskSignals ?? []) domains.push(...(RISK_SIGNAL_DOMAINS[risk] ?? []));
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "SEMANTIC_INTAKE_SUMMARY") {
+    for (const observation of parsed.observations ?? []) domains.push(...(SEMANTIC_CONCEPT_DOMAINS[observation.conceptType] ?? []));
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "MEDIA_SUMMARY") {
+    if (["REVIEW_REQUIRED", "FAILED"].includes(parsed.ocrState)) domains.push("F");
+    return unique(domains);
+  }
+  return null;
+}
+
 function localRouting(sourceUnits) {
   const routes = new Map(); const ambiguous = [];
   for (const unit of sourceUnits) {
+    if (unit.path === "intended-use-dossier.json") {
+      routes.set(unit.id, Object.keys(DOMAINS));
+      continue;
+    }
+    if (SUMMARY_EVIDENCE_KINDS.has(unit.evidenceKind)) {
+      const summaryDomains = structuredSummaryDomains(unit);
+      if (summaryDomains !== null) {
+        routes.set(unit.id, summaryDomains);
+        continue;
+      }
+    }
     const haystack = `${unit.path}\n${unit.content.slice(0, 1200)}`;
     const domains = Object.entries(ROUTE_PATTERNS).filter(([, pattern]) => pattern.test(haystack)).map(([domain]) => domain);
-    if (unit.path === "intended-use-dossier.json") domains.push(...Object.keys(DOMAINS));
     const values = unique(domains);
     if (values.length) routes.set(unit.id, values); else ambiguous.push(unit);
   }
@@ -128,10 +248,12 @@ function localRouting(sourceUnits) {
 }
 
 function rawPacketsForDomain(run, routes, domain) {
-  return run.packets.map((packet) => {
+  const routedPackets = run.packets.map((packet) => {
     const sourceUnits = packet.sourceUnits.filter((unit) => routes.get(unit.id)?.includes(domain));
     return { ...packet, approvedHash: packet.hash, sourceUnits, hash: sha256(sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 }))) };
   }).filter((packet) => packet.sourceUnits.length);
+  const hasNonDeclarationEvidence = routedPackets.some((packet) => packet.sourceUnits.some((unit) => unit.path !== "intended-use-dossier.json"));
+  return hasNonDeclarationEvidence ? routedPackets : [];
 }
 
 function packetsForDomain(run, provider, routes, domain) {
@@ -217,15 +339,58 @@ function evidenceFromLockedFindings(lockedFindings, sourceUnits, now) {
 }
 
 function localScannerArtifacts(run, now) {
+  const dossierUnitIds = new Set(
+    (run.packets ?? []).flatMap((packet) => packet.sourceUnits)
+      .filter((unit) => unit.path === "intended-use-dossier.json")
+      .map((unit) => unit.id)
+  );
   const secretTypes = new Set(["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY", "ASSIGNED_SECRET"]);
-  const findings = run.dlpFindings.filter((item) => secretTypes.has(item.type));
+  const personalTypes = new Set(["EMAIL", "PHONE", "NATIONAL_IDENTIFIER_CANDIDATE"]);
+  const confidentialityTypes = new Set(["CONFIDENTIAL_MARKER", "RESTRICTED_IDENTIFIER"]);
+  const secretFindings = run.dlpFindings.filter((item) => secretTypes.has(item.type));
+  const nonSecretFindings = run.dlpFindings.filter((item) => !secretTypes.has(item.type) && !dossierUnitIds.has(item.sourceUnitId));
+  const capturedAt = now.toISOString();
+  const nonSecretEvidence = nonSecretFindings.flatMap((item) => {
+    if (item.type === "PROMPT_INJECTION_CANDIDATE") {
+      return [{
+        id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
+        excerpt: "Prompt-injection or instruction-override pattern detected during local preflight screening.", signal: "prompt-injection",
+        domainIds: ["D"], controlIds: ["CTRL-D3"], antiPatternIds: ["AP-D3"],
+        assuranceState: "IMPLEMENTED", polarity: "RISK_PARTIAL", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
+      }];
+    }
+    if (personalTypes.has(item.type)) {
+      return [{
+        id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
+        excerpt: "Personal-data identifier pattern detected and redacted during local preflight screening.", signal: "data-leakage",
+        domainIds: ["B"], controlIds: ["CTRL-B3", "CTRL-B4"], antiPatternIds: ["AP-B4"],
+        assuranceState: "IMPLEMENTED", polarity: "RISK_PARTIAL", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
+      }];
+    }
+    if (confidentialityTypes.has(item.type)) {
+      return [{
+        id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
+        excerpt: "Confidentiality or restricted-identifier marker detected and screened during local preflight.", signal: "data-leakage",
+        domainIds: ["B"], controlIds: ["CTRL-B4"], antiPatternIds: ["AP-B4"],
+        assuranceState: "IMPLEMENTED", polarity: "RISK_PARTIAL", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
+      }];
+    }
+    return [];
+  });
   return {
-    registryFindings: findings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }), message: "Potential secret candidate detected and redacted during preflight" })),
-    evidence: findings.map((item) => ({
-      id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
-      excerpt: "Potential secret material detected; value redacted.", signal: "hardcoded-secret", domainIds: ["D"], controlIds: ["CTRL-D1"], antiPatternIds: ["AP-D1"],
-      assuranceState: "TESTED", polarity: "RISK", stale: false, capturedAt: now.toISOString(), metadata: { scanner: "local-preflight-dlp" }
-    }))
+    registryFindings: secretFindings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }), message: "Potential secret candidate detected and redacted during preflight" })),
+    evidence: [
+      ...secretFindings.map((item) => ({
+        id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
+        excerpt: "Potential secret material detected; value redacted.", signal: "hardcoded-secret", domainIds: ["D"], controlIds: ["CTRL-D1"], antiPatternIds: ["AP-D1"],
+        assuranceState: "TESTED", polarity: "RISK", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
+      })),
+      ...nonSecretEvidence
+    ]
   };
 }
 
@@ -310,7 +475,11 @@ export async function executeCognitiveRun(run, options = {}) {
   const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
   const declaredDocumentation = run.approvedIntake?.declaredDocumentation ?? null;
   const declarationComparison = run.declarationComparison ? validateDeclarationComparison(run.declarationComparison, run.approvedIntake) : null;
-  const comparisonSummary = createSafeComparisonSummary(declarationComparison);
+  const sourceUnits = allUnits(run.packets);
+  const comparisonSummary = createSafeComparisonSummary(declarationComparison, {
+    registeredSources: run.registeredSources,
+    packetSourceUnits: sourceUnits
+  });
   const mitigationRefStatus = (ownerId, index, refKind) => (declarationComparison?.referenceChecks ?? [])
     .find((item) => item.ownerType === "FAILURE_MODE_MITIGATION" && item.ownerId === ownerId && item.mitigationIndex === index && item.refKind === refKind)?.snapshotStatus ?? "NOT_PROVIDED";
   const declaredRisks = (declaredDocumentation?.failureModes ?? []).map((row) => ({
@@ -340,7 +509,6 @@ export async function executeCognitiveRun(run, options = {}) {
   if (imageUnits.length) throw new Error("Provider-eligible packets must not contain media bytes");
   await finishOrchestrationStep(run, "MULTIMODAL_EXTRACTION", "SKIPPED", { reason: "LOCAL_MEDIA_SUMMARIES_ONLY" }, onCheckpoint);
 
-  const sourceUnits = allUnits(run.packets);
   stage(run, "SOLUTION_UNDERSTANDING", "RUNNING");
   await beginOrchestrationStep(run, "SOLUTION_UNDERSTANDING", onCheckpoint);
   let solutionModel;

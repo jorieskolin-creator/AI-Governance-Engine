@@ -1,4 +1,4 @@
-import { invariant } from "../contracts.js";
+import { ASSURANCE_STATES, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 
 export const TABULAR_EVIDENCE_SUMMARY_VERSION = "tabular-evidence-summary-1.0.0";
@@ -75,7 +75,8 @@ export function validateTabularEvidenceSummary(summary) {
   return summary;
 }
 
-export function createTabularEvidenceUnit({ sourceId, sourceHash, format, segments, findings = [] }) {
+export function createTabularEvidenceUnit({ sourceId, sourceHash, format, segments, findings = [], assuranceCeiling = "DECLARED" }) {
+  invariant(ASSURANCE_STATES.includes(assuranceCeiling) && assuranceCeiling !== "FORMALLY_APPROVED", "Tabular evidence assurance ceiling is invalid");
   const text = segments.map((segment) => segment.text ?? "").join("\n");
   const semanticText = text.replace(/[_-]+/g, " ");
   const lines = text ? text.replaceAll("\r\n", "\n").split("\n").filter((line) => line.length > 0) : [];
@@ -106,7 +107,7 @@ export function createTabularEvidenceUnit({ sourceId, sourceHash, format, segmen
     mimeType: "application/json",
     evidenceKind: "TABULAR_SUMMARY",
     evidenceClass: "DERIVED_OBSERVATION",
-    assuranceCeiling: "DECLARED",
+    assuranceCeiling,
     locator: "deterministic-summary",
     sha256: sha256(rendered),
     content: rendered,

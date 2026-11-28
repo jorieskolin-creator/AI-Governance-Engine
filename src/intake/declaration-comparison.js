@@ -292,8 +292,35 @@ export function validateDeclarationComparison(comparisonRecord, snapshot) {
   return comparisonRecord;
 }
 
-export function createSafeComparisonSummary(comparisonRecord) {
+export function createSafeComparisonSummary(comparisonRecord, options = {}) {
   if (!comparisonRecord) return null;
+  const registeredSources = Array.isArray(options.registeredSources) ? options.registeredSources : [];
+  const packetSourceUnits = Array.isArray(options.packetSourceUnits) ? options.packetSourceUnits : [];
+  const hasPacketContext = registeredSources.length > 0 || packetSourceUnits.length > 0;
+  const packetUnitIds = new Set(packetSourceUnits.map((unit) => unit.id));
+  const unitsBySourceId = new Map();
+  for (const unit of packetSourceUnits) {
+    const ownerId = unit.parentSourceId ?? unit.sourceId;
+    if (!ownerId) continue;
+    unitsBySourceId.set(ownerId, [...(unitsBySourceId.get(ownerId) ?? []), unit.id]);
+  }
+  const derivedIdsByPath = new Map();
+  for (const source of registeredSources) {
+    const normalizedPath = String(source.path ?? "").replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+    if (!normalizedPath) continue;
+    const candidateIds = [
+      ...(source.derivedUnitIds ?? []).filter((id) => !packetUnitIds.size || packetUnitIds.has(id)),
+      ...(unitsBySourceId.get(source.id) ?? [])
+    ];
+    if (candidateIds.length) derivedIdsByPath.set(normalizedPath, [...new Set(candidateIds)]);
+  }
+  const resolveCitationUnitIds = (citation) => {
+    if (!citation) return [];
+    if (!hasPacketContext) return citation.sourceUnitId ? [citation.sourceUnitId] : [];
+    if (citation.sourceUnitId && packetUnitIds.has(citation.sourceUnitId)) return [citation.sourceUnitId];
+    const normalizedPath = String(citation.path ?? "").replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+    return derivedIdsByPath.get(normalizedPath) ?? [];
+  };
   return {
     schemaVersion: SAFE_COMPARISON_SUMMARY_VERSION,
     comparisonHash: comparisonRecord.comparisonHash,
@@ -305,7 +332,7 @@ export function createSafeComparisonSummary(comparisonRecord) {
         evidenceTier: row.evidenceTier,
         status: row.status,
         severity: row.severity ?? null,
-        sourceUnitIds: [...new Set((row.observations ?? []).flatMap((obs) => (obs.citations ?? []).map((item) => item.sourceUnitId)).filter(Boolean))]
+        sourceUnitIds: [...new Set((row.observations ?? []).flatMap((obs) => (obs.citations ?? []).flatMap(resolveCitationUnitIds)).filter(Boolean))]
       })),
     referenceChecks: (comparisonRecord.referenceChecks ?? []).map((check) => ({
       ownerType: check.ownerType,

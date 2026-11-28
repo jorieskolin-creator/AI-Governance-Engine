@@ -146,15 +146,146 @@ export function buildSourceRegistry(sources, now = new Date()) {
     }
 
     for (const antiPatternId of source.metadata?.testedAbsenceOf ?? []) {
+      const passed = [source.metadata?.executionStatus, source.metadata?.resultStatus, source.metadata?.status].includes("PASSED");
+      const absenceTest = source.metadata?.absenceTest ?? (assuranceState === "TESTED" ? {
+        scope: source.metadata.scope,
+        method: source.metadata.method ?? source.kind,
+        executedAt: source.metadata.executedAt ?? now.toISOString(),
+        systemVersion: source.metadata.systemVersion ?? "submitted-snapshot",
+        result: source.metadata.result ?? (passed ? "PASSED" : "UNVERIFIED")
+      } : null);
       evidence.push({
         id: stableId("evd", { sourceId, signal: "tested-absence", antiPatternId }), sourceId, path: source.path, kind: source.kind, sha256: sourceHash,
         excerpt: `Explicit test for absence of ${antiPatternId}`, signal: "tested-absence", domainIds: [], controlIds: [],
         antiPatternIds: [antiPatternId], assuranceState, polarity: "ABSENCE_TEST", eligibleForAssurance: assuranceState === "TESTED",
-        evidenceClass: "EXPLICIT_ABSENCE_TEST", stale, capturedAt: now.toISOString(), metadata: { ...source.metadata, artifactClass: sourceArtifactClass }
+        evidenceClass: "EXPLICIT_ABSENCE_TEST", stale, capturedAt: now.toISOString(), metadata: { ...source.metadata, artifactClass: sourceArtifactClass, ...(absenceTest ? { absenceTest } : {}) }
       });
     }
   }
   return { registeredSources, evidence, findings, registryHash: sha256(registeredSources) };
+}
+
+function inferredKindForRegisteredSource(source) {
+  if (source.metadata?.kind) return source.metadata.kind;
+  if (source.kind) return source.kind;
+  if (source.artifactClass === "TEST") return "TEST";
+  if (["PRODUCTION_CODE", "CONFIGURATION"].includes(source.artifactClass)) return source.artifactClass === "CONFIGURATION" ? "CONFIGURATION" : "CODE";
+  return "DOCUMENT";
+}
+
+export function registeredSourceMetadataEvidence(registeredSources = [], now = new Date()) {
+  const items = [];
+  const capturedAt = now.toISOString();
+  for (const source of registeredSources) {
+    if (!source || source.path === "intended-use-dossier.json") continue;
+    const metadata = source.metadata ?? {};
+    const kind = inferredKindForRegisteredSource(source);
+    const assuranceState = assuranceForKind(kind, metadata);
+    const stale = isStale(metadata, now);
+    const sourceHash = source.sha256;
+    const sourceId = source.id;
+    const sourceArtifactClass = source.artifactClass ?? classifyArtifact(source.path, metadata);
+
+    if (Array.isArray(metadata.controlIds) && metadata.controlIds.length) {
+      const domainIds = Array.isArray(metadata.domainIds) && metadata.domainIds.length
+        ? metadata.domainIds
+        : [...new Set(metadata.controlIds.map((id) => String(id).replace(/^CTRL-/, "")[0]).filter((id) => /^[A-F]$/.test(id)))];
+      items.push({
+        id: stableId("evd", { sourceId, signal: metadata.signal ?? "explicit-control-evidence", controlIds: metadata.controlIds, assuranceState }),
+        sourceId,
+        path: source.path,
+        kind,
+        sha256: sourceHash,
+        excerpt: `Explicit ${kind} control record (${assuranceState}) mapped to ${metadata.controlIds.join(", ")}.`,
+        signal: metadata.signal ?? "explicit-control-evidence",
+        domainIds,
+        controlIds: metadata.controlIds,
+        antiPatternIds: metadata.antiPatternIds ?? [],
+        assuranceState,
+        polarity: metadata.polarity ?? "SUPPORT",
+        eligibleForAssurance: true,
+        evidenceClass: "EXPLICIT_MAPPING",
+        stale,
+        capturedAt,
+        metadata: { ...metadata, artifactClass: sourceArtifactClass }
+      });
+    }
+
+    for (const antiPatternId of metadata.testedAbsenceOf ?? []) {
+      const passed = [metadata.executionStatus, metadata.resultStatus, metadata.status].includes("PASSED");
+      const absenceTest = metadata.absenceTest ?? (assuranceState === "TESTED" ? {
+        scope: metadata.scope,
+        method: metadata.method ?? kind,
+        executedAt: metadata.executedAt ?? capturedAt,
+        systemVersion: metadata.systemVersion ?? "submitted-snapshot",
+        result: metadata.result ?? (passed ? "PASSED" : "UNVERIFIED")
+      } : null);
+      const domainId = String(antiPatternId).replace(/^AP-/, "")[0];
+      items.push({
+        id: stableId("evd", { sourceId, signal: "tested-absence", antiPatternId }),
+        sourceId,
+        path: source.path,
+        kind,
+        sha256: sourceHash,
+        excerpt: `Explicit test record (${assuranceState}) for absence of ${antiPatternId}.`,
+        signal: "tested-absence",
+        domainIds: /^[A-F]$/.test(domainId) ? [domainId] : [],
+        controlIds: [],
+        antiPatternIds: [antiPatternId],
+        assuranceState,
+        polarity: "ABSENCE_TEST",
+        eligibleForAssurance: assuranceState === "TESTED",
+        evidenceClass: "EXPLICIT_ABSENCE_TEST",
+        stale,
+        capturedAt,
+        metadata: { ...metadata, artifactClass: sourceArtifactClass, ...(absenceTest ? { absenceTest } : {}) }
+      });
+    }
+  }
+  return items;
+}
+
+const COMPARISON_EVIDENCE_MAPPINGS = Object.freeze({
+  "agent.usesAgents": { signal: "undeclared-agent-execution", domains: ["C", "E"], controls: ["CTRL-C3", "CTRL-E4"], antiPatterns: ["AP-C3"], message: "Submitted implementation or configuration indicates agent execution that conflicts with the approved Intake declaration." },
+  "agent.canTakeActions": { signal: "undeclared-agent-action-execution", domains: ["C", "E"], controls: ["CTRL-C3", "CTRL-E4"], antiPatterns: ["AP-C3"], message: "Submitted implementation or configuration indicates action-taking capability that conflicts with the approved Intake declaration." },
+  "agent.irreversibleActions": { signal: "undeclared-irreversible-actions", domains: ["C", "E"], controls: ["CTRL-C3", "CTRL-E4"], antiPatterns: ["AP-C3"], message: "Submitted configuration indicates irreversible agent capability that conflicts with the approved Intake declaration." },
+  "agent.humanOverride": { signal: "unverified-human-override-gate", domains: ["C", "E"], controls: ["CTRL-C3", "CTRL-E4"], antiPatterns: ["AP-C3", "AP-E4"], message: "Declared human override is contradicted or lacks a corresponding gate signal in submitted implementation artifacts." },
+  "operatingBoundary.integrationScope": { signal: "undeclared-external-provider", domains: ["B", "C"], controls: ["CTRL-B1", "CTRL-C1"], antiPatterns: ["AP-C1"], message: "Submitted implementation references external model-provider integrations despite an offline or no-integration Intake declaration." },
+  "exposure.productionAccess": { signal: "undeclared-production-access", domains: ["A", "D"], controls: ["CTRL-A5", "CTRL-D1"], antiPatterns: ["AP-A5", "AP-D1"], message: "Submitted configuration enables production access that conflicts with the approved Intake declaration." },
+  "declaredTopics.minimization": { signal: "unverified-retention-implementation", domains: ["B"], controls: ["CTRL-B2"], antiPatterns: ["AP-B2"], message: "Declared minimization or retention rules lack corresponding retention, expiry, or deletion signals in submitted code." }
+});
+
+export function declarationComparisonEvidence(declarationComparison = null, now = new Date()) {
+  if (!declarationComparison?.comparisonHash || !Array.isArray(declarationComparison.rows)) return [];
+  const capturedAt = now.toISOString();
+  const items = [];
+  for (const row of declarationComparison.rows) {
+    if (!["STATIC_CONFIGURATION", "CODEBASE_IMPLEMENTATION"].includes(row.evidenceTier)) continue;
+    if (!["CONTRADICTED", "UNVERIFIED_IN_CODE"].includes(row.status)) continue;
+    const mapping = COMPARISON_EVIDENCE_MAPPINGS[row.field];
+    if (!mapping) continue;
+    const polarity = row.status === "CONTRADICTED" ? "RISK" : "RISK_PARTIAL";
+    items.push({
+      id: stableId("evd", { comparisonHash: declarationComparison.comparisonHash, field: row.field, evidenceTier: row.evidenceTier, status: row.status }),
+      sourceId: "intake-source-comparison",
+      path: "intake-source-comparison",
+      kind: "SCAN_RESULT",
+      sha256: declarationComparison.comparisonHash,
+      excerpt: mapping.message,
+      signal: mapping.signal,
+      domainIds: mapping.domains,
+      controlIds: mapping.controls,
+      antiPatternIds: mapping.antiPatterns,
+      assuranceState: "IMPLEMENTED",
+      polarity,
+      eligibleForAssurance: false,
+      evidenceClass: "AUTOMATED_INDICATOR",
+      stale: false,
+      capturedAt,
+      metadata: { comparisonField: row.field, evidenceTier: row.evidenceTier, status: row.status }
+    });
+  }
+  return items;
 }
 
 export function dossierEvidence(dossier, now = new Date()) {

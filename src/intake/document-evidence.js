@@ -1,4 +1,4 @@
-import { invariant } from "../contracts.js";
+import { ASSURANCE_STATES, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 
 export const DOCUMENT_EVIDENCE_SUMMARY_VERSION = "document-evidence-summary-1.0.0";
@@ -77,7 +77,8 @@ export function validateDocumentEvidenceSummary(summary) {
   return summary;
 }
 
-export function createDocumentEvidenceUnit({ sourceId, sourceHash, format, sourceKind, segments, findings = [] }) {
+export function createDocumentEvidenceUnit({ sourceId, sourceHash, format, sourceKind, segments, findings = [], assuranceCeiling = "DECLARED" }) {
+  invariant(ASSURANCE_STATES.includes(assuranceCeiling) && assuranceCeiling !== "FORMALLY_APPROVED", "Document evidence assurance ceiling is invalid");
   const text = segments.filter((segment) => !segment.ocr || segment.ocr.qualificationState === "QUALIFIED").map((segment) => segment.text ?? "").join("\n");
   const summary = validateDocumentEvidenceSummary({
     schemaVersion: DOCUMENT_EVIDENCE_SUMMARY_VERSION,
@@ -101,7 +102,7 @@ export function createDocumentEvidenceUnit({ sourceId, sourceHash, format, sourc
     mimeType: "application/json",
     evidenceKind: "DOCUMENT_SUMMARY",
     evidenceClass: "DERIVED_METADATA",
-    assuranceCeiling: "DECLARED",
+    assuranceCeiling,
     locator: "deterministic-summary",
     sha256: sha256(rendered),
     content: rendered,

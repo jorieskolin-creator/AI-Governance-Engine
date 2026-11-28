@@ -138,3 +138,59 @@ test("multi-tier comparison verifies additional docs, codebase implementation si
   assert.match(html, /Located in submitted snapshot|Located In Snapshot/i);
   assert.match(html, /Missing from snapshot|Missing From Snapshot/i);
 });
+
+test("safe comparison summary resolves packet unit IDs after raw-evidence release and UNVERIFIED_IN_CODE prevents false alignment", async () => {
+  const run = await createPreflight({
+    sources: [
+      {
+        path: "src/agent-runner.ts",
+        mimeType: "text/typescript",
+        content: "export function run(task: string) { return executeTool(task); }"
+      }
+    ]
+  });
+  const dossier = validateDossier({
+    name: "Bounded Agent",
+    accountableOwner: "Agent Lead",
+    intendedPurpose: "Execute bounded internal tasks with human override.",
+    targetStage: "DEPLOYMENT",
+    agent: { usesAgents: true, canTakeActions: true, irreversibleActions: false, humanOverride: true }
+  });
+  await confirmPreflightDossier(run, {
+    dossier,
+    resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile),
+    approval: { confirmed: true, actorRef: "TEST_USER" }
+  });
+
+  const comparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  const localIds = new Set(run.localSourceUnits.map((unit) => unit.id));
+  const packetUnits = run.packets.flatMap((packet) => packet.sourceUnits);
+  const packetIds = new Set(packetUnits.map((unit) => unit.id));
+
+  const safeSummary = createSafeComparisonSummary(comparison, {
+    registeredSources: run.registeredSources,
+    packetSourceUnits: packetUnits
+  });
+  const overrideFinding = safeSummary.findings.find((item) => item.field === "agent.humanOverride" && item.evidenceTier === "CODEBASE_IMPLEMENTATION");
+  assert.equal(overrideFinding?.status, "UNVERIFIED_IN_CODE");
+  assert.ok(overrideFinding.sourceUnitIds.length > 0);
+  assert.ok(overrideFinding.sourceUnitIds.every((id) => packetIds.has(id) && !localIds.has(id)));
+  assert.doesNotMatch(JSON.stringify(safeSummary), /src\/agent-runner\.ts|executeTool/);
+
+  const pkg = await assessVerifiedSolution({
+    dossier: run.approvedIntake.effectiveDossier,
+    runId: run.id,
+    registeredSources: run.registeredSources,
+    sourceIngestion: run.sourceIngestion,
+    solutionProfile: run.solutionProfile,
+    solutionModel: { facts: [] },
+    declarationComparison: comparison
+  }, { provisional: true });
+
+  assert.equal(pkg.documentationReadiness.documentationToCodeAlignment, "INCOMPLETE");
+  assert.equal(pkg.documentationReadiness.deploymentReady, false);
+  assert.ok(pkg.hardGates.some((gate) => gate.code === "DOCUMENTATION_ALIGNMENT_REQUIRED" && gate.outcome === "BLOCK"));
+  assert.ok(pkg.evidence.some((item) => item.signal === "unverified-human-override-gate" && item.polarity === "RISK_PARTIAL"));
+  const domainC = pkg.domains.find((item) => item.id === "C");
+  assert.equal(domainC.antiPatterns.find((item) => item.antiPatternId === "AP-C3")?.state, "PARTIALLY_PRESENT");
+});

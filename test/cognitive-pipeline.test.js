@@ -11,6 +11,8 @@ import { SAMPLE_REQUEST } from "../src/sample.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
+import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "../src/cognitive/domain-gap-planner.js";
+import { validateDomainGapAnalysis, validateDomainStagePacketManifest } from "../src/intake/domain-stage-packets.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 
@@ -724,4 +726,123 @@ test("cross-file retention reconciliation distinguishes covered multi-file delet
   const domainC = result.domains.find((item) => item.id === "C");
   assert.equal(domainC.antiPatterns.find((item) => item.antiPatternId === "AP-C1")?.state, "DETECTED_CANDIDATE");
   assert.equal(domainC.antiPatterns.find((item) => item.antiPatternId === "AP-C3")?.state, "DETECTED_CANDIDATE");
+});
+
+test("per-domain stage packets and AI domain semantic gap re-read recover alternate-wording excerpts while keeping silent domains uninvoked", async () => {
+  const sources = [
+    {
+      path: "docs/overview.md",
+      mimeType: "text/markdown",
+      content: "Solution name: Support Triage Helper\nIntended purpose: Route internal employee tickets."
+    },
+    {
+      path: "docs/operations-handbook.md",
+      mimeType: "text/markdown",
+      content: [
+        "Circuit-breaker cutover: switch traffic to the static queue and notify ops.lead@example.com when latency spikes.",
+        "Second-look escalation: staff may request a manual second look by a team supervisor."
+      ].join("\n")
+    }
+  ];
+
+  const run = await createPreflight(preflightInput(sources));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+
+  const initialManifest = validateDomainStagePacketManifest(run.domainStagePackets);
+  const initialGap = validateDomainGapAnalysis(run.domainGapAnalysis);
+  assert.equal(initialManifest.domains.A.density.assessmentEligible, true);
+  assert.equal(initialManifest.domains.C.signalState, "ACQUIRED_SOURCE_SILENCE");
+  assert.equal(initialManifest.domains.D.signalState, "ACQUIRED_SOURCE_SILENCE");
+  assert.equal(initialManifest.domains.E.signalState, "WEAK_EVIDENCE_DENSITY");
+  assert.ok(initialGap.summary.rereadEligibleDomainCount >= 3);
+
+  let plannerPrompt = "";
+  const plannerPolicy = modelPolicy(MOONSHOT_CREDENTIALS);
+  const plannerClient = new StructuredModelClient({
+    policy: plannerPolicy,
+    budget: new ModelBudget({ maxCalls: 2 }),
+    transport: async ({ prompt, profile }) => {
+      plannerPrompt = prompt;
+      const start = prompt.indexOf("SAFE_DOMAIN_GAP_CONTEXT\n") + "SAFE_DOMAIN_GAP_CONTEXT\n".length;
+      const context = JSON.parse(prompt.slice(start, prompt.indexOf("\nEND_SAFE_DOMAIN_GAP_CONTEXT", start)));
+      return {
+        value: {
+          suggestions: context.targetDomains.map((target) => ({
+            domain: target.domain,
+            searchThemes: target.domain === "D"
+              ? ["circuit-breaker cutover", "static queue"]
+              : target.domain === "E"
+                ? ["manual second look", "approved compliant"]
+                : ["unmatched-component-registry-phrase"],
+            synonymTerms: target.domain === "D" ? ["latency spikes"] : []
+          }))
+        },
+        responseModel: profile.model,
+        usage: { inputTokens: 40, outputTokens: 25, totalTokens: 65 }
+      };
+    }
+  });
+
+  const planned = await planDomainGapRetrieval(run, {
+    confirmed: true,
+    purpose: DOMAIN_GAP_PLANNING_PURPOSE,
+    domainGapAnalysisHash: run.domainGapAnalysis.analysisHash,
+    providers: ["MOONSHOT"]
+  }, { policy: plannerPolicy, client: plannerClient });
+
+  assert.equal(planned.status, "COMPLETED");
+  assert.doesNotMatch(plannerPrompt, /circuit-breaker cutover|manual second look|ops\.lead@example\.com/i);
+  const domainESuggestion = planned.plan.suggestions.find((item) => item.domain === "E");
+  assert.deepEqual(domainESuggestion.searchThemes, ["manual second look"]);
+
+  const reread = executeDomainGapReread(run, {
+    confirmed: true,
+    purpose: DOMAIN_LOCAL_REREAD_PURPOSE,
+    planHash: planned.plan.planHash
+  });
+  assert.ok(reread.recoveredDomainIds.includes("D"));
+  assert.ok(reread.upgradedDomainIds.includes("E"));
+  assert.ok(reread.remainingSilentDomainIds.includes("C"));
+  assert.throws(() => executeDomainGapReread(run, {
+    confirmed: true,
+    purpose: DOMAIN_LOCAL_REREAD_PURPOSE,
+    planHash: planned.plan.planHash
+  }), /not available from the current run state/i);
+
+  const allPacketText = JSON.stringify(run.packets);
+  assert.doesNotMatch(allPacketText, /ops\.lead@example\.com/);
+  assert.match(allPacketText, /REDACTED_EMAIL/);
+  assert.doesNotThrow(() => validateExecutionPacketManifest(run));
+
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, run);
+
+  const invokedDomains = new Set();
+  let domainDPrompt = "";
+  const execPolicy = modelPolicy(ALL_CREDENTIALS);
+  const execClient = new StructuredModelClient({
+    policy: execPolicy,
+    budget: new ModelBudget({ maxCalls: 120 }),
+    transport: async (args) => {
+      const domain = domainFromSchema(args.schemaName);
+      if (domain) invokedDomains.add(domain);
+      if (domain === "D") domainDPrompt = args.prompt;
+      return mockTransport(args);
+    }
+  });
+  const result = await executeCognitiveRun(run, {
+    policy: execPolicy,
+    client: execClient,
+    budget: execClient.budget,
+    knowledge: await loadKnowledgeSnapshot({ production: false })
+  });
+
+  assert.equal(invokedDomains.has("D"), true);
+  assert.equal(invokedDomains.has("E"), true);
+  assert.equal(invokedDomains.has("C"), false);
+  assert.match(domainDPrompt, /DOMAIN_EVIDENCE_STAGE_PACKET/);
+  assert.match(domainDPrompt, /domain-governance-excerpt-1\.0\.0/);
+  assert.ok(result.cognitive.lockedFindings.some((finding) => finding.domains.includes("D")));
+  assert.ok(result.cognitive.lockedFindings.some((finding) => finding.domains.includes("E")));
 });

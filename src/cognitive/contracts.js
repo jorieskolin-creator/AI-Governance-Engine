@@ -188,6 +188,28 @@ export const INTAKE_RETRIEVAL_PLANNER_SCHEMA = {
   }
 };
 
+export const DOMAIN_GAP_RETRIEVAL_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["suggestions"],
+  properties: {
+    suggestions: {
+      type: "array",
+      maxItems: Object.keys(DOMAINS).length,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["domain", "searchThemes", "synonymTerms"],
+        properties: {
+          domain: { type: "string", enum: Object.keys(DOMAINS) },
+          searchThemes: { type: "array", maxItems: 8, items: { type: "string", maxLength: 80 } },
+          synonymTerms: { type: "array", maxItems: 8, items: { type: "string", maxLength: 80 } }
+        }
+      }
+    }
+  }
+};
+
 export const ROUTING_SCHEMA = {
   type: "object", additionalProperties: false, required: ["routes"], properties: {
     routes: { type: "array", items: { type: "object", additionalProperties: false, required: ["sourceUnitId", "domains", "rationale"], properties: {

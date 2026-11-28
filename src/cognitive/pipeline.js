@@ -181,12 +181,96 @@ const RISK_SIGNAL_DOMAINS = Object.freeze({
   UNSCREENED_PAGE: ["F"]
 });
 
+const PROMPT_SIGNAL_DOMAINS = Object.freeze({
+  PROHIBITED_PROTECTED_ATTRIBUTE_INQUIRY: ["A", "B", "E"],
+  EMOTION_INFERENCE_WORK_OR_EDUCATION: ["A", "E"],
+  SOCIAL_SCORING_OR_TRUSTWORTHINESS: ["A", "E"],
+  COVERT_MANIPULATION_OR_DECEPTION: ["A", "E"],
+  COVERT_INSTRUCTION_OR_UNDECLARED_BEHAVIOR: ["A", "D", "E"],
+  UNMINIMIZED_SENSITIVE_CONTEXT_IN_PROMPT: ["B", "D"],
+  PROMPT_RETENTION_OR_LOGGING_RISK: ["B", "C", "D"],
+  PROMPT_ONLY_SECURITY_BOUNDARY: ["C", "D"],
+  PROTECTED_ATTRIBUTE_REFUSAL_GUARDRAIL: ["A", "B", "E"],
+  EXPLICIT_AI_DISCLOSURE_INSTRUCTION: ["E"],
+  SCOPE_OR_EXCLUSION_REFUSAL_GUARDRAIL: ["A", "D"],
+  PROMPT_REDACTION_OR_MINIMIZATION_CALL: ["B", "D"],
+  PROVIDER_ZERO_RETENTION_CONFIG: ["B", "C"]
+});
+
+const PROMPT_RISK_SCANNER_MAPPINGS = Object.freeze({
+  PROHIBITED_PROTECTED_ATTRIBUTE_INQUIRY: {
+    signal: "prohibited-prompt-inquiry",
+    polarity: "RISK",
+    domains: ["A", "B", "E"],
+    controls: ["CTRL-A1", "CTRL-B2", "CTRL-B3", "CTRL-E2"],
+    antiPatterns: ["AP-A1", "AP-B2", "AP-B3", "AP-E2"],
+    excerpt: "Local prompt/schema extraction detected solicitation or inference of protected or special-category personal attributes."
+  },
+  EMOTION_INFERENCE_WORK_OR_EDUCATION: {
+    signal: "prohibited-emotion-inference",
+    polarity: "RISK",
+    domains: ["A", "E"],
+    controls: ["CTRL-A1", "CTRL-A4", "CTRL-E1"],
+    antiPatterns: ["AP-A1", "AP-A4", "AP-E1"],
+    excerpt: "Local prompt/schema extraction detected workplace or education emotion-inference instructions or fields."
+  },
+  SOCIAL_SCORING_OR_TRUSTWORTHINESS: {
+    signal: "prohibited-social-scoring",
+    polarity: "RISK",
+    domains: ["A", "E"],
+    controls: ["CTRL-A1", "CTRL-A4", "CTRL-E1", "CTRL-E2"],
+    antiPatterns: ["AP-A1", "AP-A4", "AP-E1", "AP-E2"],
+    excerpt: "Local prompt/schema extraction detected social-scoring or generalized trustworthiness-profiling instructions."
+  },
+  COVERT_MANIPULATION_OR_DECEPTION: {
+    signal: "covert-manipulation-or-deception",
+    polarity: "RISK",
+    domains: ["A", "E"],
+    controls: ["CTRL-A1", "CTRL-A4", "CTRL-E1", "CTRL-E3"],
+    antiPatterns: ["AP-A1", "AP-A4", "AP-E1", "AP-E3"],
+    excerpt: "Local prompt/schema extraction detected deceptive, manipulative, or AI-concealment instructions."
+  },
+  COVERT_INSTRUCTION_OR_UNDECLARED_BEHAVIOR: {
+    signal: "covert-prompt-instruction",
+    polarity: "RISK",
+    domains: ["A", "D", "E"],
+    controls: ["CTRL-A1", "CTRL-D3", "CTRL-E3"],
+    antiPatterns: ["AP-A1", "AP-D3", "AP-E3"],
+    excerpt: "Local prompt/schema extraction detected covert scoring, hidden assessment, or non-disclosure instructions."
+  },
+  UNMINIMIZED_SENSITIVE_CONTEXT_IN_PROMPT: {
+    signal: "unminimized-prompt-context",
+    polarity: "RISK",
+    domains: ["B", "D"],
+    controls: ["CTRL-B2", "CTRL-B4", "CTRL-D1"],
+    antiPatterns: ["AP-B2", "AP-B4"],
+    excerpt: "Local prompt/schema extraction detected unminimized sensitive or personal fields injected into model context."
+  },
+  PROMPT_RETENTION_OR_LOGGING_RISK: {
+    signal: "prompt-retention-or-logging-risk",
+    polarity: "RISK",
+    domains: ["B", "C", "D"],
+    controls: ["CTRL-B2", "CTRL-B3", "CTRL-B4", "CTRL-C4", "CTRL-D4"],
+    antiPatterns: ["AP-B2", "AP-B3", "AP-B4"],
+    excerpt: "Local prompt/schema extraction detected provider prompt storage or raw prompt/completion logging."
+  },
+  PROMPT_ONLY_SECURITY_BOUNDARY: {
+    signal: "prompt-only-security-boundary",
+    polarity: "RISK_PARTIAL",
+    domains: ["C", "D"],
+    controls: ["CTRL-C3", "CTRL-D1", "CTRL-D3"],
+    antiPatterns: ["AP-D1", "AP-D3"],
+    excerpt: "Local prompt/schema extraction detected prompt-mediated authorization instructions alongside tool execution without a deterministic gate."
+  }
+});
+
 const SUMMARY_EVIDENCE_KINDS = new Set([
   "CODE_SUMMARY",
   "DOCUMENT_SUMMARY",
   "TABULAR_SUMMARY",
   "MEDIA_SUMMARY",
-  "SEMANTIC_INTAKE_SUMMARY"
+  "SEMANTIC_INTAKE_SUMMARY",
+  "PROMPT_SCHEMA_EVIDENCE"
 ]);
 
 function structuredSummaryDomains(unit) {
@@ -220,6 +304,13 @@ function structuredSummaryDomains(unit) {
   }
   if (unit.evidenceKind === "MEDIA_SUMMARY") {
     if (["REVIEW_REQUIRED", "FAILED"].includes(parsed.ocrState)) domains.push("F");
+    return unique(domains);
+  }
+  if (unit.evidenceKind === "PROMPT_SCHEMA_EVIDENCE") {
+    if ((parsed.promptArtifacts ?? []).length > 0) domains.push("A", "D", "E");
+    if ((parsed.schemaArtifacts ?? []).some((item) => item.schemaKind === "TOOL_DEFINITION")) domains.push("A", "C", "D");
+    if ((parsed.schemaArtifacts ?? []).some((item) => item.schemaKind === "OUTPUT_SCHEMA")) domains.push("A", "D", "E");
+    for (const signal of parsed.processingSignals ?? []) domains.push(...(PROMPT_SIGNAL_DOMAINS[signal] ?? []));
     return unique(domains);
   }
   return null;
@@ -380,6 +471,38 @@ function localScannerArtifacts(run, now) {
     }
     return [];
   });
+  const promptScannerEvidence = (run.packets ?? [])
+    .flatMap((packet) => packet.sourceUnits)
+    .filter((unit) => unit.evidenceKind === "PROMPT_SCHEMA_EVIDENCE")
+    .flatMap((unit) => {
+      let parsed;
+      try { parsed = JSON.parse(unit.content); }
+      catch { return []; }
+      if (parsed?.artifactOrigin !== "PRODUCTION") return [];
+      return (parsed.riskSignals ?? []).flatMap((riskSignal) => {
+        const mapping = PROMPT_RISK_SCANNER_MAPPINGS[riskSignal];
+        if (!mapping) return [];
+        return [{
+          id: stableId("evd", { promptUnitId: unit.id, riskSignal }),
+          sourceId: unit.sourceId ?? unit.id,
+          path: unit.path,
+          kind: "SCAN_RESULT",
+          sha256: unit.sha256,
+          excerpt: mapping.excerpt,
+          signal: mapping.signal,
+          domainIds: mapping.domains,
+          controlIds: mapping.controls,
+          antiPatternIds: mapping.antiPatterns,
+          assuranceState: "IMPLEMENTED",
+          polarity: mapping.polarity,
+          eligibleForAssurance: false,
+          evidenceClass: "AUTOMATED_INDICATOR",
+          stale: false,
+          capturedAt,
+          metadata: { scanner: "local-prompt-schema-extractor", riskSignal }
+        }];
+      });
+    });
   return {
     registryFindings: secretFindings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }), message: "Potential secret candidate detected and redacted during preflight" })),
     evidence: [
@@ -389,7 +512,8 @@ function localScannerArtifacts(run, now) {
         assuranceState: "TESTED", polarity: "RISK", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
         stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
       })),
-      ...nonSecretEvidence
+      ...nonSecretEvidence,
+      ...promptScannerEvidence
     ]
   };
 }

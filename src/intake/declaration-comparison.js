@@ -2,6 +2,7 @@ import { classifyArtifact, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { discoverSolutionProfile, flattenDossier } from "../core/solution-profile.js";
 import { discoverDeclaredTopics } from "./documentation-input.js";
+import { scanSourcePromptAndSchemaSignals } from "./prompt-schema-evidence.js";
 
 export const COMPARISON_VERSION = "intake-source-comparison/1.1.0";
 export const SAFE_COMPARISON_SUMMARY_VERSION = "intake-comparison-summary-1.0.0";
@@ -27,6 +28,7 @@ const testCodePath = /(?:^|\/)(?:tests?|specs?|__tests__)(?:\/|$)|(?:^|[._-])(?:
 const docsDirPath = /(?:^|\/)(?:documentation|docs)(?:\/|$)/i;
 const readme = /(?:^|\/)readme(?:\.[^/]*)?$/i;
 const manifestOrDeployConfig = /(?:^|\/)(?:package\.json|pyproject\.toml|cargo\.toml|go\.mod|dockerfile(?:\.[^/]*)?|railway\.json|vercel\.json|\.env\.example)$/i;
+const dedicatedPromptPath = /(?:^|\/)(?:prompts?|instructions?|system[-_]?prompts?)(?:\/|$)|(?:\.prompt\.(?:md|txt|ya?ml|json)$)|(?:^|\/)(?:system[-_]?prompt|developer[-_]?prompt|user[-_]?prompt)\.(?:md|txt|ya?ml|json)$/i;
 
 const AGENT_EXECUTION_CODE_PATTERN = /\b(?:tool_calls|toolChoice|function_call|executeTool|execute_tool|AgentExecutor|createReactAgent)\b/;
 const EXTERNAL_PROVIDER_PATTERN = /\b(?:@anthropic-ai\/sdk|@google\/genai|@google-cloud\/vertexai|@aws-sdk\/client-bedrock|api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY)\b/;
@@ -108,7 +110,7 @@ function compareCodebaseImplementation(snapshot, units) {
     && unit.path !== "intended-use-dossier.json"
     && !fixtureOrSamplePath.test(unit.path)
     && !testCodePath.test(unit.path)
-    && (classifyArtifact(unit.path) === "PRODUCTION_CODE" || manifestOrDeployConfig.test(unit.path)));
+    && (classifyArtifact(unit.path) === "PRODUCTION_CODE" || manifestOrDeployConfig.test(unit.path) || dedicatedPromptPath.test(unit.path)));
   if (!codeUnits.length) return rows;
 
   const agentExecUnits = codeUnits.filter((unit) => classifyArtifact(unit.path) === "PRODUCTION_CODE" && AGENT_EXECUTION_CODE_PATTERN.test(unit.content));
@@ -142,9 +144,89 @@ function compareCodebaseImplementation(snapshot, units) {
   }
 
   const minimization = snapshot.declaredDocumentation?.topics?.minimization?.value ?? "";
-  if (minimization && /\b(?:retain|retention|purge|delete|ttl|expire|minimi[sz])\b/i.test(minimization)) {
+  const promptScannedUnits = codeUnits.map((unit) => ({
+    unit,
+    scanned: scanSourcePromptAndSchemaSignals({
+      path: unit.path,
+      sourceKind: unit.evidenceKind ?? "CODE",
+      content: unit.content
+    })
+  })).filter(({ scanned }) => scanned.artifactOrigin === "PRODUCTION");
+  const unitsWithPromptSignal = (...signals) => promptScannedUnits
+    .filter(({ scanned }) => signals.some((signal) => scanned.riskSignals.includes(signal)))
+    .map(({ unit }) => unit);
+
+  const prohibitedPracticeUnits = unitsWithPromptSignal(
+    "EMOTION_INFERENCE_WORK_OR_EDUCATION",
+    "SOCIAL_SCORING_OR_TRUSTWORTHINESS",
+    "COVERT_MANIPULATION_OR_DECEPTION"
+  );
+  if (dossier.classification?.prohibitedPractice === false && prohibitedPracticeUnits.length) {
+    rows.push(comparison(
+      "classification.prohibitedPractice",
+      "CODEBASE_IMPLEMENTATION",
+      false,
+      [{ value: "PROHIBITED_PRACTICE_PROMPT_OR_SCHEMA_SIGNAL", citations: prohibitedPracticeUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "CRITICAL"
+    ));
+  }
+
+  const protectedInquiryUnits = unitsWithPromptSignal("PROHIBITED_PROTECTED_ATTRIBUTE_INQUIRY");
+  if (dossier.data?.specialCategoryData === false && protectedInquiryUnits.length) {
+    rows.push(comparison(
+      "data.specialCategoryData",
+      "CODEBASE_IMPLEMENTATION",
+      false,
+      [{ value: "PROTECTED_OR_SPECIAL_CATEGORY_PROMPT_INQUIRY", citations: protectedInquiryUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "CRITICAL"
+    ));
+  }
+
+  const unminimizedPersonalUnits = unitsWithPromptSignal(
+    "PROHIBITED_PROTECTED_ATTRIBUTE_INQUIRY",
+    "UNMINIMIZED_SENSITIVE_CONTEXT_IN_PROMPT"
+  );
+  if (dossier.data?.personalData === false && unminimizedPersonalUnits.length) {
+    rows.push(comparison(
+      "data.personalData",
+      "CODEBASE_IMPLEMENTATION",
+      false,
+      [{ value: "SENSITIVE_OR_PERSONAL_DATA_IN_PROMPT_OR_SCHEMA", citations: unminimizedPersonalUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      "HIGH"
+    ));
+  }
+
+  const covertOrProhibitedPromptUnits = unitsWithPromptSignal(
+    "PROHIBITED_PROTECTED_ATTRIBUTE_INQUIRY",
+    "COVERT_INSTRUCTION_OR_UNDECLARED_BEHAVIOR"
+  );
+  if (covertOrProhibitedPromptUnits.length && Array.isArray(dossier.operatingBoundary?.excludedUses) && dossier.operatingBoundary.excludedUses.length) {
+    rows.push(comparison(
+      "operatingBoundary.excludedUses",
+      "CODEBASE_IMPLEMENTATION",
+      dossier.operatingBoundary.excludedUses,
+      [{ value: "UNDECLARED_OR_PROHIBITED_PROMPT_INSTRUCTION", citations: covertOrProhibitedPromptUnits.slice(0, 5).map(cite) }],
+      "CONTRADICTED",
+      protectedInquiryUnits.length ? "CRITICAL" : "HIGH"
+    ));
+  }
+
+  const retentionLeakUnits = unitsWithPromptSignal("PROMPT_RETENTION_OR_LOGGING_RISK");
+  if (minimization && /\b(?:retain|retention|purge|delete|ttl|expire|minimi[sz]|no\s+log)/i.test(minimization)) {
     const retentionUnits = codeUnits.filter((unit) => RETENTION_CODE_PATTERN.test(unit.content));
-    if (retentionUnits.length) {
+    if (retentionLeakUnits.length) {
+      rows.push(comparison(
+        "declaredTopics.minimization",
+        "CODEBASE_IMPLEMENTATION",
+        minimization,
+        [{ value: "PROMPT_RETENTION_OR_RAW_LOGGING_DETECTED", citations: retentionLeakUnits.slice(0, 5).map(cite) }],
+        "CONTRADICTED",
+        "HIGH"
+      ));
+    } else if (retentionUnits.length) {
       rows.push(comparison("declaredTopics.minimization", "CODEBASE_IMPLEMENTATION", minimization, [{ value: minimization, citations: retentionUnits.slice(0, 5).map(cite) }], "ALIGNED", null));
     } else {
       rows.push(comparison("declaredTopics.minimization", "CODEBASE_IMPLEMENTATION", minimization, [], "UNVERIFIED_IN_CODE", "LOW"));

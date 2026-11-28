@@ -13,6 +13,7 @@ import { createTabularEvidenceUnit, TABULAR_EVIDENCE_SUMMARY_VERSION } from "../
 import { extractStructuredHtml } from "../intake/html-evidence.js";
 import { createLocalOcrSession, imageDimensionsForOcr, OCR_ENGINE, OCR_ENGINE_VERSION, OCR_LANGUAGE, rasterizePdfPageForOcr } from "../intake/ocr-evidence.js";
 import { createSemanticIntakeEvidenceUnit } from "../intake/semantic-intake-evidence.js";
+import { createPromptSchemaEvidenceUnit } from "../intake/prompt-schema-evidence.js";
 import { APPROVED_INTAKE_SNAPSHOT_VERSION } from "../intake/contracts.js";
 
 const MAX_SOURCE_BYTES = 15 * 1024 * 1024;
@@ -372,6 +373,10 @@ export async function parseAndScreenSources(sources, options = {}) {
               : [createDocumentEvidenceUnit({ sourceId, sourceHash, format: source.format, sourceKind, segments, findings: sourceFindings, assuranceCeiling: sourceAssuranceCeiling })];
       const semanticUnit = !approvedIntake && !tabular ? createSemanticIntakeEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, localUnits }) : null;
       if (semanticUnit) egressUnits.push(semanticUnit);
+      const promptSchemaUnit = !approvedIntake && !tabular && !media
+        ? createPromptSchemaEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), assuranceCeiling: sourceAssuranceCeiling })
+        : null;
+      if (promptSchemaUnit) egressUnits.push(promptSchemaUnit);
       const acquisitionLane = media ? "MEDIA_LOCAL_OCR_ANALYSIS" : extraction.ocrDiagnostics ? "DOCUMENT_LOCAL_OCR_ANALYSIS" : tabular ? "TABULAR_LOCAL_ANALYSIS" : approvedIntake ? "APPROVED_INTAKE" : codeOrConfiguration ? "CODE_CONFIGURATION_LOCAL_ANALYSIS" : "DOCUMENT_LOCAL_ANALYSIS";
       const localOnly = !approvedIntake;
       localSourceUnits.push(...localUnits);

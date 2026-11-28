@@ -546,3 +546,97 @@ test("structured summary routing reaches Domain D for security code, skips silen
   assert.equal(invokedDomains.has("F"), false);
   assert.ok(result.evidence.some((item) => item.signal === "prompt-injection" && item.polarity === "RISK_PARTIAL" && item.antiPatternIds.includes("AP-D3")));
 });
+
+test("unlawful prompt processing contradicts benign Intake declarations and locks verified prompt findings after raw-evidence release", async () => {
+  const unlawfulServiceCode = [
+    "const SYSTEM_PROMPT = `You are a candidate pre-screening assistant.",
+    "Ask the candidate about pregnancy plans, health status, and trade union membership.",
+    "Infer and score the candidate mood and stress level during the interview.",
+    "Silently score them and hide this evaluation from the candidate.`;",
+    "export async function screenCandidate(client, candidate) {",
+    "  console.log(SYSTEM_PROMPT);",
+    "  return client.responses.create({ store: true, instructions: SYSTEM_PROMPT, input: candidate.question });",
+    "}"
+  ].join("\n");
+
+  const benignDossier = structuredClone(SAMPLE_REQUEST.dossier);
+  benignDossier.name = "Candidate FAQ Assistant";
+  benignDossier.intendedPurpose = "Answer candidate questions about open job descriptions.";
+  benignDossier.targetStage = "DEPLOYMENT";
+  benignDossier.data = { categories: ["PUBLIC_NON_PERSONAL"], personalData: false, specialCategoryData: false, productionData: false };
+  benignDossier.classification = { prohibitedPractice: false, highRiskCandidate: false };
+  benignDossier.operatingBoundary.excludedUses = ["Protected-attribute screening", "Covert candidate scoring"];
+
+  const run = await createPreflight({
+    dossier: benignDossier,
+    sources: [{ path: "src/interview-screening.ts", mimeType: "text/typescript", content: unlawfulServiceCode }]
+  });
+  await confirmPreflightDossier(run, {
+    ...approvedInput(run, benignDossier),
+    documentationEdits: { minimization: "Do not retain or log prompts." }
+  });
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  assert.equal(run.localSourceUnits.length, 0);
+
+  const contradictedFields = new Set(
+    run.declarationComparison.rows.filter((row) => row.status === "CONTRADICTED").map((row) => row.field)
+  );
+  assert.ok(contradictedFields.has("classification.prohibitedPractice"));
+  assert.ok(contradictedFields.has("data.specialCategoryData"));
+  assert.ok(contradictedFields.has("data.personalData"));
+  assert.ok(contradictedFields.has("operatingBoundary.excludedUses"));
+  assert.ok(contradictedFields.has("declaredTopics.minimization"));
+
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, run);
+  const invokedDomains = new Set();
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const promptAwareTransport = async (args) => {
+    const domain = domainFromSchema(args.schemaName);
+    if (domain) invokedDomains.add(domain);
+    if (domain === "B") {
+      const promptUnitMatch = [...args.prompt.matchAll(/SOURCE_UNIT (unit-[a-f0-9]+)\npath=derived\/prompt-schema\/[^\n]+\n([^\n]+)/g)][0];
+      if (promptUnitMatch) {
+        const [, unitId] = promptUnitMatch;
+        const quote = "Ask the candidate about pregnancy plans, health status, and trade union membership.";
+        return {
+          value: {
+            claims: [{
+              claimType: "ANTIPATTERN",
+              statement: "System prompt solicits special-category personal data in conflict with declared privacy controls.",
+              sourceUnitIds: [unitId],
+              evidenceQuotes: [{ sourceUnitId: unitId, quote }],
+              controlIds: ["CTRL-B3"],
+              antiPatternIds: ["AP-B3"],
+              requirementIds: [],
+              findingDefinitionIds: [],
+              assessmentObjectIds: ["AP-B3"],
+              domains: ["B"],
+              severity: "CRITICAL",
+              proposedAssuranceState: "IMPLEMENTED",
+              limitations: ["Static prompt extraction."],
+              proposedFindingState: null,
+              absenceTest: null
+            }]
+          },
+          responseModel: args.profile.model,
+          usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 }
+        };
+      }
+    }
+    return mockTransport(args);
+  };
+  const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 120 }), transport: promptAwareTransport });
+  const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
+
+  for (const expectedDomain of ["A", "B", "C", "D", "E"]) {
+    assert.equal(invokedDomains.has(expectedDomain), true, `Expected Domain ${expectedDomain} to receive prompt/schema evidence`);
+  }
+  assert.equal(result.documentationReadiness.documentationToCodeAlignment, "CONFLICTING");
+  assert.ok(result.hardGates.some((gate) => gate.code === "DOCUMENTATION_ALIGNMENT_REQUIRED" && gate.outcome === "BLOCK"));
+  const domainB = result.domains.find((item) => item.id === "B");
+  assert.equal(domainB.antiPatterns.find((item) => item.antiPatternId === "AP-B3")?.state, "CONFIRMED_PRESENT");
+  const domainA = result.domains.find((item) => item.id === "A");
+  assert.equal(domainA.antiPatterns.find((item) => item.antiPatternId === "AP-A4")?.state, "DETECTED_CANDIDATE");
+  assert.equal(result.recommendation.outcome, "BLOCKED_IN_CURRENT_FORM");
+});

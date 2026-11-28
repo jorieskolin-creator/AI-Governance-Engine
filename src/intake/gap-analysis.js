@@ -6,6 +6,7 @@ import { INTAKE_CANDIDATE_PACKAGE_VERSION, validateIntakeCandidatePackage } from
 import { validateDocumentEvidenceSummary } from "./document-evidence.js";
 import { INTAKE_FIELD_REGISTRY } from "./field-registry.js";
 import { classifyIntakeSearchEvidence, INTAKE_SEARCH_REGISTRY, intakeSearchField } from "./search-registry.js";
+import { validatePromptSchemaEvidence } from "./prompt-schema-evidence.js";
 import { validateSemanticIntakeEvidence } from "./semantic-intake-evidence.js";
 import { validateTabularEvidenceSummary } from "./tabular-evidence.js";
 
@@ -54,6 +55,7 @@ function safeSignals(providerUnits) {
     if (unit.evidenceKind === "DOCUMENT_SUMMARY") add("DOCUMENT_TOPIC", validateDocumentEvidenceSummary(summary).topicSignals);
     else if (unit.evidenceKind === "CODE_SUMMARY") add("CODE_CAPABILITY", validateCodeEvidenceSummary(summary).capabilitySignals);
     else if (unit.evidenceKind === "TABULAR_SUMMARY") add("TABULAR_SEMANTIC", validateTabularEvidenceSummary(summary).semanticSignals);
+    else if (unit.evidenceKind === "PROMPT_SCHEMA_EVIDENCE") validatePromptSchemaEvidence(summary);
     else if (unit.evidenceKind === "SEMANTIC_INTAKE_SUMMARY") {
       const observations = validateSemanticIntakeEvidence(summary).observations;
       add("SEMANTIC_OBSERVATION", observations.map((observation) => `${observation.conceptType}.${observation.conceptId}`));

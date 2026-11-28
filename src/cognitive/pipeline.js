@@ -20,6 +20,7 @@ import {
 import { completeCognitiveStep, createCognitiveStepLedger, startCognitiveStep } from "./orchestration.js";
 import { rethrowFatal } from "./failure-policy.js";
 import { createSafeComparisonSummary, validateDeclarationComparison } from "../intake/declaration-comparison.js";
+import { buildDomainStagePackets, validateDomainStagePacketManifest } from "../intake/domain-stage-packets.js";
 
 const HIGH_INTEGRITY = new Set(["HIGH", "CRITICAL"]);
 const unique = (values) => [...new Set(values.filter(Boolean))];
@@ -340,7 +341,8 @@ const SUMMARY_EVIDENCE_KINDS = new Set([
   "MEDIA_SUMMARY",
   "SEMANTIC_INTAKE_SUMMARY",
   "PROMPT_SCHEMA_EVIDENCE",
-  "IMPLEMENTATION_GOVERNANCE_EVIDENCE"
+  "IMPLEMENTATION_GOVERNANCE_EVIDENCE",
+  "DOMAIN_GOVERNANCE_EXCERPT"
 ]);
 
 function structuredSummaryDomains(unit) {
@@ -390,6 +392,10 @@ function structuredSummaryDomains(unit) {
     for (const signal of parsed.governanceSignals ?? []) domains.push(...(IMPLEMENTATION_SIGNAL_DOMAINS[signal] ?? []));
     return unique(domains);
   }
+  if (unit.evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT") {
+    for (const binding of parsed.domainBindings ?? []) domains.push(binding.domain);
+    return unique(domains);
+  }
   return null;
 }
 
@@ -415,17 +421,24 @@ function localRouting(sourceUnits) {
   return { routes, ambiguous };
 }
 
-function rawPacketsForDomain(run, routes, domain) {
+function rawPacketsForDomain(run, routes, domain, stagePacket = null) {
+  const stageAdmittedIds = stagePacket ? new Set(stagePacket.admittedUnitIds) : null;
   const routedPackets = run.packets.map((packet) => {
-    const sourceUnits = packet.sourceUnits.filter((unit) => routes.get(unit.id)?.includes(domain));
+    const sourceUnits = packet.sourceUnits.filter((unit) => {
+      if (unit.path === "intended-use-dossier.json") return true;
+      if (stageAdmittedIds) {
+        return stageAdmittedIds.has(unit.id) || (!SUMMARY_EVIDENCE_KINDS.has(unit.evidenceKind) && routes.get(unit.id)?.includes(domain));
+      }
+      return routes.get(unit.id)?.includes(domain);
+    });
     return { ...packet, approvedHash: packet.hash, sourceUnits, hash: sha256(sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 }))) };
   }).filter((packet) => packet.sourceUnits.length);
   const hasNonDeclarationEvidence = routedPackets.some((packet) => packet.sourceUnits.some((unit) => unit.path !== "intended-use-dossier.json"));
   return hasNonDeclarationEvidence ? routedPackets : [];
 }
 
-function packetsForDomain(run, provider, routes, domain) {
-  return transmittedPackets(run, provider, rawPacketsForDomain(run, routes, domain));
+function packetsForDomain(run, provider, routes, domain, stagePacket = null) {
+  return transmittedPackets(run, provider, rawPacketsForDomain(run, routes, domain, stagePacket));
 }
 
 async function mapLimitSettled(items, limit, worker) {
@@ -831,6 +844,10 @@ export async function executeCognitiveRun(run, options = {}) {
   await finishOrchestrationStep(run, "SOLUTION_UNDERSTANDING", solutionStepStatus, { outputHash: solutionModel.hash }, onCheckpoint);
 
   stage(run, "PACKET_ROUTING", "RUNNING"); const routing = localRouting(sourceUnits);
+  const stagePacketManifest = run.domainStagePackets
+    ? validateDomainStagePacketManifest(run.domainStagePackets)
+    : buildDomainStagePackets({ packets: run.packets, dlpFindings: run.dlpFindings, sourceIngestion: run.sourceIngestion });
+  run.domainStagePackets = stagePacketManifest;
   await beginOrchestrationStep(run, "PACKET_ROUTING", onCheckpoint);
   if (routing.ambiguous.length) {
     try {
@@ -844,22 +861,23 @@ export async function executeCognitiveRun(run, options = {}) {
     } catch (error) { rethrowFatal(error); run.trace.push({ stage: "PACKET_ROUTING", status: "SEMANTIC_FALLBACK", at: new Date().toISOString(), error: error.message }); }
     for (const unit of routing.ambiguous) if (!routing.routes.has(unit.id)) routing.routes.set(unit.id, Object.keys(DOMAINS));
   }
-  stage(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length });
-  await finishOrchestrationStep(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length }, onCheckpoint);
+  stage(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash });
+  await finishOrchestrationStep(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash }, onCheckpoint);
 
   stage(run, "DOMAIN_ASSESSMENT", "RUNNING");
   await beginOrchestrationStep(run, "DOMAIN_ASSESSMENT", onCheckpoint);
   const domainResults = await mapLimitSettled(Object.keys(DOMAINS), options.domainConcurrency ?? 3, async (domain) => {
     stage(run, `DOMAIN_${domain}`, "RUNNING");
     const workItems = assessmentWorkItems(knowledge, run.dossier, domain);
-    const rawPackets = rawPacketsForDomain(run, routing.routes, domain);
+    const domainStagePacket = stagePacketManifest.domains[domain];
+    const rawPackets = rawPacketsForDomain(run, routing.routes, domain, domainStagePacket);
     if (!rawPackets.length) {
       const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: "NO_EVIDENCE_FOUND", scope: "NO_RELEVANT_EVIDENCE_PACKET" }));
-      stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: "NO_RELEVANT_PACKET", assessedObjectCount: assessmentResults.length });
+      stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: domainStagePacket?.signalState ?? "NO_RELEVANT_PACKET", assessedObjectCount: assessmentResults.length });
       return { domain, status: "COMPLETED", claims: [], assessmentResults };
     }
     const profiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, rawPackets, { requireAll: false });
-    const packets = packetsForDomain(run, profiles[0].provider, routing.routes, domain);
+    const packets = packetsForDomain(run, profiles[0].provider, routing.routes, domain, domainStagePacket);
     if (!packets.length) throw new Error(`No approved evidence packet is available to the selected ${domain} assessor`);
     const created = []; let lastProfile = profiles[0];
     for (const batch of batches(workItems)) {
@@ -868,7 +886,8 @@ export async function executeCognitiveRun(run, options = {}) {
         profile: profiles[0], fallbackProfiles: profiles.slice(1),
         prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
           declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
-          comparisonSummary }),
+          comparisonSummary,
+          domainStagePacket }),
         schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA,
         packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.domain
       });

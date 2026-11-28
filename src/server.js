@@ -20,6 +20,7 @@ import { buildDeclarationComparison, validateDeclarationComparison } from "./int
 import { createAcquiredFactSelectionUnit, validateAcquiredFactPackage } from "./intake/acquired-facts.js";
 import { setAcquisitionGenAiStatus } from "./intake/acquisition-diagnostics.js";
 import { planIntakeRetrieval, RETRIEVAL_PLANNING_PURPOSE } from "./cognitive/retrieval-planner.js";
+import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "./cognitive/domain-gap-planner.js";
 import { COGNITIVE_PROVIDERS } from "./cognitive/provider-adapters.js";
 import { executeLocalReread, LOCAL_REREAD_PURPOSE } from "./intake/local-reread.js";
 import { createCognitiveStepLedger, prepareInterruptedRunRestart, recoveredExecutionDataUnavailable, RECOVERY_RESTART_PURPOSE, releaseLocalEvidenceForCognitiveExecution } from "./cognitive/orchestration.js";
@@ -309,6 +310,17 @@ function publicRunView(run) {
     } : null,
     packets: (run.packets ?? []).map((packet) => ({ id: packet.id, hash: packet.hash, transmissionState: packet.transmissionState })),
     executionPacketManifest: run.executionPacketManifest ?? null,
+    domainStagePackets: run.domainStagePackets ? {
+      schemaVersion: run.domainStagePackets.schemaVersion,
+      manifestHash: run.domainStagePackets.manifestHash,
+      domains: Object.fromEntries(Object.entries(run.domainStagePackets.domains).map(([domain, pkt]) => [domain, {
+        signalState: pkt.signalState,
+        includedUnitCount: pkt.density.includedUnitCount,
+        targetedObjectCoveragePercent: pkt.density.targetedObjectCoveragePercent,
+        assessmentEligible: pkt.density.assessmentEligible,
+        stagePacketHash: pkt.stagePacketHash
+      }]))
+    } : null,
     solutionProfile: run.solutionProfile,
     stepLedger: run.stepLedger ? {
       schemaVersion: run.stepLedger.schemaVersion,
@@ -609,6 +621,66 @@ const server = http.createServer(async (request, response) => {
           throw error;
         } finally { await runStore.releaseLease(run.id); }
       });
+    }
+    const domainGapPlanMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/domain-gap-plan$/);
+    if (request.method === "POST" && domainGapPlanMatch) {
+      const run = await runStore.get(domainGapPlanMatch[1]);
+      if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
+      if (run.status !== "AWAITING_TRANSMISSION_APPROVAL" || run.stage !== "INTAKE_CONFIRMED") return sendJson(response, 409, { error: `Domain gap retrieval planning is not available while the run is ${run.status} at ${run.stage}` });
+      if (!run.localSourceUnits?.length) return sendJson(response, 409, { error: "Process-local source material is unavailable; re-upload evidence if semantic gap re-read is needed" });
+      const consent = await readJson(request);
+      if (consent?.confirmed !== true || consent?.purpose !== DOMAIN_GAP_PLANNING_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before requesting GenAI domain gap planning" });
+      if (consent.domainGapAnalysisHash !== run.domainGapAnalysis?.analysisHash) return sendJson(response, 409, { error: "The reviewed domain gap analysis is no longer current" });
+      if (!Array.isArray(consent.providers) || !consent.providers.length || new Set(consent.providers).size !== consent.providers.length || consent.providers.some((provider) => !COGNITIVE_PROVIDERS.includes(provider))) return sendJson(response, 400, { error: "At least one unique, supported provider must be explicitly approved" });
+      if (!run.domainGapAnalysis?.summary?.rereadEligibleDomainCount) return sendJson(response, 409, { error: "No low-density domain retrieval opportunity is available" });
+      if (run.domainRetrievalPlan) return sendJson(response, 200, run.domainRetrievalPlan);
+      if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run mutation is already owned by another worker" });
+      try {
+        try {
+          if (!rateAllowed(request)) throw Object.assign(new Error("Cognitive domain gap planning rate limit exceeded"), { statusCode: 429 });
+          const result = await planDomainGapRetrieval(run, consent, { policy: acquisitionAssistancePolicy(), knowledge });
+          await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
+          logOperational("INFO", "domain_gap_planning_completed", {
+            requestId, runId: run.id, runStatus: run.status, runStage: run.stage,
+            provider: result.plan?.provider, configuredModel: result.plan?.configuredModel,
+            candidateCount: result.plan?.suggestions?.length ?? 0
+          });
+          return sendJson(response, 200, result);
+        } catch (error) {
+          if (!run.domainRetrievalPlan) {
+            run.domainRetrievalPlan = { status: "UNAVAILABLE", failureCode: safeFailureCode(error), policy: "Deterministic domain stage packets remain unchanged." };
+          }
+          await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
+          logOperational("WARN", "domain_gap_planning_unavailable", { requestId, runId: run.id, runStatus: run.status, runStage: run.stage, failureCode: run.domainRetrievalPlan.failureCode });
+          return sendJson(response, 200, run.domainRetrievalPlan);
+        }
+      } finally { await runStore.releaseLease(run.id); }
+    }
+    const domainGapRereadMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/domain-gap-plan\/execute$/);
+    if (request.method === "POST" && domainGapRereadMatch) {
+      const run = await runStore.get(domainGapRereadMatch[1]);
+      if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
+      if (run.status !== "AWAITING_TRANSMISSION_APPROVAL" || run.stage !== "INTAKE_CONFIRMED" || run.domainRetrievalPlan?.status !== "COMPLETED" || run.domainLocalReread) return sendJson(response, 409, { error: "Domain local re-read is not available from the current run state" });
+      if (!run.localSourceUnits?.length) return sendJson(response, 409, { error: "Process-local source material is unavailable" });
+      const consent = await readJson(request);
+      if (consent?.confirmed !== true || consent?.purpose !== DOMAIN_LOCAL_REREAD_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before executing domain local re-read" });
+      if (consent.planHash !== run.domainRetrievalPlan.plan.planHash) return sendJson(response, 409, { error: "The reviewed domain retrieval plan is no longer current" });
+      if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run mutation is already owned by another worker" });
+      try {
+        try {
+          const result = executeDomainGapReread(run, consent);
+          await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
+          logOperational("INFO", "domain_local_reread_completed", {
+            requestId, runId: run.id, runStatus: run.status, runStage: run.stage,
+            recoveredCount: result.recoveredDomainIds.length,
+            remainingUnknownCount: result.remainingSilentDomainIds.length
+          });
+          return sendJson(response, 200, { reread: result, preflight: publicPreflightView(run) });
+        } catch {
+          logOperational("WARN", "domain_local_reread_failed", { requestId, runId: run.id, runStatus: run.status, runStage: run.stage, failureCode: "DOMAIN_LOCAL_REREAD_FAILED" });
+          return sendJson(response, 422, { error: "The bounded domain local re-read did not complete; domain stage packets remain unchanged", failureCode: "DOMAIN_LOCAL_REREAD_FAILED" });
+        }
+      } finally { await runStore.releaseLease(run.id); }
     }
     const executeMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/execute$/);
     if (request.method === "POST" && executeMatch) {

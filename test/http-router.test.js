@@ -216,6 +216,20 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     });
     assert.equal(browserConfirm.status, 200);
     assert.equal(browserConfirm.body.stage, "INTAKE_CONFIRMED");
+    assert.ok(browserConfirm.body.domainStagePackets?.manifestHash);
+    assert.ok(browserConfirm.body.domainGapAnalysis?.analysisHash);
+    assert.equal(browserConfirm.body.domainStagePackets.domains.B.signalState, "ACQUIRED_SOURCE_SILENCE");
+    const unapprovedDomainGapPlan = await request(baseUrl, `/api/v2/runs/${encodeURIComponent(browserPreflight.body.runId)}/domain-gap-plan`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    assert.equal(unapprovedDomainGapPlan.status, 400);
+    assert.match(unapprovedDomainGapPlan.body.error, /explicit confirmation/i);
+    const unavailableDomainReread = await request(baseUrl, `/api/v2/runs/${encodeURIComponent(browserPreflight.body.runId)}/domain-gap-plan/execute`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    assert.equal(unavailableDomainReread.status, 409);
     assert.equal(browserConfirm.body.solutionProfile.fields.currentStage.status, "UNKNOWN");
     assert.equal(browserConfirm.body.solutionProfile.fields.currentStage.value, "UNKNOWN");
   } finally {

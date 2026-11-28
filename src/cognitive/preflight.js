@@ -11,6 +11,7 @@ import { createAcquiredFactPackage } from "../intake/acquired-facts.js";
 import { createAcquisitionDiagnostics } from "../intake/acquisition-diagnostics.js";
 import { createIntakeCandidatePackage, validateIntakeCandidatePackage } from "../intake/candidate-contract.js";
 import { createIntakeGapAnalysis } from "../intake/gap-analysis.js";
+import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits } from "../intake/domain-stage-packets.js";
 import { approvedDocumentation, discoverDeclaredTopics, splitDocumentationInput } from "../intake/documentation-input.js";
 import { preferredDocumentationDraft } from "../../public/documentation-handoff.js";
 
@@ -93,6 +94,10 @@ export function publicPreflightView(run) {
     documentationHandoff: run.documentationHandoff ?? null,
     declaredTopicDraft: run.declaredTopicDraft ?? null,
     intakeDraft: (run.initialSolutionProfile ?? run.solutionProfile) ? preferredDocumentationDraft((run.initialSolutionProfile ?? run.solutionProfile).suggestedDossier, run.documentationHandoff) : null,
+    domainStagePackets: run.domainStagePackets ?? null,
+    domainGapAnalysis: run.domainGapAnalysis ?? null,
+    domainRetrievalPlan: run.domainRetrievalPlan ?? null,
+    domainLocalReread: run.domainLocalReread ?? null,
     executionPacketManifest: run.executionPacketManifest ?? null,
     citationIndex: run.packets.flatMap((packet) => packet.sourceUnits.map((unit) => ({ sourceUnitId: unit.id, path: unit.path, locator: unit.locator, sha256: unit.sha256 })))
   };
@@ -189,7 +194,7 @@ export async function confirmPreflightDossier(run, input, options = {}) {
   const allTransmissionUnits = run.packets.flatMap((packet) => packet.sourceUnits);
   const allLocalUnits = run.localSourceUnits ?? allTransmissionUnits;
   const oldDossierUnitIds = new Set([...allTransmissionUnits, ...allLocalUnits].filter((item) => item.path === "intended-use-dossier.json").map((item) => item.id));
-  const transmissionUnits = allTransmissionUnits.filter((item) => item.path !== "intended-use-dossier.json");
+  const transmissionUnits = allTransmissionUnits.filter((item) => item.path !== "intended-use-dossier.json" && item.evidenceKind !== "DOMAIN_GOVERNANCE_EXCERPT");
   const sourceUnits = allLocalUnits.filter((item) => item.path !== "intended-use-dossier.json");
   const submittedFields = flattenDossier(submittedDossier);
   const comparable = (value) => value === undefined || value === null || value === "" || value === "UNKNOWN" || Array.isArray(value) && value.length === 0 ? null : Array.isArray(value) ? [...value].sort() : value;
@@ -272,13 +277,27 @@ export async function confirmPreflightDossier(run, input, options = {}) {
     path: "intended-use-dossier.json", mimeType: "application/json", format: "TEXT", encoding: "utf8",
     content: JSON.stringify(effectiveDossier), metadata: { kind: "DECLARATION" }
   }]);
+  const domainExcerptUnits = createDomainGovernanceExcerptUnits(sourceUnits, run.registeredSources);
   run.solutionProfile = solutionProfile;
   run.dossier = structuredClone(effectiveDossier);
   run.approvedIntake = approvedIntake;
   run.registeredSources = [...run.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), ...dossierSource.registeredSources];
   run.dlpFindings = [...run.dlpFindings.filter((item) => !oldDossierUnitIds.has(item.sourceUnitId)), ...dossierSource.dlpFindings];
   run.localSourceUnits = [...sourceUnits, ...dossierSource.localSourceUnits];
-  run.packets = packetize([...transmissionUnits, ...dossierSource.sourceUnits], options.maxPacketChars);
+  run.packets = packetize([...transmissionUnits, ...domainExcerptUnits, ...dossierSource.sourceUnits], options.maxPacketChars);
+  run.domainStagePackets = buildDomainStagePackets({
+    packets: run.packets,
+    dlpFindings: run.dlpFindings,
+    sourceIngestion: run.sourceIngestion
+  });
+  run.domainGapAnalysis = createDomainGapAnalysis({
+    domainStagePackets: run.domainStagePackets,
+    localSourceUnits: sourceUnits,
+    registeredSources: run.registeredSources,
+    dlpFindings: run.dlpFindings
+  });
+  run.domainRetrievalPlan = null;
+  run.domainLocalReread = null;
   run.executionPacketManifest = createExecutionPacketManifest(run);
   run.status = "AWAITING_TRANSMISSION_APPROVAL";
   run.stage = "INTAKE_CONFIRMED";

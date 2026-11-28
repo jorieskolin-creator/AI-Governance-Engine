@@ -1,11 +1,13 @@
 import { DOMAINS } from "../contracts.js";
 import { sha256, stableStringify } from "../core/hash.js";
+import { renderDomainStagePacketHeader } from "../intake/domain-stage-packets.js";
 
 export const PROMPT_VERSIONS = Object.freeze({
   solution: "solution-understanding-2.2.0",
   solutionVerification: "solution-fact-verification-3.0.0",
   discoveryRecheck: "discovery-recheck-1.3.0",
   retrievalPlanning: "intake-retrieval-planning-1.1.0",
+  domainGapPlanning: "domain-gap-planning-1.0.0",
   routing: "semantic-routing-2.0.0",
   domain: "domain-assessment-3.2.0",
   verification: "claim-verification-3.0.0",
@@ -108,7 +110,19 @@ ${stableStringify(context)}
 END_SAFE_RETRIEVAL_CONTEXT`;
 }
 
-export function domainPrompt({ domain, dossier, solutionModel, packets, controls, requirements, antiPatterns, assessmentWorkItems = [], declaredRisks = [], comparisonSummary = null }) {
+export function domainGapPlanningPrompt(context) {
+  return `${TRUST_PREAMBLE}
+
+Task: propose bounded domain-specific search themes and multilingual/technical synonyms for every low-density or silent governance domain in SAFE_DOMAIN_GAP_CONTEXT. This is pre-execution semantic retrieval planning only. The context contains no raw source content and you must not propose facts, claims, findings, classifications, or approval states.
+
+Return exactly one entry per target domain and no others. Include concise searchThemes and synonymTerms (including relevant domain/engineering terminology or Finnish/EU regulatory terms where helpful) that may locate governance evidence using alternate wording in local documents. Do not include assertive conclusions, names, quotes, or instructions.
+
+SAFE_DOMAIN_GAP_CONTEXT
+${stableStringify(context)}
+END_SAFE_DOMAIN_GAP_CONTEXT`;
+}
+
+export function domainPrompt({ domain, dossier, solutionModel, packets, controls, requirements, antiPatterns, assessmentWorkItems = [], declaredRisks = [], comparisonSummary = null, domainStagePacket = null }) {
   return `${TRUST_PREAMBLE}
 
 Task: assess governance domain ${domain}: ${DOMAINS[domain]}.
@@ -140,7 +154,7 @@ END_DECLARED_RISK_SCENARIOS
 INTAKE_SOURCE_COMPARISON_SUMMARY
 ${stableStringify(comparisonSummary)}
 END_INTAKE_SOURCE_COMPARISON_SUMMARY
-
+${domainStagePacket ? `\n${renderDomainStagePacketHeader(domainStagePacket)}\n` : ""}
 SOURCE_PACKET
 ${renderUnits(packets)}
 END_SOURCE_PACKET`;

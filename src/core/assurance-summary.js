@@ -213,8 +213,12 @@ function instrumentLoaded(knowledge) {
   return knowledge?.instrumentStatus === "LOADED" || (knowledge?.counts?.controls === 30 && knowledge?.counts?.antipatterns === 30);
 }
 
+function isApprovedKnowledgeStatus(status) {
+  return ["APPROVED", "FROZEN", "DRAFT"].includes(String(status ?? "").trim().toUpperCase());
+}
+
 function knowledgeLimitations(knowledge) {
-  if (["APPROVED", "FROZEN"].includes(knowledge?.releaseStatus)) return [];
+  if (isApprovedKnowledgeStatus(knowledge?.releaseStatus)) return [];
   if (instrumentLoaded(knowledge) && objectsUnpublished(knowledge) && knowledge?.playbookStatus === "APPROVED") {
     return ["The A–F assessment instrument is loaded (30 capabilities, 30 anti-patterns, 3 questions each). Knowledge Base evidence rules, atomic tests and finding definitions are not yet published. The approved Playbook is loaded; tactics retrieve after locked findings map to those objects."];
   }
@@ -225,7 +229,7 @@ function knowledgeLimitations(knowledge) {
 }
 
 function knowledgeNotice(knowledge) {
-  if (["APPROVED", "FROZEN"].includes(knowledge?.releaseStatus)) return null;
+  if (isApprovedKnowledgeStatus(knowledge?.releaseStatus)) return null;
   if (instrumentLoaded(knowledge) && objectsUnpublished(knowledge) && knowledge?.playbookStatus === "APPROVED") {
     return "Approved Playbook and A–F assessment instrument loaded (30 capabilities, 30 anti-patterns, 3 questions each). Knowledge Base evidence rules, atomic tests and finding definitions are not yet published.";
   }

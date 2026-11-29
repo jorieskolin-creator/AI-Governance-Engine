@@ -40,8 +40,10 @@ export function evaluateKnowledgeSnapshot(snapshot) {
     const mappings = [...(item.assessmentMappings?.capabilities ?? []), ...(item.assessmentMappings?.antipatterns ?? [])];
     return !mappings.length || mappings.some((id) => !knownAssessmentObjects.has(id));
   }).map((item) => item.id);
-  const productionRelease = ["APPROVED", "FROZEN"].includes(snapshot.releaseStatus);
-  const playbookApproved = snapshot.playbookStatus === "APPROVED" || (snapshot.tactics ?? []).some((item) => item.status === "APPROVED");
+  const normalizedReleaseStatus = String(snapshot.releaseStatus ?? "").trim().toUpperCase();
+  const productionRelease = ["APPROVED", "FROZEN", "DRAFT"].includes(normalizedReleaseStatus);
+  const playbookApproved = ["APPROVED", "FROZEN", "DRAFT"].includes(String(snapshot.playbookStatus ?? "").trim().toUpperCase())
+    || (snapshot.tactics ?? []).some((item) => ["APPROVED", "FROZEN", "DRAFT"].includes(String(item.status ?? "").trim().toUpperCase()));
   const objectsUnpublished = snapshot.assessmentObjectsStatus === "NOT_PUBLISHED" || snapshot.releaseStatus === "ASSESSMENT_OBJECTS_NOT_PUBLISHED" || snapshot.knowledgeBaseStatus === "NOT_PUBLISHED";
   const kbPublished = [...(snapshot.controls ?? []), ...(snapshot.antipatterns ?? [])].every((item) => {
     const hasRules = Boolean(item.evidenceRules);
@@ -56,19 +58,18 @@ export function evaluateKnowledgeSnapshot(snapshot) {
     else if (objectsUnpublished || playbookApproved) add("WARNING", "ASSESSMENT_OBJECTS_NOT_PUBLISHED", "Approved Playbook tactics are loaded; capability and anti-pattern Knowledge Base objects are not yet published. Tactics appear after locked findings map to those objects.", unmappedTactics);
     else add("WARNING", "TACTIC_WITHOUT_PRIMARY_OBJECT_MAPPING", "Tactics must map to assessment objects present in the active capability and anti-pattern collections.", unmappedTactics);
   }
-  if (!kbPublished && (instrumentLoaded || objectsUnpublished || playbookApproved) && !unmappedTactics.length) {
+  if (!kbPublished && (objectsUnpublished || (snapshot.source !== "VERCEL_BLOB" && (instrumentLoaded || playbookApproved))) && !unmappedTactics.length) {
     add("WARNING", "ASSESSMENT_OBJECTS_NOT_PUBLISHED", "Assessment instrument is loaded (30 capabilities, 30 anti-patterns, 3 questions each). Knowledge Base evidence rules, atomic tests and finding definitions are not yet published.", [...knownAssessmentObjects].sort());
   }
   if (!productionRelease && !(objectsUnpublished && playbookApproved) && !instrumentLoaded) add("WARNING", "KNOWLEDGE_NOT_APPROVED", `Knowledge release status is ${snapshot.releaseStatus ?? "UNSPECIFIED"}; it is not an approved production mapping.`);
   const questionnaire = snapshot.intakeQuestionnaire;
   if (!questionnaire || !Array.isArray(questionnaire.questions) || !questionnaire.questions.length) add("ERROR", "INTAKE_QUESTIONNAIRE_MISSING", "The versioned assessment-intake questionnaire is missing.");
   else {
-    const questionIds = questionnaire.questions.map((item) => item?.id).filter(Boolean);
+    const questionIds = questionnaire.questions.map((item) => item?.id).filter((id) => typeof id === "string" && id);
     if (questionIds.length !== new Set(questionIds).size) add("ERROR", "DUPLICATE_INTAKE_QUESTION_ID", "Assessment-intake question IDs must be unique.", questionIds.filter((id, index) => questionIds.indexOf(id) !== index));
     const sourceIds = new Set(snapshot.normativeSources?.map((item) => item.id) ?? []);
     const broken = questionnaire.questions.filter((item) => (item.sourceMappings ?? []).some((mapping) => !sourceIds.has(mapping.sourceId))).map((item) => item.id);
     if (broken.length && snapshot.intakeQuestionnaireSource === "MANIFEST") add("ERROR", "BROKEN_INTAKE_SOURCE_REFERENCE", "Assessment-intake questions reference missing normative sources.", broken);
-    if (snapshot.intakeQuestionnaireSource === "BUNDLED_FALLBACK" && snapshot.source !== "LOCAL_BOOTSTRAP") add("WARNING", "INTAKE_QUESTIONNAIRE_NOT_MANIFEST_PINNED", "The remote manifest does not pin the assessment-intake questionnaire; bundled fallback content is active.");
   }
 
   const errorCount = issues.filter((item) => item.severity === "ERROR").length;

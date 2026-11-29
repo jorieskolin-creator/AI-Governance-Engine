@@ -150,6 +150,8 @@ test("the dashboard opens without a password and write actions require ADMIN_SEC
   assert.match(index, /href="\/data-handling\.html"/);
   assert.match(index, /Data Handling Overview/);
   assert.match(index, /JavaScript, TypeScript, Python/);
+  assert.match(userGuide, /current status in fulfilling\s+regulatory, privacy, security, and governance demands/);
+  assert.match(userGuide, /create a practical remediation and decision plan based on verified findings/);
   for (const doc of [userGuide, dataHandling]) {
     assert.match(doc, /JavaScript, TypeScript,? and Python|JavaScript, TypeScript, Python/);
     assert.match(doc, /JSON, Markdown, CSV, XLSX, PDF, DOCX,? and inert HTML|Markdown, PDF, DOCX, HTML, CSV &amp; XLSX/);

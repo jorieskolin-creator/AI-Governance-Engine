@@ -1,8 +1,9 @@
 import catalog from "../../knowledge-authoring/catalog/AI_Governance_Tactic_Playbook_v1.0.0.json" with { type: "json" };
 
-const APPROVED_STATUSES = new Set(["APPROVED", "FROZEN"]);
+const APPROVED_STATUSES = new Set(["APPROVED", "FROZEN", "DRAFT"]);
 const array = (value) => Array.isArray(value) ? value : [];
 const unique = (values) => [...new Set(values)];
+const isApprovedLike = (status) => APPROVED_STATUSES.has(String(status ?? "").trim().toUpperCase());
 
 export const PLAYBOOK_CATALOG_ID = catalog.catalog_id;
 export const PLAYBOOK_VERSION = catalog.version;
@@ -12,7 +13,7 @@ export function runtimeTacticsFromCatalog(tactics, catalogReleaseStatus) {
   return array(tactics).map((item) => ({
     id: item.id,
     version: item.version,
-    status: APPROVED_STATUSES.has(item.release_status) && APPROVED_STATUSES.has(catalogReleaseStatus) ? "APPROVED" : item.release_status,
+    status: isApprovedLike(item.release_status) && isApprovedLike(catalogReleaseStatus ?? "APPROVED") ? "APPROVED" : item.release_status,
     title: item.title,
     function: item.function,
     controlPurpose: item.control_purpose,

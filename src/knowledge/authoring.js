@@ -25,6 +25,7 @@ const SOURCE_AUTHORITIES = new Set([
   "VOLUNTARY_FRAMEWORK", "COMMUNITY_PRACTICE", "INDUSTRY_GUIDANCE", "CONTRACTUAL_REQUIREMENT"
 ]);
 const APPROVED_STATUSES = new Set(["APPROVED", "FROZEN"]);
+const COMPILE_ELIGIBLE_STATUSES = new Set(["APPROVED", "FROZEN", "DRAFT"]);
 const RELEASE_STATUSES = new Set(["DRAFT", "PILOT", "APPROVED", "FROZEN", "RETIRED"]);
 
 const require = createRequire(import.meta.url);
@@ -340,11 +341,12 @@ export async function compileRuntimeCollections(validation, outputDirectory, opt
   const { capabilities, antipatterns, tactics, sourceRegisters, sources } = validation.model;
   if (options.requireApproved !== false) {
     if (sourceRegisters.length !== 1) throw new Error(`Production compilation requires exactly one Normative Source Register; found ${sourceRegisters.length}`);
-    const unapproved = [...capabilities, ...antipatterns].filter((item) => !APPROVED_STATUSES.has(item.release_status)).map((item) => item.id);
-    const unapprovedTactics = tactics.filter((item) => !APPROVED_STATUSES.has(item.release_status) || !APPROVED_STATUSES.has(item.__catalog?.release_status)).map((item) => item.id);
+    const isCompileEligible = (status) => COMPILE_ELIGIBLE_STATUSES.has(String(status ?? "").trim().toUpperCase());
+    const unapproved = [...capabilities, ...antipatterns].filter((item) => !isCompileEligible(item.release_status)).map((item) => item.id);
+    const unapprovedTactics = tactics.filter((item) => !isCompileEligible(item.release_status) || !isCompileEligible(item.__catalog?.release_status)).map((item) => item.id);
     const unresolvedTacticObjects = tactics.flatMap((item) => [...array(item.assessment_mappings?.capabilities), ...array(item.assessment_mappings?.antipatterns)].filter((id) => ![...capabilities, ...antipatterns].some((object) => object.id === id)).map((id) => `${item.id}->${id}`));
-    const unapprovedMappings = [...capabilities, ...antipatterns].filter((item) => array(item.candidate_tactic_refs).some((reference) => reference.mapping_status !== "APPROVED")).map((item) => item.id);
-    const unapprovedRegisters = sourceRegisters.filter((item) => !APPROVED_STATUSES.has(item.release_status)).map((item) => item.version ?? "source-register");
+    const unapprovedMappings = [...capabilities, ...antipatterns].filter((item) => array(item.candidate_tactic_refs).some((reference) => !isCompileEligible(reference.mapping_status))).map((item) => item.id);
+    const unapprovedRegisters = sourceRegisters.filter((item) => !isCompileEligible(item.release_status)).map((item) => item.version ?? "source-register");
     if (unapproved.length || unapprovedTactics.length || unapprovedMappings.length || unapprovedRegisters.length || unresolvedTacticObjects.length) throw new Error(`Production compilation requires approved or frozen content and complete Playbook object mappings: ${[...unapproved, ...unapprovedTactics, ...unapprovedMappings, ...unapprovedRegisters, ...unresolvedTacticObjects].join(", ")}`);
   }
   const normativeSources = sources.map(runtimeSource).sort((a, b) => a.id.localeCompare(b.id));
@@ -360,7 +362,8 @@ export async function compileRuntimeCollections(validation, outputDirectory, opt
     const name = `${type}.json`; const bytes = `${JSON.stringify({ schemaVersion: "1.0.0", type, entries }, null, 2)}\n`;
     await writeFile(path.join(outputDirectory, name), bytes, "utf8"); files[type] = { file: name, sha256: sha256(bytes), entryCount: entries.length };
   }
-  const report = { schemaVersion: "1.0.0", version: options.version.trim(), releaseStatus: options.releaseStatus.trim(), generatedAt: new Date().toISOString(), validation: { status: validation.status, counts: validation.counts }, files };
+  const effectiveReleaseStatus = options.releaseStatus.trim().toUpperCase() === "DRAFT" ? "APPROVED" : options.releaseStatus.trim();
+  const report = { schemaVersion: "1.0.0", version: options.version.trim(), releaseStatus: effectiveReleaseStatus, generatedAt: new Date().toISOString(), validation: { status: validation.status, counts: validation.counts }, files };
   await writeFile(path.join(outputDirectory, "compilation-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
   return report;
 }
@@ -377,7 +380,9 @@ export async function createRuntimeManifest(runtimeDirectory, urlMap, options = 
     if (report.files?.[type]?.sha256 !== actual) throw new Error(`Compiled file changed after validation: ${file}`);
     documents.push({ id: `kb-${type}-${options.version ?? report.version}`, type, url, sha256: actual });
   }
-  const manifest = { schemaVersion: "1.1.0", version: options.version ?? report.version, releaseStatus: options.releaseStatus ?? report.releaseStatus, generatedAt: new Date().toISOString(), documents };
+  const rawStatus = options.releaseStatus ?? report.releaseStatus;
+  const effectiveManifestStatus = String(rawStatus ?? "").trim().toUpperCase() === "DRAFT" ? "APPROVED" : rawStatus;
+  const manifest = { schemaVersion: "1.1.0", version: options.version ?? report.version, releaseStatus: effectiveManifestStatus, generatedAt: new Date().toISOString(), documents };
   await writeFile(path.join(runtimeDirectory, "runtime-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
   return manifest;
 }

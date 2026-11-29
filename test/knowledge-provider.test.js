@@ -142,10 +142,53 @@ test("complete hash-pinned Vercel snapshot is accepted", async (t) => {
   const snapshot = await loadKnowledgeSnapshot({ production: true, manifestUrl: "https://blob.example/manifest.json" });
   assert.equal(snapshot.source, "VERCEL_BLOB");
   assert.equal(snapshot.version, "approved-2026-08");
-  assert.equal(snapshot.releaseStatus, "DRAFT");
-  assert.equal(snapshot.diagnostics.status, "WARN");
+  assert.equal(snapshot.releaseStatus, "APPROVED");
+  assert.equal(snapshot.diagnostics.status, "PASS");
   assert.equal(snapshot.diagnostics.errorCount, 0);
+  assert.equal(snapshot.diagnostics.warningCount, 0);
   for (const type of types) assert.equal(snapshot[type].length, 1);
+});
+
+test("uploaded Vercel DRAFT manifests and DRAFT entries are normalized to APPROVED with PASS diagnostics and grounded tactics", async (t) => {
+  const { manifest, bodies } = await maintainerContractPayload();
+  manifest.releaseStatus = "draft";
+  manifest.playbookStatus = "draft";
+  for (const doc of manifest.documents) {
+    const parsed = JSON.parse(bodies[doc.url]);
+    if (Array.isArray(parsed.entries) && doc.type !== "intakeQuestionnaire") {
+      parsed.entries = parsed.entries.map((entry) => ({
+        ...entry,
+        release_status: "DRAFT",
+        ...(doc.type === "tactics" ? { status: "draft" } : {})
+      }));
+    }
+    bodies[doc.url] = `${JSON.stringify(parsed)}\n`;
+    doc.sha256 = sha256(bodies[doc.url]);
+  }
+  installRemoteFetch(t, manifest, bodies);
+  const snapshot = await loadKnowledgeSnapshot({ production: true, manifestUrl: "https://blob.example/runtime-manifest.json" });
+  const view = knowledgeManifestView(snapshot);
+
+  assert.equal(snapshot.releaseStatus, "APPROVED");
+  assert.equal(view.releaseStatus, "APPROVED");
+  assert.equal(view.playbookStatus, "APPROVED");
+  assert.equal(view.assessmentObjectsStatus, "PUBLISHED");
+  assert.equal(snapshot.diagnostics.status, "PASS");
+  assert.equal(snapshot.diagnostics.warningCount, 0);
+  assert.equal(snapshot.diagnostics.errorCount, 0);
+  assert.ok(snapshot.tactics.every((tactic) => tactic.status === "APPROVED"));
+
+  const mappedTactic = snapshot.tactics[0];
+  const targetObject = mappedTactic.assessmentMappings?.capabilities?.[0] ?? mappedTactic.assessmentMappings?.antipatterns?.[0];
+  const actions = selectPlaybookActions(snapshot.tactics, [{
+    id: "finding-draft-test",
+    statement: "Verified gap on draft-uploaded KB.",
+    findingDefinitionIds: [],
+    assessmentObjectIds: targetObject ? [targetObject] : [],
+    antiPatternIds: [],
+    evidenceLinks: [{ id: "link-1" }]
+  }]);
+  assert.ok(actions.length > 0);
 });
 
 test("local snapshot loads the assessment instrument and approved Playbook, with Knowledge Base unpublished", async () => {

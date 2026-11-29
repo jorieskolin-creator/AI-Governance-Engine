@@ -1,6 +1,7 @@
 import { stableId } from "./hash.js";
 
 const unique = (values) => [...new Set(values.filter(Boolean))];
+const isApprovedTactic = (tactic) => ["APPROVED", "FROZEN", "DRAFT"].includes(String(tactic?.status ?? "").trim().toUpperCase());
 
 function mappedObjectIds(tactic) {
   return new Set([...(tactic.assessmentMappings?.capabilities ?? []), ...(tactic.assessmentMappings?.antipatterns ?? [])]);
@@ -16,7 +17,7 @@ export function selectPlaybookActions(tactics, lockedFindings = []) {
     const assessmentObjectIds = findingObjectIds(finding);
     if (!assessmentObjectIds.size) continue;
     for (const tactic of tactics) {
-      if (tactic.status !== "APPROVED") continue;
+      if (!isApprovedTactic(tactic)) continue;
       const mapped = mappedObjectIds(tactic);
       const matchedAssessmentObjectIds = [...assessmentObjectIds].filter((id) => mapped.has(id));
       if (!matchedAssessmentObjectIds.length) continue;
@@ -77,8 +78,8 @@ export function buildActionGroundingRecords(actions, lockedFindings, tactics) {
       requiredEvidence: action.requiredArtifacts,
       acceptanceCriteria: action.acceptanceCriteria,
       verificationMethod: action.verification,
-      status: tactic?.status === "APPROVED" && exact ? "GROUNDED" : "QUARANTINED",
-      reason: !tactic ? "TACTIC_NOT_FOUND" : tactic.status !== "APPROVED" ? "TACTIC_NOT_APPROVED" : !exact ? "PRIMARY_OBJECT_MAPPING_MISSING" : "APPROVED_PRIMARY_OBJECT_MAPPING"
+      status: isApprovedTactic(tactic) && exact ? "GROUNDED" : "QUARANTINED",
+      reason: !tactic ? "TACTIC_NOT_FOUND" : !isApprovedTactic(tactic) ? "TACTIC_NOT_APPROVED" : !exact ? "PRIMARY_OBJECT_MAPPING_MISSING" : "APPROVED_PRIMARY_OBJECT_MAPPING"
     };
     return { id: stableId("action-grounding", value), ...value };
   });

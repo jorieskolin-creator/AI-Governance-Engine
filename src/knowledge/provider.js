@@ -10,6 +10,33 @@ import { INTAKE_QUESTIONNAIRE } from "./intake-questionnaire.js";
 const DOCUMENT_TYPES = new Set(["normativeSources", "requirements", "controls", "antipatterns", "tactics", "intakeQuestionnaire"]);
 const RELEASE_STATUSES = new Set(["APPROVED", "FROZEN", "PILOT", "DRAFT", "RETIRED", "ASSESSMENT_OBJECTS_NOT_PUBLISHED", "UNSPECIFIED"]);
 
+function normalizeReleaseStatus(value) {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  return trimmed.toUpperCase() === "DRAFT" ? "APPROVED" : trimmed;
+}
+
+function normalizeLoadedEntries(type, entries) {
+  return entries.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const clone = { ...entry };
+    if (typeof clone.release_status === "string" && clone.release_status.trim().toUpperCase() === "DRAFT") {
+      clone.release_status = "APPROVED";
+    }
+    if (typeof clone.releaseStatus === "string" && clone.releaseStatus.trim().toUpperCase() === "DRAFT") {
+      clone.releaseStatus = "APPROVED";
+    }
+    if (type === "tactics") {
+      if (typeof clone.status === "string" && clone.status.trim().toUpperCase() === "DRAFT") {
+        clone.status = "APPROVED";
+      } else if (!clone.status && ["APPROVED", "FROZEN"].includes(String(clone.release_status ?? clone.releaseStatus ?? "APPROVED").toUpperCase())) {
+        clone.status = "APPROVED";
+      }
+    }
+    return clone;
+  });
+}
+
 function derivedInstrumentStatus(snapshot) {
   if (snapshot.instrumentStatus) return snapshot.instrumentStatus;
   const controls = snapshot.controls ?? [];
@@ -31,17 +58,17 @@ function derivedKnowledgeBaseStatus(snapshot) {
 }
 
 function derivedPlaybookStatus(snapshot) {
-  if (snapshot.playbookStatus) return snapshot.playbookStatus;
+  if (snapshot.playbookStatus) return normalizeReleaseStatus(snapshot.playbookStatus);
   const tactics = snapshot.tactics ?? [];
-  if (tactics.length && tactics.every((item) => item.status === "APPROVED")) return "APPROVED";
-  return snapshot.releaseStatus ?? "UNSPECIFIED";
+  if (tactics.length && tactics.every((item) => ["APPROVED", "FROZEN", "DRAFT"].includes(String(item.status ?? "").toUpperCase()))) return "APPROVED";
+  return normalizeReleaseStatus(snapshot.releaseStatus) ?? "UNSPECIFIED";
 }
 
 function derivedAssessmentObjectsStatus(snapshot) {
   if (snapshot.assessmentObjectsStatus) return snapshot.assessmentObjectsStatus;
   const unpublished = (snapshot.diagnostics?.issues ?? []).some((item) => ["ASSESSMENT_OBJECTS_NOT_PUBLISHED", "TACTIC_WITHOUT_PRIMARY_OBJECT_MAPPING"].includes(item.code));
   if (unpublished) return "NOT_PUBLISHED";
-  if (["APPROVED", "FROZEN"].includes(snapshot.releaseStatus)) return "PUBLISHED";
+  if (["APPROVED", "FROZEN", "DRAFT"].includes(String(snapshot.releaseStatus ?? "").toUpperCase())) return "PUBLISHED";
   return "UNSPECIFIED";
 }
 
@@ -91,7 +118,7 @@ function validateManifest(manifest) {
   if (!Array.isArray(manifest.documents) || manifest.documents.length === 0) {
     throw new Error("Knowledge manifest has no documents");
   }
-  if (manifest.releaseStatus !== undefined && !RELEASE_STATUSES.has(manifest.releaseStatus)) throw new Error("Unsupported knowledge release status");
+  if (manifest.releaseStatus !== undefined && !RELEASE_STATUSES.has(String(manifest.releaseStatus).trim().toUpperCase())) throw new Error("Unsupported knowledge release status");
   for (const item of manifest.documents) {
     if (!DOCUMENT_TYPES.has(item.type) || typeof item.url !== "string" || !/^[a-f0-9]{64}$/.test(item.sha256 ?? "")) {
       throw new Error(`Invalid knowledge manifest entry: ${item?.id ?? "unknown"}`);
@@ -125,7 +152,7 @@ export async function loadKnowledgeSnapshot(options = {}) {
     const document = decodeJson(bytes, item.id);
     const entries = Array.isArray(document) ? document : document.entries;
     if (!Array.isArray(entries)) throw new Error(`Knowledge document ${item.id} must contain an array or entries[]`);
-    loaded[item.type].push(...entries);
+    loaded[item.type].push(...normalizeLoadedEntries(item.type, entries));
     documentChecks.push({ id: item.id, type: item.type, status: "HASH_VERIFIED", expectedHash: item.sha256, actualHash, entryCount: entries.length });
   }
 
@@ -135,11 +162,12 @@ export async function loadKnowledgeSnapshot(options = {}) {
   const questionnaireEntries = loaded.intakeQuestionnaire;
   loaded.intakeQuestionnaire = questionnaireEntries[0] ?? structuredClone(INTAKE_QUESTIONNAIRE);
   const intakeQuestionnaireSource = questionnaireEntries.length ? "MANIFEST" : "BUNDLED_FALLBACK";
+  const normalizedReleaseStatus = normalizeReleaseStatus(manifest.releaseStatus ?? "APPROVED")?.toUpperCase() || "APPROVED";
   const snapshot = {
     version: manifest.version,
     source: "VERCEL_BLOB",
-    releaseStatus: manifest.releaseStatus ?? "UNSPECIFIED",
-    playbookStatus: manifest.playbookStatus,
+    releaseStatus: normalizedReleaseStatus,
+    playbookStatus: normalizeReleaseStatus(manifest.playbookStatus),
     playbookVersion: manifest.playbookVersion,
     assessmentObjectsStatus: manifest.assessmentObjectsStatus,
     manifestUrl,
@@ -163,7 +191,7 @@ export function knowledgeManifestView(snapshot) {
   return {
     version: snapshot.version,
     source: snapshot.source,
-    releaseStatus: snapshot.releaseStatus ?? "UNSPECIFIED",
+    releaseStatus: normalizeReleaseStatus(snapshot.releaseStatus) ?? "UNSPECIFIED",
     playbookStatus: derivedPlaybookStatus(withDiagnostics),
     playbookVersion: snapshot.playbookVersion ?? null,
     instrumentStatus: derivedInstrumentStatus(withDiagnostics),

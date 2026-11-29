@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Plain-language guide to how the Solution Assurance Engine handles uploaded code and assessment data" />
+  <title>Solution Assurance Engine — How Assessment Data Is Handled</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/guide.css" />
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">SA</span>
+        <span>
+          <span class="brand-kicker">Governed assessment · Data handling &amp; privacy</span>
+          <span class="brand-title">Solution Assurance Engine</span>
+        </span>
+      </a>
+      <div class="topbar-actions">
+        <a href="/user-guide.html" class="btn">User Guide</a>
+        <button id="print-guide-button" type="button" class="btn">Print / Save PDF</button>
+        <a href="/" class="btn btn-primary">Open Solution Assurance Engine</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="hero">
+    <div class="hero-card">
+      <div class="hero-badge">Privacy, Security &amp; Evidence Pipeline</div>
+      <h1>How Assessment Data Is Handled</h1>
+      <p>
+        A plain-language look at what happens to your code, prompts, documents, spreadsheets, and images from the moment
+        you select them to the moment you download your report—what stays in temporary server memory only, what gets
+        redacted or blocked before AI, how domain packets are governed, and when temporary run data is wiped.
+      </p>
+      <div class="hero-pillars">
+        <span class="hero-pill">Inert Parsing · Zero Code Execution</span>
+        <span class="hero-pill">Secrets &amp; PII Screened Locally</span>
+        <span class="hero-pill">User-Approved SHA-256 Packets</span>
+        <span class="hero-pill">Automatic Purge &amp; Expiry</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <nav class="toc" aria-label="Data handling sections">
+      <div class="toc-title">On This Page</div>
+      <ul>
+        <li><a href="#at-a-glance">1. At a Glance</a></li>
+        <li><a href="#local-parsing">2. Safe Parsing &amp; Formats</a></li>
+        <li><a href="#privacy-gate">3. Secret &amp; Privacy Gate</a></li>
+        <li><a href="#evidence-selection">4. Approval &amp; Domain Packets</a></li>
+        <li><a href="#governed-ai">5. 3-Model Verification &amp; Purge</a></li>
+        <li><a href="#retention">6. Retention, Logs &amp; Exports</a></li>
+        <li><a href="#example">7. End-to-End Example</a></li>
+      </ul>
+    </nav>
+
+    <main class="content">
+
+      <!-- SECTION 1 -->
+      <section class="card" id="at-a-glance">
+        <span class="section-num">Section 01</span>
+        <h2>At a Glance: Where Your Data Goes (and Where It Never Goes)</h2>
+        <p class="lead">
+          The Solution Assurance Engine follows one clear rule: <strong>keep raw source files in temporary process memory only,
+          screen everything deterministically first, and send external AI providers only reviewed summaries and redacted
+          governance excerpts after your explicit approval</strong>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Material Type</th>
+                <th>How It Is Processed Locally</th>
+                <th>Does It Go to External AI Providers?</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Source code &amp; config files</strong><br /><em>(best supported: JavaScript, TypeScript, Python + JSON, SQL/Prisma, YAML/TOML)</em></td>
+                <td>Scanned statically in memory without ever executing code; extracts capability flags, data-flow/retention lineage, and model/tool boundaries under anonymized unit paths.</td>
+                <td><strong>Raw code files never go to AI.</strong> Only structured governance summaries and sanitized prompt/schema artifacts enter approved packets.</td>
+              </tr>
+              <tr>
+                <td><strong>Prompts &amp; tool/output schemas</strong><br /><em>(embedded in JS/TS/Python or dedicated prompt files)</em></td>
+                <td>Extracted locally with line ranges; emails, phones, national IDs, auth tokens, URLs, IP addresses, and arbitrary code expressions are scrubbed first.</td>
+                <td><strong>Sanitized excerpts only</strong> (after you approve Intake), so models can check for prohibited questions, hidden scoring, or purpose drift.</td>
+              </tr>
+              <tr>
+                <td><strong>Documents &amp; reviews</strong><br /><em>(Markdown, PDF, DOCX, plain text, inert HTML)</em></td>
+                <td>Parsed inertly without running macros, scripts, or external links; pre-fills your Intake draft locally.</td>
+                <td><strong>Topic summaries first; redacted excerpts after approval.</strong> Only domain-relevant, PII/secret-redacted governance excerpts enter A–F stage packets.</td>
+              </tr>
+              <tr>
+                <td><strong>Spreadsheets &amp; tables</strong><br /><em>(CSV, XLSX workbooks)</em></td>
+                <td>Inspected locally for row/column dimensions, structural types, and column-theme signals without running formulas or macros.</td>
+                <td><strong>Cell values and headers never go to AI.</strong> Only coarse dimension ranges and controlled semantic signals are included.</td>
+              </tr>
+              <tr>
+                <td><strong>Images &amp; scanned pages</strong><br /><em>(PNG, JPEG, WebP &amp; sparse PDFs)</em></td>
+                <td>Read locally using bounded English and Finnish Tesseract optical character recognition (OCR) and re-screened by DLP.</td>
+                <td><strong>Image pixels never go to AI.</strong> Vision/media uploads to model providers are hard-disabled; non-text visuals stay marked unassessed.</td>
+              </tr>
+              <tr>
+                <td><strong>Secrets &amp; personal identifiers</strong><br /><em>(private keys, API keys, passwords, emails, phones, national IDs)</em></td>
+                <td>Detected by deterministic DLP rules during preflight screening.</td>
+                <td><strong>Masked or blocked.</strong> Matched values are replaced with redaction tags, unscreened visual pages block AI calls, and production secret candidates trigger a Security hard gate.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warn">
+          <strong class="callout-title">Honest Security Boundary</strong>
+          Deterministic screening and redaction strongly limit what leaves the server, and enterprise model accounts can be configured for zero data retention—but no pattern scanner can catch every unusual project codename or free-form personal detail inside prose. Never upload live production credentials or raw customer databases, and review the packet preview before starting analysis.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section class="card" id="local-parsing">
+        <span class="section-num">Section 02</span>
+        <h2>Step 1: Safe, Inert Parsing Across Supported Languages &amp; Formats</h2>
+        <p class="lead">
+          Each uploaded file (up to 15 MB per file and 25 MB per request) has its binary file signature verified, receives a
+          <code>SHA-256</code> fingerprint, and is parsed through a dedicated local lane—<strong>without ever executing uploaded code, scripts, formulas, or Office macros</strong>.
+        </p>
+
+        <div class="grid-3">
+          <div class="mini-card">
+            <div class="label">Code, Prompts &amp; Schemas</div>
+            <h4>JavaScript, TypeScript &amp; Python</h4>
+            <ul>
+              <li><strong>Best-supported languages today:</strong> <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>, <code>.jsx</code>, <code>.ts</code>, <code>.tsx</code>, and <code>.py</code> (plus <code>.json</code>, <code>.sql</code>, <code>.prisma</code>, <code>.yaml</code>, <code>.toml</code>).</li>
+              <li><strong>Deep static extractors:</strong> Identifies prompts, tool/output schemas, database/vector writes, TTL/deletion jobs, shadow endpoints, model pinning, and human-override gates.</li>
+              <li><strong>Other languages:</strong> Go, Java, C#, Rust, C/C++, and shell files are also accepted for static capability and secret scanning.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <div class="label">Documents &amp; Spreadsheets</div>
+            <h4>Markdown, PDF, DOCX, HTML, CSV &amp; XLSX</h4>
+            <ul>
+              <li><strong>PDF &amp; DOCX:</strong> Reconstructed locally into bounded headings and paragraphs; macro-bearing Office files and archive-bomb structures are rejected immediately.</li>
+              <li><strong>Inert HTML &amp; JSON:</strong> Parsed without executing scripts or fetching external assets; optional <strong>Documentation Support</strong> handoffs are verified by payload hash.</li>
+              <li><strong>CSV &amp; XLSX:</strong> Profiled locally in memory while keeping all cell values and headers out of AI packets.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <div class="label">Scans &amp; Screenshots</div>
+            <h4>PNG, JPEG, WebP &amp; Sparse PDFs</h4>
+            <ul>
+              <li><strong>Local EN + FI OCR:</strong> Bounded local Tesseract OCR reads English and Finnish text from images and sparse PDF pages.</li>
+              <li><strong>Quality check:</strong> Complete OCR output re-enters secret/PII redaction; low-confidence OCR is flagged for human review rather than trusted automatically.</li>
+              <li><strong>Strict pixel block:</strong> Raw image bytes are rejected before any provider adapter can be called.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section class="card" id="privacy-gate">
+        <span class="section-num">Section 03</span>
+        <h2>Step 2: Local Secret, PII &amp; Restricted-Content Screening</h2>
+        <p class="lead">
+          Every extracted text chunk, OCR segment, prompt template, and user-edited Intake field passes through deterministic DLP and content-policy screening before any packet can be approved.
+        </p>
+
+        <div class="grid-2">
+          <div class="dont-box">
+            <h4>Hard Blocks (Prevents Transmission or Progression)</h4>
+            <ul>
+              <li><strong>Unscreened visual content:</strong> Unsanitized images or image-only PDF pages that could not be safely text-screened block AI transmission.</li>
+              <li><strong>Credentials or restricted terms in Intake:</strong> Typing a secret pattern or restricted identifier into Intake fields blocks approval (HTTP 422) until removed.</li>
+              <li><strong>Unsafe or mismatched files:</strong> Macro-enabled Office documents, suspicious compression ratios, path-traversal entries, and spoofed file signatures are rejected on arrival.</li>
+              <li><strong>Production secret candidates:</strong> Even after redaction, any credential-shaped pattern in production files triggers a mandatory <code>SECRET_CANDIDATE</code> Security hard gate.</li>
+            </ul>
+          </div>
+          <div class="do-box">
+            <h4>Automatic Redactions (Masked Before Packet Assembly)</h4>
+            <ul>
+              <li><strong>Keys &amp; credentials:</strong> Private key blocks, cloud access keys (<code>AKIA…</code>), API key prefixes, password/secret assignments, and <code>Bearer</code> / <code>Basic</code> auth headers.</li>
+              <li><strong>Personal contact &amp; ID patterns:</strong> Email addresses, phone numbers, IPv4 addresses, and national-identifier patterns are replaced with redaction placeholders.</li>
+              <li><strong>URLs &amp; code expressions in prompts:</strong> Embedded URLs and arbitrary code inside template interpolations (<code>${…}</code>) are scrubbed while keeping safe variable names (like <code>${candidate.ssn}</code>) visible as minimization signals.</li>
+              <li><strong>File paths anonymized in packets:</strong> Derived packet units use opaque IDs (such as <code>derived/code-evidence/…</code>) rather than private folder names.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section class="card" id="evidence-selection">
+        <span class="section-num">Section 04</span>
+        <h2>Step 3: User Intake Approval, Domain Stage Packets &amp; Semantic Re-Reads</h2>
+        <p class="lead">
+          No external AI call runs automatically when you upload files. You control when Intake is approved, and each governance domain receives only the evidence relevant to its criteria.
+        </p>
+
+        <div class="step-list">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h4>Zero-Egress Deterministic Discovery</h4>
+            <p>Clicking <strong>Discover case information</strong> runs 100% locally on the server—extracting candidate Intake fields, gap diagnostics, and safe summaries without calling any external AI provider.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h4>Optional Pre-Approval AI Helpers</h4>
+            <p>Only if you explicitly click them, optional AI helpers receive <strong>safe gap metrics or user-selected boolean/enum facts</strong> (never raw free text or code) to suggest local search aliases or draft editable Intake wording.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h4>Frozen Intake Snapshot &amp; Code Comparison</h4>
+            <p>Clicking <strong>Approve content</strong> creates an immutable, SHA-256-hashed Intake snapshot and runs a local cross-file check comparing your declarations against code, prompts, endpoints, and retention/deletion paths.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <h4>Per-Domain Stage Packets &amp; Silent-Domain Skip</h4>
+            <p>The Engine builds six SHA-256-bound stage packets (Domains A–F) pairing derived code/prompt/lineage contracts with redacted governance excerpts (supporting English and Finnish terms plus one optional semantic gap re-read). Silent domains skip AI calls completely.</p>
+          </div>
+        </div>
+
+        <div class="callout info">
+          <strong class="callout-title">Submitted Evidence vs. Reference Knowledge Base</strong>
+          The 30 capability/anti-pattern pairs and 119 Playbook tactics are loaded from hash-verified read-only Knowledge Base collections to define <em>what to check</em>. Models are strictly instructed and verified never to treat Knowledge Base criteria as proof about your solution.
+        </div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section class="card" id="governed-ai">
+        <span class="section-num">Section 05</span>
+        <h2>Step 4: Raw-Evidence Purge &amp; Independent Three-Provider Verification</h2>
+        <p class="lead">
+          The moment you click <strong>Start analysis</strong> and your run enters the cognitive queue, raw working material is wiped from memory before external model calls begin.
+        </p>
+
+        <ul class="clean-list">
+          <li><strong>Immediate raw-evidence purge at queue admission:</strong> Local raw text chunks, unredacted working units, Intake candidate buffers, and image bytes are cleared in memory (<code>PURGED_AFTER_INTAKE_APPROVAL</code>) as soon as the approved execution packets are locked.</li>
+          <li><strong>Cryptographic packet manifest check:</strong> Execution verifies that packet IDs and SHA-256 hashes match the exact approved Intake snapshot and source ingestion manifest before any provider request is sent.</li>
+          <li><strong>Three independent AI providers check each other:</strong> Governance assessment requires three separate model providers across <code>WORKHORSE</code> (candidate claims), <code>QUALITY_CHECKER</code> (independent quote and scope verification), and <code>REASONER</code> (dispute adjudication and controlled synthesis)—so no single model grades its own work.</li>
+          <li><strong>Local verbatim quote verification first:</strong> Before a claim even reaches the verifier model, deterministic local code checks that every cited source-unit ID exists and every quoted snippet appears verbatim in that packet unit.</li>
+          <li><strong>No silent auto-replays on interruption:</strong> If a server restarts mid-run, the run pauses in <code>RECOVERY_REQUIRES_USER_RESTART</code> rather than silently re-sending packets to AI providers without your confirmation.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section class="card" id="retention">
+        <span class="section-num">Section 06</span>
+        <h2>Retention, Cleanup, Operational Logs &amp; Export Safety</h2>
+        <p class="lead">
+          Temporary run state is short-lived and automatically swept, while operational logs remain strictly content-free.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Location</th>
+                <th>What Is Held There</th>
+                <th>When It Is Cleared</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Server Process Memory</strong><br /><em>(Raw working units &amp; image bytes)</em></td>
+                <td>Screened local text chunks and image bytes needed during interactive Intake discovery and pre-execution code comparison.</td>
+                <td><strong>Wiped immediately</strong> when cognitive execution is queued, when you delete/cancel the run, or when the <strong>60-minute</strong> run TTL expires.</td>
+              </tr>
+              <tr>
+                <td><strong>PostgreSQL Safe Checkpoints</strong><br /><em>(Optional; memory-only when unset)</em></td>
+                <td>Only safe derived summaries, approved Intake snapshot, step ledger, and final readiness package (<code>durable-run-state-1.0.0</code>). Raw code, table cells, and image bytes are structurally blocked from serialization.</td>
+                <td><strong>Cleared automatically</strong> by a 60-second background expiry sweep (setting state to <code>NULL</code> after run expiry) or immediately upon <code>DELETE /api/v2/runs/{id}</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Server Operational Logs</strong><br /><em>(Structured JSON stdout)</em></td>
+                <td>Normalized route names, opaque <code>requestId</code> / <code>runId</code>, status codes, stage names, durations, and aggregate counts.</td>
+                <td><strong>Zero customer content logged:</strong> filenames, source code, request bodies, prompts, model outputs, credentials, and IP addresses are never written to logs.</td>
+              </tr>
+              <tr>
+                <td><strong>Configured AI Providers</strong></td>
+                <td>Approved, SHA-256-bound safe text packets transmitted using server-held API keys.</td>
+                <td>Governed by your organization's enterprise API data-retention and zero-training agreements with each configured provider.</td>
+              </tr>
+              <tr>
+                <td><strong>Downloaded HTML &amp; JSON Files</strong></td>
+                <td><strong>Download HTML</strong> is self-contained, offline, script-free, and excludes raw excerpts; <strong>Download JSON</strong> holds the full canonical audit package.</td>
+                <td>Saved locally on your device under your organization's control.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section class="card" id="example">
+        <span class="section-num">Section 07</span>
+        <h2>End-to-End Example: Following a Python/TypeScript AI Assistant</h2>
+        <p class="lead">
+          Suppose a product team uploads a <strong>TypeScript &amp; Python recruitment assistant folder</strong>, a
+          <strong>PostgreSQL migration file</strong>, and a <strong>Privacy &amp; Architecture Markdown doc</strong>. Here is how those files move through the Engine:
+        </p>
+
+        <div class="grid-4">
+          <div class="mini-card">
+            <div class="label">01 · Parse &amp; Screen</div>
+            <h4>Inert Local Read</h4>
+            <p>Each file gets a <code>SHA-256</code> hash in memory. An email in the Markdown doc is masked as <code>[REDACTED_EMAIL]</code>; prompt templates, SQL tables, and tool schemas are extracted locally without running code.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">02 · Confirm &amp; Compare</div>
+            <h4>Spot Hidden Drift</h4>
+            <p>The owner approves Intake stating "no personal data" and "24h deletion." Local comparison checks the Python/TS prompts and SQL tables—catching whether a prompt asks protected questions or writes to a table with no delete job.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">03 · Purge &amp; Route</div>
+            <h4>Send Safe Packets Only</h4>
+            <p>Raw source files are wiped from memory at queue admission. Domains A–F receive only their bounded stage packets (structured code/lineage summaries + sanitized prompt and policy excerpts).</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">04 · Verify &amp; Report</div>
+            <h4>Human-Ready Package</h4>
+            <p>Three independent providers assess and verify quotes; deterministic Hard Gates flag any contradiction or missing Privacy validation; and the team downloads a script-free HTML summary for review.</p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong class="callout-title">Verifiable Without Storing Raw Code</strong>
+          Every locked finding, Hard Gate, and Playbook action in your report links back through <code>SHA-256</code> hashes,
+          domain stage-packet manifests, and verification records—giving reviewers full auditability while keeping raw code and
+          sensitive values protected.
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <footer>
+    Solution Assurance Engine · Data Handling, Privacy &amp; Evidence Pipeline — Inert local screening, user-approved packets, and human authority.
+  </footer>
+
+  <script type="module" src="/guide.js"></script>
+</body>
+</html>

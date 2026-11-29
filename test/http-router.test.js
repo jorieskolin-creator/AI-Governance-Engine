@@ -317,6 +317,12 @@ test("ADMIN_SECRET keeps the dashboard readable and requires a password before w
     const html = await page.text();
     assert.match(html, /Solution Assurance Engine/);
     assert.match(html, /href="\/thinking-flow"/);
+    assert.match(html, /href="\/user-guide\.html"/);
+    assert.match(html, /href="\/data-handling\.html"/);
+    for (const staticPath of ["/user-guide.html", "/data-handling.html", "/guide.css", "/guide.js"]) {
+      const staticRes = await fetch(new URL(staticPath, baseUrl), { signal: AbortSignal.timeout(5000) });
+      assert.equal(staticRes.status, 200, `Expected ${staticPath} to be publicly readable`);
+    }
     const blockedFlow = await request(baseUrl, "/thinking-flow");
     assert.equal(blockedFlow.status, 401);
     assert.equal(blockedFlow.body.failureCode, "WRITE_ACCESS_REQUIRED");

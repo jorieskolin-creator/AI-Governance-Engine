@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 
 const app = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 const index = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
+const userGuide = await readFile(new URL("../public/user-guide.html", import.meta.url), "utf8");
+const dataHandling = await readFile(new URL("../public/data-handling.html", import.meta.url), "utf8");
 const server = await readFile(new URL("../src/server.js", import.meta.url), "utf8");
 const railway = JSON.parse(await readFile(new URL("../railway.json", import.meta.url), "utf8"));
 
@@ -144,6 +146,15 @@ test("the dashboard opens without a password and write actions require ADMIN_SEC
   assert.match(index, /The Solution Assurance Engine creates evidence-gated readiness analysis from digital solutions by comparing declared purpose, documentation, implementation, testing, and observed behaviour under deterministic controls, using AI only in a bounded role, and reserving final authority for humans\./);
   assert.doesNotMatch(index, /AI Governance Engine/);
   assert.match(index, /id="write-access-dialog"/);
+  assert.match(index, /href="\/user-guide\.html"/);
+  assert.match(index, /href="\/data-handling\.html"/);
+  assert.match(index, /Data Handling Overview/);
+  assert.match(index, /JavaScript, TypeScript, Python/);
+  for (const doc of [userGuide, dataHandling]) {
+    assert.match(doc, /JavaScript, TypeScript,? and Python|JavaScript, TypeScript, Python/);
+    assert.match(doc, /JSON, Markdown, CSV, XLSX, PDF, DOCX,? and inert HTML|Markdown, PDF, DOCX, HTML, CSV &amp; XLSX/);
+    assert.doesNotMatch(doc, /<style\b|onclick=|fonts\.googleapis\.com/i);
+  }
   assert.match(app, /\/api\/v2\/session/);
   assert.match(app, /WRITE_ACCESS_REQUIRED/);
   assert.match(app, /isGuardedWriteTarget/);

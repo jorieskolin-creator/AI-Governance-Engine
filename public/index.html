@@ -12,7 +12,11 @@
     <header class="app-header">
       <div class="brand-mark">SA</div>
       <div><p class="eyebrow">Assurance systems</p><h1><a class="brand-link" href="/thinking-flow" rel="noopener noreferrer" target="_blank">Solution Assurance Engine</a></h1></div>
-      <div id="knowledge-status" class="knowledge-pill">Loading knowledge...</div>
+      <div class="header-actions">
+        <a class="guide-header-link" href="/user-guide.html" target="_blank" rel="noopener noreferrer">User Guide</a>
+        <a class="guide-header-link" href="/data-handling.html" target="_blank" rel="noopener noreferrer">Data Handling</a>
+        <div id="knowledge-status" class="knowledge-pill">Loading knowledge...</div>
+      </div>
     </header>
 
     <main>
@@ -22,7 +26,16 @@
           <h2>Know what is ready, what is unknown, and what must happen next.</h2>
           <p class="lede">The Solution Assurance Engine creates evidence-gated readiness analysis from digital solutions by comparing declared purpose, documentation, implementation, testing, and observed behaviour under deterministic controls, using AI only in a bounded role, and reserving final authority for humans.</p>
         </div>
-        <div class="boundary-card"><span class="boundary-icon">H</span><div><strong>Human authority boundary</strong><p>Legal, Privacy, Security, Governance, AI Forum and AI Board decisions are never generated as approvals.</p></div></div>
+        <div class="hero-aside-stack">
+          <div class="boundary-card"><span class="boundary-icon">H</span><div><strong>Human authority boundary</strong><p>Legal, Privacy, Security, Governance, AI Forum and AI Board decisions are never generated as approvals.</p></div></div>
+          <div class="guide-callout-card">
+            <span class="guide-callout-icon" aria-hidden="true">i</span>
+            <div>
+              <strong>Before you start &amp; data handling</strong>
+              <p>New to the workflow? <a href="/user-guide.html" target="_blank" rel="noopener noreferrer">Read the User Guide</a> · <a href="/data-handling.html" target="_blank" rel="noopener noreferrer">See how assessment data is handled</a>. Deepest language &amp; format support today: <strong>JavaScript, TypeScript, Python</strong> (+ JSON, Markdown, CSV, XLSX, PDF, DOCX, inert HTML).</p>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section id="source-intake" class="panel source-intake-panel">
@@ -133,6 +146,49 @@
           </details>
           <div class="submit-row"><p id="intake-approval-status" role="status">Approve the Intake content before starting analysis.</p><button id="assess-button" class="primary-button" type="submit" disabled>Approve content</button><button id="start-analysis-button" class="secondary-button" type="button" disabled>Start analysis</button></div>
         </form>
+      </section>
+
+      <section id="data-handling" class="panel data-handling-panel" aria-labelledby="data-handling-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Privacy and retention</p>
+            <h2 id="data-handling-title">Data Handling Overview</h2>
+          </div>
+          <a class="guide-header-link" href="/data-handling.html" target="_blank" rel="noopener noreferrer">Data Handling &amp; Privacy Guide</a>
+        </div>
+        <div class="data-handling-grid">
+          <div class="data-handling-item">
+            <span class="data-handling-badge" aria-hidden="true">01</span>
+            <div>
+              <h3>Inert Local Screening</h3>
+              <p>Code, documents, tables and images are read safely without running code, scripts or macros.</p>
+            </div>
+          </div>
+          <div class="data-handling-item">
+            <span class="data-handling-badge" aria-hidden="true">02</span>
+            <div>
+              <h3>Secrets &amp; PII Gate</h3>
+              <p>Credentials and personal IDs are masked or blocked; raw code files, table cells and image pixels never go to AI.</p>
+            </div>
+          </div>
+          <div class="data-handling-item">
+            <span class="data-handling-badge" aria-hidden="true">03</span>
+            <div>
+              <h3>User-Approved Packets</h3>
+              <p>Only reviewed summaries and redacted governance/prompt excerpts enter SHA-256-bound model packets.</p>
+            </div>
+          </div>
+          <div class="data-handling-item">
+            <span class="data-handling-badge" aria-hidden="true">04</span>
+            <div>
+              <h3>Automatic Purge &amp; Expiry</h3>
+              <p>Raw working text is cleared when analysis starts; temporary checkpoints expire automatically and logs stay content-free.</p>
+            </div>
+          </div>
+        </div>
+        <p class="data-handling-summary">
+          Uploaded files—with deepest automated code, prompt, schema and data-flow inspection today for <strong>JavaScript, TypeScript and Python</strong> alongside <strong>JSON, Markdown, CSV, XLSX, PDF, DOCX and inert HTML</strong>—are screened in temporary server memory first. Images and sparse PDF pages use local English and Finnish OCR while keeping pixels local and non-text visuals explicitly unassessed. No generative model call runs automatically on upload: you review and approve the Intake snapshot first, raw working material is purged as soon as analysis enters the queue, and three independent AI providers verify candidate claims under your configured enterprise account terms.
+        </p>
       </section>
 
       <dialog id="intake-approval-dialog" class="approval-dialog" aria-labelledby="intake-approval-title" aria-describedby="intake-approval-message">

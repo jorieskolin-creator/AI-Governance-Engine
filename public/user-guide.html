@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Plain-language guide to using the Solution Assurance Engine" />
+  <title>Solution Assurance Engine — Practical User Guide</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/guide.css" />
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">SA</span>
+        <span>
+          <span class="brand-kicker">Governed assessment · User guide</span>
+          <span class="brand-title">Solution Assurance Engine</span>
+        </span>
+      </a>
+      <div class="topbar-actions">
+        <a href="/data-handling.html" class="btn">Data Handling</a>
+        <button id="print-guide-button" type="button" class="btn">Print / Save PDF</button>
+        <a href="/" class="btn btn-primary">Open Solution Assurance Engine</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="hero">
+    <div class="hero-card">
+      <div class="hero-badge">Evidence-Gated Readiness Assessment · Practical Guide</div>
+      <h1>Using the Solution Assurance Engine</h1>
+      <p>
+        A plain-language guide to what the Solution Assurance Engine does, which codebases and documents to upload,
+        why honest gaps are far more helpful than quick placeholder paperwork, how to read readiness recommendations and
+        hard gates, and how accountable humans stay firmly in charge of every decision.
+      </p>
+      <div class="hero-pillars">
+        <span class="hero-pill">Source-First Intake</span>
+        <span class="hero-pill">Local Screening &amp; Privacy Gate</span>
+        <span class="hero-pill">Independent 3-Model Verification</span>
+        <span class="hero-pill">Humans Keep Final Authority</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <nav class="toc" aria-label="User guide sections">
+      <div class="toc-title">On This Page</div>
+      <ul>
+        <li><a href="#idea">1. The Big Idea</a></li>
+        <li><a href="#documents">2. Supported Code &amp; Docs</a></li>
+        <li><a href="#no-inventing">3. Why Not to Invent Docs</a></li>
+        <li><a href="#outcomes">4. Reading Outcomes &amp; Gates</a></li>
+        <li><a href="#how-built">5. How Analysis Works</a></li>
+        <li><a href="#using-outputs">6. Workspace &amp; Reports</a></li>
+        <li><a href="#checklist">7. Quick-Start Checklist</a></li>
+      </ul>
+    </nav>
+
+    <main class="content">
+
+      <!-- SECTION 1 -->
+      <section class="card" id="idea">
+        <span class="section-num">Section 01</span>
+        <h2>The Big Idea: What the Engine Does (and Does Not Do)</h2>
+        <p class="lead">
+          Before moving a digital or AI-enabled solution from prototype to pilot, deployment, or ongoing operation, teams
+          and reviewers need clear answers to three everyday questions: <strong>What is genuinely proven today? What is still
+          unknown? And what needs to happen next?</strong>
+        </p>
+        <p>
+          The <strong>Solution Assurance Engine</strong> is a governed analysis service built to answer those questions from real
+          evidence—not a general-purpose chatbot and not an automated "compliance stamp." It inspects your solution's
+          documentation, codebase, prompts, data flows, and test records together so solution owners, engineers, and governance
+          reviewers can work from one shared, cited set of facts.
+        </p>
+
+        <div class="callout">
+          <strong class="callout-title">The Core Principle</strong>
+          AI models propose bounded, cited observations, while <strong>deterministic rules own applicability, assurance levels,
+          hard gates, and audit hashes</strong>. The Engine recommends readiness and next actions—it <strong>never</strong> issues
+          Legal, Privacy, Security, Governance, AI Forum, or AI Board approvals.
+        </div>
+
+        <h3>How an Assessment Flows in Four Practical Steps</h3>
+        <div class="grid-4">
+          <div class="mini-card">
+            <div class="label">Step 1</div>
+            <h4>Upload &amp; Screen</h4>
+            <p>Select your codebase folder and supporting documents. Files are parsed safely without running any code, scripts, or macros.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">Step 2</div>
+            <h4>Confirm Intake</h4>
+            <p>Review the pre-filled solution profile, clarify intended and excluded uses, and explicitly approve the Intake snapshot.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">Step 3</div>
+            <h4>Verify Across A–F</h4>
+            <p>Code vs. declaration checks run locally, raw files are cleared from memory, and three independent AI providers assess and cross-check findings.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">Step 4</div>
+            <h4>Decide &amp; Act</h4>
+            <p>Use the Assurance Summary and Workspace to route open human decisions, address blocking gates, and plan concrete Playbook actions.</p>
+          </div>
+        </div>
+
+        <h3>Six Governance Domains (30 Capability &amp; Anti-Pattern Pairs)</h3>
+        <p>Every solution is evaluated across seven lifecycle stages (from Qualification through Retirement) using six plain domains—30 positive capabilities paired with 30 common failure modes (180 structured questions in total):</p>
+        <div class="domain-grid">
+          <div class="domain-item">
+            <div class="domain-letter">A</div>
+            <div>
+              <strong>Purpose, Value, Roles &amp; Classification</strong>
+              <span>Clear intended and excluded uses, measurable value vs. simpler alternatives, provider/deployer roles, legal screening, and stage boundaries (A1–A5 / AP-A1–AP-A5).</span>
+            </div>
+          </div>
+          <div class="domain-item">
+            <div class="domain-letter">B</div>
+            <div>
+              <strong>Data, Privacy, Confidentiality &amp; Rights</strong>
+              <span>Data lineage, minimization and retention/deletion, personal-data governance, secret/tenant boundaries, and content/IP rights (B1–B5 / AP-B1–AP-B5).</span>
+            </div>
+          </div>
+          <div class="domain-item">
+            <div class="domain-letter">C</div>
+            <div>
+              <strong>Models, Agents, Vendors &amp; Supply Chain</strong>
+              <span>Component and prompt inventory, model suitability, bounded agent tools and permissions, vendor terms, and version pinning (C1–C5 / AP-C1–AP-C5).</span>
+            </div>
+          </div>
+          <div class="domain-item">
+            <div class="domain-letter">D</div>
+            <div>
+              <strong>Architecture, Security, Quality &amp; Recovery</strong>
+              <span>Isolated trust boundaries, representative accuracy testing, prompt-injection/adversarial resilience, audit traceability, and rollback/fail-safe behavior (D1–D5 / AP-D1–AP-D5).</span>
+            </div>
+          </div>
+          <div class="domain-item">
+            <div class="domain-letter">E</div>
+            <div>
+              <strong>Human Impact, Fairness, Transparency &amp; Oversight</strong>
+              <span>Affected-person impact, subgroup fairness, clear AI notices, meaningful human override, and accessible appeal/correction paths (E1–E5 / AP-E1–AP-E5).</span>
+            </div>
+          </div>
+          <div class="domain-item">
+            <div class="domain-letter">F</div>
+            <div>
+              <strong>Ownership, Evidence, Risk &amp; Operations</strong>
+              <span>Named accountable owner, current and traceable compliance evidence, risk register and residual risk, decision authority, and ongoing monitoring/retirement (F1–F5 / AP-F1–AP-F5).</span>
+            </div>
+          </div>
+        </div>
+        <p class="muted-note">
+          <strong>Note on silent domains:</strong> If your uploaded files contain no relevant material for one of the six domains, the Engine skips unnecessary AI model calls for that domain locally and records its items as <code>Unknown</code>—never guessing compliance from silence.
+        </p>
+
+        <div class="callout info">
+          <strong class="callout-title">How Your Code, Prompts &amp; Documents Are Protected</strong>
+          Raw source code, configuration values, spreadsheet cells, and image pixels are <strong>never</strong> sent to external AI providers or stored in PostgreSQL. Local screening redacts emails, phone numbers, national IDs, tokens, and credentials, and extracts only structured governance summaries plus sanitized prompt/policy excerpts for your approved run. See the <a href="/data-handling.html">Data Handling &amp; Privacy Guide</a> for the full step-by-step walkthrough.
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section class="card" id="documents">
+        <span class="section-num">Section 02</span>
+        <h2>Supported Languages, Formats &amp; What Makes Good Evidence</h2>
+        <p class="lead">
+          The Engine assesses both <strong>what your documentation says</strong> and <strong>how your solution actually processes data in code</strong>. Uploading a mix of real code, configurations, policies, and test results gives the clearest picture.
+        </p>
+
+        <div class="specs-bar">
+          <div class="spec-item">
+            <div class="spec-val">JS · TS · Python</div>
+            <div class="spec-lbl">Primary languages with deep prompt, schema &amp; data-flow extraction</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-val">Rich Doc &amp; Data Formats</div>
+            <div class="spec-lbl">JSON, Markdown, CSV, XLSX, PDF, DOCX &amp; inert HTML</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-val">15 MB / 25 MB</div>
+            <div class="spec-lbl">Max size per file / max total submission request</div>
+          </div>
+          <div class="spec-item">
+            <div class="spec-val">EN &amp; FI Local OCR</div>
+            <div class="spec-lbl">PNG, JPEG, WebP &amp; scanned PDF pages read locally</div>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong class="callout-title">Languages &amp; Formats Supported Best Right Now</strong>
+          Today, the Solution Assurance Engine provides its deepest automated inspection for <strong>JavaScript, TypeScript, and Python</strong> codebases—alongside <strong>JSON, Markdown, CSV, XLSX, PDF, DOCX, and inert HTML</strong> (plus SQL/Prisma schemas and YAML/TOML configurations). In these formats, the Engine can inspect not only documentation claims, but also <strong>embedded prompts, tool and output schemas, database/vector writes, retention and deletion routines, model version pinning, and human-override gates</strong>. Additional code languages (such as Go, Java, C#, Rust, and shell scripts) are also accepted for static capability and secret/risk screening.
+        </div>
+
+        <h3>Evidence Strength: Three Practical Tiers</h3>
+        <div class="grid-3">
+          <div class="mini-card">
+            <span class="tier-badge tier-1">Tier 1 · Strongest Proof</span>
+            <h4>Tests, Logs &amp; Human Reviews</h4>
+            <ul>
+              <li>Passed security, prompt-injection, or fairness test reports with explicit scope</li>
+              <li>Representative accuracy and evaluation benchmarks</li>
+              <li>Operational monitoring or incident exercise records</li>
+              <li>Attributable Legal, Privacy (DPIA), Security, or Governance review records</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <span class="tier-badge tier-2">Tier 2 · Implementation Proof</span>
+            <h4>Code, Prompts &amp; Configurations</h4>
+            <ul>
+              <li>Application source folder (<strong>JavaScript, TypeScript, Python</strong>)</li>
+              <li>System/developer prompt files and tool/JSON output schemas</li>
+              <li>Database/Prisma schemas, SQL migrations, and TTL/deletion jobs</li>
+              <li>Model routing, auth middleware, rate-limit, and deployment configs</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <span class="tier-badge tier-3">Tier 3 · Intent &amp; Scope</span>
+            <h4>Documentation &amp; Handoffs</h4>
+            <ul>
+              <li>README, architecture overview, or solution brief (Markdown, PDF, DOCX, HTML)</li>
+              <li>Data inventory, retention rules, and privacy notices</li>
+              <li>RACI / ownership tables and risk or failure-mode registers</li>
+              <li>Optional <strong>Documentation Support</strong> HTML or JSON handoff export</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>Practical Upload Tips</h3>
+        <ul class="clean-list">
+          <li><strong>Unzip folders locally first:</strong> For security reasons, <code>.zip</code> and compressed archives are not opened by the Engine. Extract the folder on your computer and choose <em>Codebase or evidence folder</em>. Dependencies and build folders (like <code>node_modules</code>, <code>dist</code>, or <code>.git</code>) are automatically ignored.</li>
+          <li><strong>Why prompts and code matter—not just outcomes:</strong> A solution's visible answers can look polite and accurate while its hidden prompts ask prohibited personal questions, infer workplace emotions, or log personal data without a deletion schedule. Including your prompt files and backend code lets the Engine verify that <em>processing itself</em> matches your rules and legal boundaries.</li>
+          <li><strong>Code proves implementation, not passed testing:</strong> Uploading code or a test script shows a control is <code>IMPLEMENTED</code>. Reaching <code>TESTED</code> requires a scoped record showing the test actually ran and passed.</li>
+          <li><strong>Starting from Documentation Support (optional):</strong> If you prepared a draft in the companion Documentation Support tool, upload its HTML or JSON export in the handoff box to pre-fill your draft—then still upload your real codebase, policies, and test records as independent evidence.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section class="card" id="no-inventing">
+        <span class="section-num">Section 03</span>
+        <h2>Why You Should Never "Invent" Placeholder Documents</h2>
+        <p class="lead">
+          If a privacy review, threat model, retention job, or test suite does not exist yet, <strong>leave it out rather than writing a quick placeholder file right before running the Engine</strong>.
+        </p>
+
+        <div class="callout warn">
+          <strong class="callout-title">Golden Rule: Missing Evidence Stays "Unknown"—And That Helps You</strong>
+          To start an early analysis, only <strong>Solution name</strong>, <strong>Accountable owner</strong>, and <strong>at least one parsed source</strong> are required. Every other open question can remain <code>Unknown</code> or <code>Not Applicable</code> without blocking an early check.
+        </div>
+
+        <div class="grid-2">
+          <div class="do-box">
+            <h4>What Happens When You Stay Honest</h4>
+            <ul>
+              <li>Missing items are clearly listed as <strong>Unknown</strong>—never assumed safe and never hidden behind a guess.</li>
+              <li>Early prototypes and design-stage solutions get a clear, prioritized checklist of what to build or document before pilot or deployment.</li>
+              <li>Self-declared answers let you explore applicability up through <strong>Verification &amp; Validation</strong> while reminding everyone what still needs documentary proof before <strong>Deployment</strong>.</li>
+            </ul>
+          </div>
+          <div class="dont-box">
+            <h4>Why Invented Claims Backfire</h4>
+            <ul>
+              <li><strong>Automatic code-vs-declaration checks catch mismatches:</strong> Claiming "offline only," "no personal data," "no agent actions," or "prompts are never logged" when your code does the opposite triggers high-severity <strong>Contradictions</strong>.</li>
+              <li><strong>Missing file references fail closed:</strong> Listing mitigation paths or test files in a risk register that do not exist in the uploaded snapshot flags a contradiction.</li>
+              <li><strong>Wastes reviewer trust:</strong> Governance, Privacy, and Security reviewers need to see real operational controls, not last-minute boilerplate.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section class="card" id="outcomes">
+        <span class="section-num">Section 04</span>
+        <h2>How to Read Assurance Levels, Recommendations &amp; Hard Gates</h2>
+        <p class="lead">
+          Instead of a single opaque percentage score, the Engine separates <strong>how strongly each control is proven</strong>,
+          <strong>whether failure patterns are present</strong>, and <strong>whether any non-negotiable Hard Gate blocks progression</strong>.
+        </p>
+
+        <h3>1. The Assurance Ladder (How Strongly Something Is Proven)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Assurance State</th>
+                <th>What Establishes It</th>
+                <th>Plain-Language Meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>UNKNOWN</strong></td>
+                <td>No acceptable evidence found in the uploaded material.</td>
+                <td>Not yet proven. Silence is never treated as safety or absence of a problem.</td>
+              </tr>
+              <tr>
+                <td><strong>DECLARED</strong></td>
+                <td>Confirmed Intake answers, policies, READMEs, or design documents.</td>
+                <td>Intent or policy is written down, but code and runtime effectiveness are not yet proven.</td>
+              </tr>
+              <tr>
+                <td><strong>IMPLEMENTED</strong></td>
+                <td>Verified production code, prompt/schema controls, or configuration files.</td>
+                <td>Present in code or configuration, but not yet backed by a passed, scoped test result.</td>
+              </tr>
+              <tr>
+                <td><strong>TESTED</strong></td>
+                <td>Scoped test, adversarial evaluation, or security scan record with a <code>PASSED</code> result.</td>
+                <td>Verified under representative test conditions for the stated version and scope.</td>
+              </tr>
+              <tr>
+                <td><strong>OPERATIONALLY_OBSERVED</strong></td>
+                <td>Dated monitoring, telemetry, or operational execution records.</td>
+                <td>Observed working in real or pilot operation over the covered period.</td>
+              </tr>
+              <tr>
+                <td><strong>HUMAN_VALIDATED</strong></td>
+                <td>Review record attributed to a named human in an authorized Legal, Privacy, Security, or Governance role.</td>
+                <td>Independently reviewed by an accountable human specialist. *(Note: <code>FORMALLY_APPROVED</code> is never issued by the Engine itself.)*</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>2. Four Readiness Recommendations &amp; Non-Averagable Hard Gates</h3>
+        <p>
+          High coverage in five domains can <strong>never</strong> average away a critical safety, security, legal, or privacy blocker in the sixth. Deterministic <strong>Hard Gates</strong> control the headline recommendation:
+        </p>
+
+        <div class="gate-grid">
+          <div class="gate-card gate-go">
+            <span class="gate-pill">Ready for Next Stage</span>
+            <h4>Clear to Request Transition</h4>
+            <p>
+              Applicable controls meet the target stage's assurance bar, no confirmed anti-pattern or contradiction remains open, and no blocking or review gate is active. Ready for human sign-off.
+            </p>
+          </div>
+          <div class="gate-card gate-warn">
+            <span class="gate-pill">Ready with Conditions / Remediate First</span>
+            <h4>Close Scoped Gaps Before Moving On</h4>
+            <p>
+              No hard blocker fired, but specific controls remain below target assurance (for example, <code>IMPLEMENTED</code> in code when <code>TESTED</code> is required) or partial risk indicators need remediation.
+            </p>
+          </div>
+          <div class="gate-card gate-review">
+            <span class="gate-pill">Human Review Required</span>
+            <h4>Named Specialist Determination Needed</h4>
+            <p>
+              Triggered when legal applicability, high-risk classification, non-production personal-data screening, or formal deployment authorization requires a recorded decision from Legal, Privacy, Governance, AI Forum, or AI Board.
+            </p>
+          </div>
+          <div class="gate-card gate-block">
+            <span class="gate-pill">Blocked in Current Form</span>
+            <h4>Stop &amp; Resolve the Blocker First</h4>
+            <p>
+              Triggered by a non-averagable blocker—such as a detected secret candidate, declared prohibited practice, irreversible agent actions without human override, unvalidated production personal data, or unresolved code-vs-documentation contradictions at deployment.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section class="card" id="how-built">
+        <span class="section-num">Section 05</span>
+        <h2>How the Assessment Is Created Behind the Scenes</h2>
+        <p class="lead">
+          Rather than pasting files into one big AI prompt, the Engine runs a step-by-step governed pipeline with independent model providers checking one another.
+        </p>
+
+        <div class="pipeline">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h4>Inert Local Parsing, OCR &amp; DLP Screening</h4>
+            <p>Files are fingerprinted with SHA-256, read inertly (including English &amp; Finnish local OCR for scans/images), and screened for secrets, personal identifiers, and restricted terms before any AI call.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h4>Cited Intake Draft &amp; User Confirmation</h4>
+            <p>Deterministic search pre-fills what your docs clearly state. Optional AI helpers can suggest search terms or draft missing fields from safe summaries, but <strong>only your approval</strong> freezes the Intake snapshot.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h4>Code/Prompt Comparison &amp; Domain Stage Packets</h4>
+            <p>Before raw working text is cleared from memory, the Engine compares your declarations against code, prompts, schemas, retention paths, and endpoints, and builds focused A–F stage packets (with optional semantic gap re-read for alternate wording).</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">4</div>
+            <h4>Independent 3-Provider Assessment &amp; Verification</h4>
+            <p>One provider's <code>WORKHORSE</code> proposes cited claims; a second independent provider's <code>QUALITY_CHECKER</code> verifies exact quotes and scope; and a third provider's <code>REASONER</code> adjudicates disputed high-severity claims—never using simple majority voting.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">5</div>
+            <h4>Deterministic Controls, Hard Gates &amp; Playbook</h4>
+            <p>Deterministic code locks verified findings, caps assurance states by artifact type, evaluates all 30 capability/anti-pattern pairs and Hard Gates, and selects exact remediation tactics from the 119-tactic Playbook.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">6</div>
+            <h4>Controlled Narrative &amp; Final Fact-Check</h4>
+            <p><code>REASONER</code> drafts plain-language summary items strictly from locked data, and an independent provider runs a final Fact-Check that quarantines any sentence that overreaches or lacks grounding.</p>
+          </div>
+        </div>
+
+        <h3>Three Strictly Separated Layers</h3>
+        <div class="grid-3">
+          <div class="mini-card">
+            <div class="label">Layer 1</div>
+            <h4>Your Submitted Evidence</h4>
+            <p>Your approved Intake, sanitized governance/prompt excerpts, and deterministic code/data-flow summaries are the <strong>only</strong> evidence allowed to support findings.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">Layer 2</div>
+            <h4>Governance Knowledge Base</h4>
+            <p>Defines the 30 capabilities, 30 anti-patterns, 180 questions, evidence rules, and legal/standard provenance. Criteria never count as proof that your solution satisfies them.</p>
+          </div>
+          <div class="mini-card">
+            <div class="label">Layer 3</div>
+            <h4>Governance Tactic Playbook</h4>
+            <p>119 approved remediation tactics mapped to specific capabilities and anti-patterns. Completing a tactic requires uploading new evidence and re-assessing—it never closes a finding automatically.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section class="card" id="using-outputs">
+        <span class="section-num">Section 06</span>
+        <h2>Using the Workspace Controls &amp; Exported Reports</h2>
+        <p class="lead">
+          Once analysis finishes, the Engine presents two synchronized views built from the exact same canonical readiness package—no second calculation is ever run in the browser.
+        </p>
+
+        <div class="output-list">
+          <div class="output-item">
+            <h4>1. Assurance Summary (For Solution Owners, Leadership &amp; Review Boards)</h4>
+            <div class="output-meta">
+              <div>
+                <strong>What It Contains</strong>
+                Headline readiness recommendation, transition boundary (permitted vs. prohibited uses), active Hard Gates, required human decision authorities, executive gap groups, code-vs-Intake alignment status, and prioritized Playbook actions.
+              </div>
+              <div>
+                <strong>How to Use It</strong>
+                Start review meetings here so business owners, Legal, Privacy, Security, and AI Forum/Board reviewers immediately see what is ready, what is blocked, and whose decision is needed.
+              </div>
+            </div>
+          </div>
+
+          <div class="output-item">
+            <h4>2. Assessment Workspace (For Engineers, Architects &amp; Control Owners)</h4>
+            <div class="output-meta">
+              <div>
+                <strong>What It Contains</strong>
+                Domain-by-domain A–F control and anti-pattern breakdowns, exact locked findings, unresolved claims, Playbook action acceptance criteria and required artifacts, and full model/hash run traces.
+              </div>
+              <div>
+                <strong>How to Use It</strong>
+                Use during sprint planning and remediation to see which capability needs a passed test, a deletion sweep, a human-approval gate, or updated documentation before re-running the assessment.
+              </div>
+            </div>
+          </div>
+
+          <div class="output-item">
+            <h4>3. Clean Exports: Print / PDF, Offline HTML &amp; Canonical JSON</h4>
+            <div class="output-meta">
+              <div>
+                <strong>Download HTML &amp; Print / PDF</strong>
+                Self-contained, offline, script-free report with embedded styling and zero raw source-code excerpts—safe to attach to governance tickets or review packs.
+              </div>
+              <div>
+                <strong>Download JSON</strong>
+                Complete canonical <code>ReadinessPackageV2</code> audit record with SHA-256 hashes, coverage matrix, verification ledger, and trace metadata for archival or downstream tooling.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section class="card" id="checklist">
+        <span class="section-num">Section 07</span>
+        <h2>Quick-Start Checklist</h2>
+        <ul class="clean-list">
+          <li><strong>Extract folders &amp; gather real material:</strong> Unzip archives locally and include your real codebase (especially <strong>JavaScript, TypeScript, or Python</strong> plus prompts and SQL/configs), architecture/privacy docs (Markdown, PDF, DOCX, HTML), and any test or scan results.</li>
+          <li><strong>Keep live secrets out of uploads:</strong> Never upload real production API keys, private keys, or live customer spreadsheets. Local DLP redacts identifiers and flags secret candidates with a Security hard gate.</li>
+          <li><strong>Click "Discover case information" first:</strong> Let local deterministic discovery pre-fill your Intake without calling external AI models; use optional retrieval suggestions or AI wording help only if useful.</li>
+          <li><strong>Leave genuine gaps as "Unknown":</strong> Confirm <strong>Solution name</strong> and <strong>Accountable owner</strong>, be accurate about personal data, external providers, and agent actions, and avoid inventing placeholder docs.</li>
+          <li><strong>Approve content, then start analysis:</strong> Review the safe packet preview, approve the immutable Intake snapshot, and wait for the independent three-provider verification to complete.</li>
+          <li><strong>Act on Hard Gates &amp; human decisions first:</strong> Export the offline HTML or PDF summary for named Legal, Privacy, Security, or Governance reviewers, implement required Playbook actions, and re-run with updated evidence.</li>
+        </ul>
+      </section>
+
+    </main>
+  </div>
+
+  <footer>
+    Solution Assurance Engine · Evidence-Gated Lifecycle Readiness — Bounded AI analysis, deterministic gates, and human decision authority.
+  </footer>
+
+  <script type="module" src="/guide.js"></script>
+</body>
+</html>

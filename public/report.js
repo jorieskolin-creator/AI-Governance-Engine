@@ -61,6 +61,7 @@ function decisionMarkup(pkg, summary) {
     ["Lifecycle transition", `${label(transition.currentStage)} → ${label(transition.targetStage)}`],
     ["Assessment date", pkg.generatedAt ? new Date(pkg.generatedAt).toISOString().slice(0, 10) : "Unknown"],
     ["Assessment mode", label(summary.assessmentMode)],
+    ["Cognitive assessment", pkg.cognitive?.coverage?.complete === true ? "Complete" : pkg.cognitive?.coverage?.complete === false ? "Incomplete" : "Not run"],
     ["Publication quality", publicationLabel(summary.publicationQuality?.status)],
     ["Documentation alignment", label(doc.status ?? "UNKNOWN")],
     ["Knowledge status", `${label(pkg.knowledge?.releaseStatus ?? "UNSPECIFIED")} · ${pkg.knowledge?.version ?? "Unknown"}`]

@@ -18,7 +18,7 @@ import {
   normalizeSolutionCandidates, stampCanonicalObjectIds, validateClaimMappings, validateFactCheckCompleteness
 } from "./integrity.js";
 import { completeCognitiveStep, createCognitiveStepLedger, startCognitiveStep } from "./orchestration.js";
-import { rethrowFatal } from "./failure-policy.js";
+import { classifyCognitiveFailure, rethrowFatal } from "./failure-policy.js";
 import { createSafeComparisonSummary, validateDeclarationComparison } from "../intake/declaration-comparison.js";
 import { buildDomainStagePackets, validateDomainStagePacketManifest } from "../intake/domain-stage-packets.js";
 import { evidencePacketHash, qualificationHash, validatePacketEvidence, validateProviderEvidence } from "./evidence-egress.js";
@@ -470,15 +470,20 @@ function packetsForDomain(run, provider, routes, domain, stagePacket = null) {
 }
 
 async function mapLimitSettled(items, limit, worker) {
-  const output = new Array(items.length); let next = 0;
+  const output = new Array(items.length); let next = 0; let fatalError;
   async function consume() {
-    while (next < items.length) {
+    while (!fatalError && next < items.length) {
       const index = next; next += 1;
-      try { output[index] = await worker(items[index], index); }
-      catch (error) { rethrowFatal(error); output[index] = { domain: items[index], status: "FAILED", claims: [], error: error.message }; }
+      try { output[index] = await worker(items[index], () => { if (fatalError) throw fatalError; }); }
+      catch (error) {
+        try { rethrowFatal(error); }
+        catch { fatalError ??= error; return; }
+        output[index] = { domain: items[index], status: "FAILED", claims: [], error: classifyCognitiveFailure(error).code };
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, consume));
+  if (fatalError) throw fatalError;
   return output;
 }
 
@@ -894,7 +899,22 @@ export async function executeCognitiveRun(run, options = {}) {
 
   stage(run, "DOMAIN_ASSESSMENT", "RUNNING");
   await beginOrchestrationStep(run, "DOMAIN_ASSESSMENT", onCheckpoint);
-  const domainResults = await mapLimitSettled(Object.keys(DOMAINS), options.domainConcurrency ?? 3, async (domain) => {
+  run.domainBatchProgress = [];
+  // Durable checkpoints use one optimistic version even when domain calls overlap.
+  let checkpointTail = Promise.resolve();
+  const checkpointBatch = (batch) => {
+    checkpointTail = checkpointTail.then(async () => {
+      options.signal?.throwIfAborted();
+      run.domainBatchProgress.push(batch);
+      try { await onCheckpoint({ step: "DOMAIN_ASSESSMENT", status: batch.status, kind: "DOMAIN_BATCH" }); }
+      catch (error) {
+        rethrowFatal(error);
+        throw Object.assign(new Error("Durable domain batch checkpoint failed"), { failureCode: "ORCHESTRATION_CHECKPOINT_FAILED", fatal: true });
+      }
+    });
+    return checkpointTail;
+  };
+  const domainResults = await mapLimitSettled(Object.keys(DOMAINS), options.domainConcurrency ?? 3, async (domain, checkActive) => {
     stage(run, `DOMAIN_${domain}`, "RUNNING");
     const workItems = assessmentWorkItems(knowledge, run.dossier, domain);
     const domainStagePacket = stagePacketManifest.domains[domain];
@@ -907,20 +927,37 @@ export async function executeCognitiveRun(run, options = {}) {
     const profiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, rawPackets, { requireAll: false });
     const packets = packetsForDomain(run, profiles[0].provider, routing.routes, domain, domainStagePacket);
     if (!packets.length) throw new Error(`No approved evidence packet is available to the selected ${domain} assessor`);
-    const created = []; let lastProfile = profiles[0];
+    const created = []; const assessmentResults = []; let lastProfile = profiles[0];
     const sentUnits = allUnits(packets);
-    for (const batch of batches(workItems)) {
+    const workBatches = batches(workItems);
+    for (const [index, batch] of workBatches.entries()) {
+      checkActive();
+      await checkpointTail;
+      checkActive();
+      const batchId = stableId("domain-result-batch", { domain, workItemIds: batch.map(({ objectId }) => objectId) });
       const scopedKnowledge = knowledgeForWorkItems(knowledge, domain, batch);
-      const output = await generateWithEvidence(client, run, `DOMAIN_${domain}`, packets, {
-        profile: profiles[0], fallbackProfiles: profiles.slice(1),
-        prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
-          declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
-          comparisonSummary,
-          domainStagePacket }),
-        schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA,
-        packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.domain
-      });
+      let output;
+      try {
+        output = await generateWithEvidence(client, run, `DOMAIN_${domain}`, packets, {
+          profile: profiles[0], fallbackProfiles: profiles.slice(1),
+          prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
+            declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
+            comparisonSummary,
+            domainStagePacket }),
+          schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA,
+          packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.domain
+        });
+      } catch (error) {
+        rethrowFatal(error);
+        const failureCode = classifyCognitiveFailure(error).code;
+        const failed = batch.map(({ objectId }) => ({ objectId, status: "FAILED", scope: failureCode }));
+        const notAttempted = workBatches.slice(index + 1).flat().map(({ objectId }) => ({ objectId, status: "NOT_ATTEMPTED", scope: "NOT_ATTEMPTED_AFTER_BATCH_FAILURE" }));
+        await checkpointBatch({ batchId, domain, status: "FAILED", failureCode, assessmentResults: [...failed, ...notAttempted], provisionalClaims: [] });
+        return { domain, status: index > 0 ? "PARTIAL" : "FAILED", error: failureCode, claims: created, assessmentResults: [...assessmentResults, ...failed, ...notAttempted] };
+      }
+      checkActive();
       lastProfile = output.profile;
+      const provisionalClaims = [];
       for (const candidate of output.value.claims) {
         try {
           const claim = createGovernanceClaim(candidate, { provider: output.profile.provider, model: output.profile.model, profileId: output.profile.id, domain });
@@ -931,20 +968,27 @@ export async function executeCognitiveRun(run, options = {}) {
             verificationRecords.push(verificationRecord(claim, null, invalid, "LOCAL_BATCH_EVIDENCE_INTEGRITY"));
             unresolvedClaims.push({ id: stableId("unresolved-batch-claim", claim.id), claimId: claim.id, adjudicatedClaimId: null, statement: claim.statement, severity: claim.severity, domains: claim.domains, status: "UNSUPPORTED", reasons: [invalid.rationale] });
             claimRecords.set(claim.id, claim);
-          } else created.push(claim);
-        } catch (error) { run.trace.push({ stage: `DOMAIN_${domain}`, status: "CLAIM_REJECTED", at: new Date().toISOString(), error: error.message }); }
+          } else if (batch.some((item) => claimMapsWorkItem(claim, item))) provisionalClaims.push(claim);
+          else run.trace.push({ stage: `DOMAIN_${domain}`, status: "CLAIM_REJECTED", at: new Date().toISOString(), failureCode: "CLAIM_OUTSIDE_BATCH_WORK_ITEMS" });
+        } catch { run.trace.push({ stage: `DOMAIN_${domain}`, status: "CLAIM_REJECTED", at: new Date().toISOString(), failureCode: "CLAIM_MAPPING_INVALID" }); }
       }
+      const outcomes = batch.map((item) => ({ objectId: item.objectId, status: provisionalClaims.some((claim) => claimMapsWorkItem(claim, item)) ? "ASSESSED" : "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" }));
+      await checkpointBatch({ batchId, domain, status: "COMPLETED", assessmentResults: outcomes, provisionalClaims });
+      created.push(...provisionalClaims);
+      assessmentResults.push(...outcomes);
     }
-    const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: created.some((claim) => claimMapsWorkItem(claim, item)) ? "ASSESSED" : "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" }));
     stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: created.length, assessedObjectCount: assessmentResults.length });
     return { domain, status: "COMPLETED", profile: lastProfile, claims: created, assessmentResults };
   });
-  for (const result of domainResults.filter((item) => item.status === "FAILED")) { failedStages.push(`DOMAIN_ASSESSMENT:${result.domain}`); stage(run, `DOMAIN_${result.domain}`, "FAILED", { error: result.error }); }
+  for (const result of domainResults.filter((item) => item.status !== "COMPLETED")) {
+    failedStages.push(`DOMAIN_ASSESSMENT:${result.domain}`);
+    stage(run, `DOMAIN_${result.domain}`, result.status, { failureCode: result.error });
+  }
   const consolidated = consolidateClaims(domainResults.flatMap((item) => item.claims)); claims = consolidated.claims;
   for (const claim of claims) claimRecords.set(claim.id, claim);
   const coverageMatrix = buildAssessmentCoverageMatrix(knowledge, run.dossier, claims, domainResults);
   if (!coverageMatrix.complete) failedStages.push("ASSESSMENT_COVERAGE_INCOMPLETE");
-  const domainStepStatus = domainResults.some((item) => item.status === "FAILED") ? "PARTIAL" : "COMPLETED";
+  const domainStepStatus = domainResults.some((item) => item.status !== "COMPLETED") ? "PARTIAL" : "COMPLETED";
   const domainStepDetail = { claimCount: claims.length, coverageComplete: coverageMatrix.complete };
   stage(run, "DOMAIN_ASSESSMENT", domainStepStatus, domainStepDetail);
   await finishOrchestrationStep(run, "DOMAIN_ASSESSMENT", domainStepStatus, domainStepDetail, onCheckpoint);
@@ -959,11 +1003,16 @@ export async function executeCognitiveRun(run, options = {}) {
     if (localInvalid) history.push(verificationRecord(claim, null, localInvalid, "LOCAL_EVIDENCE_INTEGRITY"));
     else {
       const claimPackets = citedPackets();
-      let verifierProfiles;
-      try { verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] }); }
-      catch (error) { history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: error.message, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY")); failedStages.push(`CROSS_PROVIDER_VERIFICATION:${claim.id}`); }
-      if (verifierProfiles) {
-        const checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification });
+      let checked;
+      try {
+        const verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] });
+        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification });
+      } catch (error) {
+        rethrowFatal(error);
+        history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Independent verification unavailable: ${classifyCognitiveFailure(error).code}.`, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY"));
+        failedStages.push(`CROSS_PROVIDER_VERIFICATION:${claim.id}`);
+      }
+      if (checked) {
         let verifierProfile = checked.profile;
         let verification = verificationRecord(claim, verifierProfile, checked.value, "PRIMARY"); history.push(verification);
         if (shouldRescan(claim, verification, consolidated.contradictionGraph, sourceUnits)) {
@@ -1001,8 +1050,9 @@ export async function executeCognitiveRun(run, options = {}) {
     if (finding) lockedFindings.push(finding); else unresolvedClaims.push({ id: stableId("unresolved-claim", { claimId: claim.id, adjudicatedId: adjudicated.id }), claimId: claim.id, adjudicatedClaimId: adjudicated.id, statement: claim.statement, severity: claim.severity, domains: claim.domains, status: adjudicated.status, reasons: unique([...adjudicated.mappingIssues, ...lockRecord.issues]) });
   }
   const verificationDetail = { verificationCount: verificationRecords.length, adjudicatedClaimCount: adjudicatedClaims.length, lockedFindingCount: lockedFindings.length, unresolvedClaimCount: unresolvedClaims.length };
-  stage(run, "EVIDENCE_VERIFICATION", "COMPLETED", verificationDetail);
-  await finishOrchestrationStep(run, "EVIDENCE_VERIFICATION", "COMPLETED", verificationDetail, onCheckpoint);
+  const verificationStatus = failedStages.some((item) => item.startsWith("CROSS_PROVIDER_VERIFICATION:") || item.startsWith("ADJUDICATION:")) ? "PARTIAL" : "COMPLETED";
+  stage(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail);
+  await finishOrchestrationStep(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail, onCheckpoint);
 
   const scanner = localScannerArtifacts(run, now);
   const buildProvisional = async () => {

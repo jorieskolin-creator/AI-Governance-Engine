@@ -7,6 +7,7 @@ import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
 import { ModelBudget } from "../src/cognitive/provider-client.js";
+import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
@@ -116,4 +117,71 @@ test("lack of three authorized independent providers blocks batches without hidi
   assert.ok(plan.batches.some(({ status, sourceUnitIds }) => status === "BLOCKED" && sourceUnitIds.length));
   assert.ok(plan.omissions.some(({ reason }) => reason === "IN_BLOCKED_BATCH"));
   assert.throws(() => buildOfflineDomainExecutionPlan({ ...run, packets: run.packets.slice(1) }, options), /confirmed packet manifest/i);
+});
+
+const wholeRunOperations = ["solutionUnderstanding", "solutionFactVerification", "semanticRouting", "claimVerification", "targetedRescan",
+  "claimVerificationRecheck", "claimAdjudication", "synthesis", "factCheck", "factCheckClaimReanalysis", "factCheckRepairedNarrative"];
+const attempt = { estimatedInputTokens: 500, reservedOutputTokens: 1000, elapsedMs: 1000 };
+const sampleEstimate = { primary: attempt, allEligibleAttempts: [attempt, { ...attempt, elapsedMs: 120000 }] };
+const testWorkload = {
+  candidateClaims: 1, ambiguousRouting: true, solutionFactVerification: true,
+  estimates: Object.fromEntries(wholeRunOperations.map((operation) => [operation, sampleEstimate]))
+};
+const modeledLimits = {
+  maxCallsByStage: {}, maxTokensByStage: {}, maxMsByStage: {}, maxCalls: 200, maxTokens: 10_000_000, maxMs: 20_000_000
+};
+
+test("Landing-style whole-run stress case cannot fit default time limits even without a downstream workload estimate", async (t) => {
+  const { run, ...options } = await landingFixture();
+  const plan = buildOfflineWholeRunExecutionPlan(run, options);
+  assert.equal(plan.status, "DOES_NOT_FIT_MODELED_LIMITS");
+  assert.equal(plan.authorizesExecution, false);
+  assert.deepEqual(plan.domainIssues, []);
+  assert.equal(plan.primary.stages.DOMAIN_ASSESSMENT.calls, 12);
+  assert.equal(plan.primary.calls, 15); // Includes known bookend calls even though they lack size estimates.
+  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 48);
+  assert.ok(plan.contingency.violations.some(({ scope, metric, limit }) => scope === "RUN" && metric === "elapsedMs" && limit === 900000));
+  assert.ok(plan.contingency.missing.includes("claimVerification:COUNT"));
+  t.diagnostic(`Domain alone in the timeout/repair/fallback stress case: ${plan.contingency.stages.DOMAIN_ASSESSMENT.elapsedMs / 1000}s vs 900s whole-run cap`);
+});
+
+test("whole-run accounting includes cross-provider verification, rescan, adjudication and publication challenge", async () => {
+  const { run, ...options } = await landingFixture();
+  const budget = new ModelBudget(modeledLimits).view();
+  const plan = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
+  assert.equal(plan.status, "MODELED_ENVELOPE_FITS_OFFLINE");
+  assert.equal(plan.authorizesExecution, false);
+  assert.equal(plan.primary.calls, 18);
+  assert.equal(plan.contingency.calls, 70);
+  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 50);
+  assert.equal(plan.contingency.stages.VERIFICATION.calls, 6);
+  assert.equal(plan.contingency.stages.VERIFICATION.tokens, 9000);
+  assert.equal(plan.contingency.stages.ADJUDICATION.calls, 4);
+  assert.equal(plan.contingency.stages.FACT_CHECK.calls, 4);
+  assert.ok(plan.contingency.stages.VERIFICATION.elapsedMs > plan.primary.stages.DOMAIN_ASSESSMENT.elapsedMs);
+  const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 48 }, maxTokensByStage: { VERIFICATION: 8000 } }).view();
+  const constrained = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: tighter, workload: testWorkload });
+  assert.deepEqual(constrained.contingency.violations, [
+    { scope: "VERIFICATION", metric: "tokens", required: 9000, limit: 8000 },
+    { scope: "DOMAIN_ASSESSMENT", metric: "calls", required: 50, limit: 48 }
+  ]);
+  assert.equal(constrained.status, "DOES_NOT_FIT_MODELED_LIMITS");
+  assert.notEqual(plan.manifestHash, constrained.manifestHash);
+  const repeat = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
+  assert.deepEqual(repeat, plan);
+});
+
+test("missing estimates are not treated as a whole-run fit, and explicit zero claims are not reported as missing", async () => {
+  const { run, ...options } = await landingFixture();
+  const budget = new ModelBudget(modeledLimits).view();
+  const workload = { ...testWorkload, candidateClaims: 0, ambiguousRouting: false, solutionFactVerification: false, estimates: { synthesis: sampleEstimate } };
+  const plan = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload });
+  assert.equal(plan.status, "WORKLOAD_BOUNDS_REQUIRED");
+  assert.deepEqual(plan.primary.missing, ["solutionUnderstanding:ATTEMPTS", "factCheck:ATTEMPTS"]);
+  assert.equal(plan.primary.stages.VERIFICATION, undefined);
+  assert.equal(plan.contingency.stages.ADJUDICATION, undefined);
+  assert.doesNotMatch(JSON.stringify(plan), /DefiniteDemoOnlyProduction|INSERT INTO|SOURCE_PACKET/);
+  assert.throws(() => buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: { candidateClaims: -1 } }), /Invalid modeled candidate claim count/);
+  const malformed = { ...workload, estimates: { synthesis: { primary: attempt, allEligibleAttempts: [attempt] } } };
+  assert.throws(() => buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: malformed }), /normal\/repair pair/);
 });

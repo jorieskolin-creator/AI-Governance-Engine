@@ -65,11 +65,11 @@ function workGroups(workItems, criterionObjects) {
   return [...groups.values()];
 }
 
-function domainScheduleMs(batches, domainConcurrency) {
+export function domainScheduleMs(batches, domainConcurrency, attemptTime = () => TARGET_ATTEMPT_MS) {
   const lanes = Array.from({ length: domainConcurrency }, () => 0);
   for (const domain of Object.keys(DOMAINS)) {
     const lane = lanes.indexOf(Math.min(...lanes));
-    lanes[lane] += batches.filter((batch) => batch.domain === domain).length * TARGET_ATTEMPT_MS;
+    lanes[lane] += batches.filter((batch) => batch.domain === domain).reduce((total, batch) => total + attemptTime(batch), 0);
   }
   return Math.max(...lanes);
 }

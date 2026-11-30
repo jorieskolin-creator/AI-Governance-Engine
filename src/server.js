@@ -231,10 +231,11 @@ async function startClaimedCognitiveRun(run) {
         knowledge,
         policy,
         signal: controller.signal,
-        onCheckpoint: async ({ step, status }) => {
+        onCheckpoint: async ({ step, status, kind }) => {
           if (!await runStore.renewLease(run.id)) throw Object.assign(new Error("Cognitive execution lease could not be renewed"), { failureCode: "ORCHESTRATION_LEASE_LOST", fatal: true });
           await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
-          logOperational(status === "FAILED" ? "ERROR" : status === "PARTIAL" ? "WARN" : "INFO", "cognitive_step_checkpoint", { runId: run.id, runStatus: run.status, runStage: run.stage, step, stepStatus: status });
+          const event = kind === "DOMAIN_BATCH" ? "cognitive_batch_checkpoint" : "cognitive_step_checkpoint";
+          logOperational(status === "FAILED" ? "ERROR" : status === "PARTIAL" ? "WARN" : "INFO", event, { runId: run.id, runStatus: run.status, runStage: run.stage, step, stepStatus: status });
         },
         domainConcurrency: positiveEnvNumber("COGNITIVE_MAX_CONCURRENCY", 3),
         budgets: {

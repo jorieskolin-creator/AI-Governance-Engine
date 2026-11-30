@@ -417,14 +417,22 @@ export function buildAssessmentCoverageMatrix(knowledge, dossier, claims, domain
     assessment: new Set(claims.flatMap((item) => item.assessmentObjectIds)),
     finding: new Set(claims.flatMap((item) => item.findingDefinitionIds))
   };
-  const assessed = new Set(domainResults.flatMap((item) => item.assessmentResults ?? []).filter((item) => item.status === "ASSESSED" || item.status === "NO_EVIDENCE_FOUND").map((item) => item.objectId));
+  const outcomes = new Map(domainResults.flatMap((item) => item.assessmentResults ?? []).map((item) => [item.objectId, item]));
   const entries = coverageObjects(knowledge, dossier).map((item) => {
     const { lifecycleApplicable, humanInterpretationRequired, ...publicItem } = item;
-    const status = !item.lifecycleApplicable ? "NOT_APPLICABLE"
-      : domainStatus.get(item.domain) === "FAILED" ? "FAILED"
-        : item.humanInterpretationRequired ? "HUMAN_INTERPRETATION_REQUIRED"
-          : assessed.has(item.objectId) || claimed[item.kind.toLowerCase()]?.has(item.objectId) ? "ASSESSED" : "UNKNOWN";
-    const evidenceStatus = status === "ASSESSED" ? (claimed[item.kind.toLowerCase()]?.has(item.objectId) ? "CLAIM_PROPOSED" : "NO_EVIDENCE_FOUND") : null;
+    const outcome = outcomes.get(item.objectId);
+    const hasClaim = claimed[item.kind.toLowerCase()]?.has(item.objectId);
+    let status = "UNKNOWN";
+    if (!lifecycleApplicable) status = "NOT_APPLICABLE";
+    else if (humanInterpretationRequired) status = "HUMAN_INTERPRETATION_REQUIRED";
+    else if (outcome?.status === "FAILED") status = "FAILED";
+    else if (outcome?.status !== "NOT_ATTEMPTED") {
+      if (outcome?.status === "ASSESSED" || outcome?.status === "NO_EVIDENCE_FOUND") status = "ASSESSED";
+      else if (domainStatus.get(item.domain) === "FAILED") status = "FAILED";
+      else if (hasClaim) status = "ASSESSED";
+    }
+    const evidenceStatus = status === "ASSESSED" ? (hasClaim ? "CLAIM_PROPOSED" : "NO_EVIDENCE_FOUND")
+      : outcome && (status === "FAILED" || status === "UNKNOWN") ? outcome.scope : null;
     return { ...publicItem, status, mandatory: lifecycleApplicable, evidenceStatus };
   });
   const mandatory = entries.filter((item) => item.mandatory && item.status !== "NOT_APPLICABLE");

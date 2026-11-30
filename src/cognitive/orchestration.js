@@ -121,7 +121,8 @@ export function prepareInterruptedRunRestart(run, input, now = new Date()) {
     executionStartedAt: run.executionStartedAt ?? null,
     interruptedStep: run.stepLedger?.records.find((record) => record.status === "RUNNING")?.step ?? null,
     stepLedger: structuredClone(run.stepLedger ?? null),
-    transmissionManifest: structuredClone(run.transmissionManifest ?? [])
+    transmissionManifest: structuredClone(run.transmissionManifest ?? []),
+    ...(Array.isArray(run.domainBatchProgress) ? { domainBatchProgress: structuredClone(run.domainBatchProgress) } : {})
   };
   run.status = "QUEUED";
   run.stage = "COGNITIVE_EXECUTION_QUEUED";
@@ -132,6 +133,7 @@ export function prepareInterruptedRunRestart(run, input, now = new Date()) {
   run.executionStartedAt = null;
   run.queueAttempt = (run.queueAttempt ?? 1) + 1;
   run.stepLedger = createCognitiveStepLedger(now);
+  delete run.domainBatchProgress;
   run.executionAttemptHistory = [...(run.executionAttemptHistory ?? []), priorAttempt];
   run.recoveryRestart = { confirmedAt: restartedAt, actorRef, purpose: RECOVERY_RESTART_PURPOSE, priorQueueAttempt: priorAttempt.queueAttempt };
   for (const packet of run.packets) {

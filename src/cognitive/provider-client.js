@@ -77,6 +77,10 @@ function normalizedUsage(usage) {
   return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
 }
 
+const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const limitError = (failureCode, message) => Object.assign(new Error(message), { failureCode });
+const emptyHeadroom = Object.freeze({ calls: 0, tokens: 0 });
+
 export class ModelBudget {
   constructor(options = {}) {
     this.maxCalls = options.maxCalls ?? 180;
@@ -96,9 +100,24 @@ export class ModelBudget {
     this.maxCallsByStage = options.maxCallsByStage ?? { ROUTING: 4, RETRIEVAL_PLANNING: 4, SOLUTION_UNDERSTANDING: 4, DOMAIN_ASSESSMENT: 48, VERIFICATION: 160, ADJUDICATION: 32, SYNTHESIS: 4, FACT_CHECK: 4 };
     this.maxTokensByStage = options.maxTokensByStage ?? { ROUTING: 40000, RETRIEVAL_PLANNING: 60000, SOLUTION_UNDERSTANDING: 100000, DOMAIN_ASSESSMENT: 700000, VERIFICATION: 500000, ADJUDICATION: 200000, SYNTHESIS: 150000, FACT_CHECK: 100000 };
     this.maxMsByStage = options.maxMsByStage ?? { ROUTING: 120000, RETRIEVAL_PLANNING: 240000, SOLUTION_UNDERSTANDING: 480000, DOMAIN_ASSESSMENT: 600000, VERIFICATION: 600000, ADJUDICATION: 300000, SYNTHESIS: 480000, FACT_CHECK: 480000 };
+    this.maxAdditionalAttempts = options.maxAdditionalAttempts ?? null;
+    if (this.maxAdditionalAttempts !== null && !validCount(this.maxAdditionalAttempts)) throw new Error("Invalid additional model-attempt allowance");
+    this.additionalAttempts = 0;
+    this.protectedHeadroom = new Map();
+    for (const [stage, { calls, tokens }] of Object.entries(options.protectedHeadroomByStage ?? {})) {
+      if (!["VERIFICATION", "ADJUDICATION"].includes(stage) || !validCount(calls) || !validCount(tokens)
+        || calls > (this.maxCallsByStage[stage] ?? Infinity) || tokens > (this.maxTokensByStage[stage] ?? Infinity)) {
+        throw new Error("Invalid protected model-budget headroom for independent review");
+      }
+      this.protectedHeadroom.set(stage, { calls, tokens });
+    }
+    if ([...this.protectedHeadroom.values()].reduce((total, hold) => total + hold.calls, 0) > this.maxCalls ||
+        [...this.protectedHeadroom.values()].reduce((total, hold) => total + hold.tokens, 0) > this.maxTokens) {
+      throw new Error("Protected model-budget headroom exceeds the run budget");
+    }
   }
 
-  reserve(stage, { estimatedInputTokens, reservedOutputTokens }) {
+  reserve(stage, { estimatedInputTokens, reservedOutputTokens }, { additionalAttempt = false, useProtectedHeadroom = false } = {}) {
     const reserved = estimatedInputTokens + reservedOutputTokens;
     if (!Number.isSafeInteger(reserved) || estimatedInputTokens < 0 || reservedOutputTokens < 0) throw new Error("Invalid token reservation");
     if (this.calls >= this.maxCalls) throw new Error("Model-call budget exhausted");
@@ -111,11 +130,33 @@ export class ModelBudget {
     const stageInFlight = this.inFlightTokensByStage.get(stage) ?? 0;
     const stageTokenLimit = this.maxTokensByStage[stage];
     if (stageTokenLimit != null && stageTokens + stageInFlight + reserved > stageTokenLimit) throw new Error(`Model-token budget cannot safely reserve the rendered request for ${stage}`);
+    if (additionalAttempt && this.maxAdditionalAttempts !== null && this.additionalAttempts >= this.maxAdditionalAttempts) {
+      throw limitError("COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED", "The run's additional model-attempt allowance is exhausted");
+    }
+    const ownHold = this.protectedHeadroom.get(stage) ?? emptyHeadroom;
+    const eligible = useProtectedHeadroom && !additionalAttempt;
+    const usedCalls = eligible ? Math.min(1, ownHold.calls) : 0;
+    const ownProtectedTokens = Math.max(0, ownHold.tokens);
+    const usedTokens = eligible ? Math.min(reserved, ownProtectedTokens) : 0;
+    const remaining = [...this.protectedHeadroom.values()].reduce((total, hold) => ({
+      calls: total.calls + hold.calls, tokens: total.tokens + Math.max(0, hold.tokens)
+    }), emptyHeadroom);
+    if (this.calls + 1 + remaining.calls - usedCalls > this.maxCalls ||
+        this.tokens + this.inFlightTokens + reserved + remaining.tokens - usedTokens > this.maxTokens ||
+        stageCalls + 1 + ownHold.calls - usedCalls > (stageLimit ?? Infinity) ||
+        stageTokens + stageInFlight + reserved + ownProtectedTokens - usedTokens > (stageTokenLimit ?? Infinity)) {
+      throw limitError("COGNITIVE_PROTECTED_HEADROOM", "This model attempt would spend budget protected for independent review");
+    }
     const stageStartedAt = this.startedAtByStage.get(stage) ?? Date.now();
     const stageTimeLimit = this.maxMsByStage[stage];
     if (stageTimeLimit != null && Date.now() - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
     this.startedAtByStage.set(stage, stageStartedAt);
     this.calls += 1;
+    this.additionalAttempts += Number(additionalAttempt);
+    if (this.protectedHeadroom.has(stage)) {
+      ownHold.calls -= usedCalls;
+      ownHold.tokens -= usedTokens;
+    }
     this.callsByStage.set(stage, stageCalls + 1);
     this.inFlightTokens += reserved;
     this.inFlightTokensByStage.set(stage, stageInFlight + reserved);
@@ -128,6 +169,8 @@ export class ModelBudget {
       const measured = normalizedUsage(usage);
       const reported = measured?.totalTokens ?? null;
       const charged = reported ?? Math.max(reserved, measured?.inputTokens ?? 0, measured?.outputTokens ?? 0);
+      // Return unspent protected tokens, or debit excess reported use. An additional attempt never debits a protected pool.
+      if (eligible && this.protectedHeadroom.has(stage)) ownHold.tokens += usedTokens - charged;
       this.reportedTokens += reported ?? 0;
       this.estimatedTokensCharged += reported === null ? charged : 0;
       this.unknownUsageAttempts += Number(reported === null);
@@ -145,7 +188,11 @@ export class ModelBudget {
       maxCalls: this.maxCalls, maxTokens: this.maxTokens, maxMs: this.maxMs,
       callsByStage: Object.fromEntries(this.callsByStage), tokensByStage: Object.fromEntries(this.tokensByStage),
       inFlightTokensByStage: Object.fromEntries(this.inFlightTokensByStage),
-      maxCallsByStage: this.maxCallsByStage, maxTokensByStage: this.maxTokensByStage, maxMsByStage: this.maxMsByStage
+      maxCallsByStage: this.maxCallsByStage, maxTokensByStage: this.maxTokensByStage, maxMsByStage: this.maxMsByStage,
+      ...(this.maxAdditionalAttempts !== null || this.protectedHeadroom.size ? { executionAllowances: {
+        additionalAttempts: this.additionalAttempts, maxAdditionalAttempts: this.maxAdditionalAttempts,
+        remainingProtectedHeadroom: Object.fromEntries([...this.protectedHeadroom].map(([stage, { calls, tokens }]) => [stage, { calls, tokens: Math.max(0, tokens) }]))
+      } } : {})
     };
   }
 }
@@ -157,7 +204,7 @@ function responseModelMatches(configured, returned) {
 
 function fallbackAllowed(error) {
   const failure = classifyCognitiveFailure(error);
-  return !error?.fatal && !["RUN_CANCELLED", "ORCHESTRATION_LEASE_LOST", "COGNITIVE_BUDGET_EXHAUSTED"].includes(failure.code);
+  return !error?.fatal && !["RUN_CANCELLED", "ORCHESTRATION_LEASE_LOST", "COGNITIVE_BUDGET_EXHAUSTED", "PROVIDER_CLAIM_LIMIT_EXCEEDED"].includes(failure.code);
 }
 
 export class StructuredModelClient {
@@ -169,8 +216,10 @@ export class StructuredModelClient {
     this.traces = [];
   }
 
-  async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission }) {
+  async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission,
+    maxClaims, useProtectedHeadroom = false, discretionary = false }) {
     if (media.length) throw new Error("Provider transmission cannot contain media; only local deterministic media summaries are allowed");
+    if (maxClaims !== undefined && !validCount(maxClaims)) throw new Error("Invalid model response claim bound");
     const profiles = [...new Map([profile, ...fallbackProfiles].map((item) => [item.id, item])).values()];
     let lastError;
     for (let routeAttempt = 0; routeAttempt < profiles.length; routeAttempt += 1) {
@@ -181,9 +230,11 @@ export class StructuredModelClient {
         const started = Date.now();
         const request = renderProviderAttempt({ profile: selectedProfile, prompt, schemaName, schema, preserveEvidence: Boolean(validateRoute), repair: retry > 0 });
         const requestHash = sha256({ profile: selectedProfile.id, prompt: request.prompt, schemaName, schema, packetHash, promptVersion });
-        let settle; let response;
+        const settle = this.budget.reserve(selectedProfile.role, request.size, {
+          additionalAttempt: discretionary || routeAttempt > 0 || retry > 0, useProtectedHeadroom
+        });
+        let response;
         try {
-          settle = this.budget.reserve(selectedProfile.role, request.size);
           onTransmission?.(selectedProfile);
           response = this.transport
             ? await this.transport({ profile: selectedProfile, prompt: request.prompt, schemaName, schema, media: [], retry, routeAttempt, signal: this.signal })
@@ -191,6 +242,9 @@ export class StructuredModelClient {
           settle(response.usage);
           this.signal?.throwIfAborted();
           if (!responseModelMatches(selectedProfile.model, response.responseModel)) throw new Error("Provider returned unexpected model");
+          if (maxClaims !== undefined && Array.isArray(response.value?.claims) && response.value.claims.length > maxClaims) {
+            throw limitError("PROVIDER_CLAIM_LIMIT_EXCEEDED", "The model returned more candidate claims than the batch can independently verify");
+          }
           validateSchema(response.value, schema);
           response.value = screenSensitiveValue(response.value);
           validateSchema(response.value, schema);
@@ -199,7 +253,7 @@ export class StructuredModelClient {
           return { value: response.value, trace, profile: selectedProfile };
         } catch (error) {
           const attemptOutcome = response ?? { usage: error?.usage, responseModel: error?.responseModel };
-          try { settle?.(attemptOutcome.usage); }
+          try { settle(attemptOutcome.usage); }
           catch (budgetError) { error = budgetError; }
           lastError = error;
           this.traces.push(this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, attemptOutcome, request.size, retry, routeAttempt, error));

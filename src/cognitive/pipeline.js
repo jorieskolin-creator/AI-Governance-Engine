@@ -790,14 +790,18 @@ function applyFactCheck(synthesis, checked, allowCorrections) {
   };
 }
 
-async function runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders = [] }) {
+async function runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders = [], discretionary = false }) {
   const profiles = profilesForPackets(policy, "FACT_CHECK", run, [], { excludeProviders, requireAll: false });
-  const checked = await generateWithEvidence(client, run, "FINAL_FACT_CHECK", [], { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: factCheckPrompt(synthesis, lockedFindings, provisional), schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA, packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }), promptVersion: PROMPT_VERSIONS.factCheck });
+  const checked = await generateWithEvidence(client, run, "FINAL_FACT_CHECK", [], { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: factCheckPrompt(synthesis, lockedFindings, provisional), schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA, packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }), promptVersion: PROMPT_VERSIONS.factCheck, discretionary });
   return { profile: checked.profile, value: checked.value };
 }
 
 export async function executeCognitiveRun(run, options = {}) {
-  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? new ModelBudget(options.budgets);
+  const { maxDomainClaimsPerBatch } = options;
+  if (maxDomainClaimsPerBatch !== undefined && (!Number.isSafeInteger(maxDomainClaimsPerBatch) || maxDomainClaimsPerBatch < 1 || maxDomainClaimsPerBatch === Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Invalid domain batch claim bound");
+  }
+  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
   const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
   const failedStages = []; const verificationRecords = []; const findingLockRecords = []; const adjudicatedClaims = []; const unresolvedClaims = []; const reanalysisTrace = []; const integrityIncidents = [];
   const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
@@ -943,9 +947,9 @@ export async function executeCognitiveRun(run, options = {}) {
           prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
             declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
             comparisonSummary,
-            domainStagePacket }),
-          schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA,
-          packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.domain
+            domainStagePacket, maxClaims: maxDomainClaimsPerBatch }),
+          schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA, maxClaims: maxDomainClaimsPerBatch,
+          packetHash: packetHash(packets), promptVersion: maxDomainClaimsPerBatch === undefined ? PROMPT_VERSIONS.domain : PROMPT_VERSIONS.boundedDomain
         });
       } catch (error) {
         rethrowFatal(error);
@@ -1006,7 +1010,7 @@ export async function executeCognitiveRun(run, options = {}) {
       let checked;
       try {
         const verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] });
-        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification });
+        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification, useProtectedHeadroom: true });
       } catch (error) {
         rethrowFatal(error);
         history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Independent verification unavailable: ${classifyCognitiveFailure(error).code}.`, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY"));
@@ -1020,25 +1024,37 @@ export async function executeCognitiveRun(run, options = {}) {
           try { extractorProfiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, claimPackets, { preferredProfileIds: [claim.extractor.profileId], excludeProviders: [verifierProfile.provider] }); }
           catch { extractorProfiles = []; }
           if (extractorProfiles.length) {
-            const rescanned = await generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, { profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()), schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.rescan });
-            if (rescanned.value.claims[0]) {
-              try {
-                const revised = createGovernanceClaim(rescanned.value.claims[0], { provider: rescanned.profile.provider, model: rescanned.profile.model, profileId: rescanned.profile.id, domain: claim.extractor.domain, rescanOf: originalClaim.id });
-                if (!validateClaimMappings(revised, knowledge).valid || localInvalidVerification(revised, allUnits(claimPackets))) throw new Error("Rescanned claim mapping or exact evidence citation failed deterministic validation");
-                claim = revised; claimRecords.set(revised.id, revised);
-              } catch { claim = originalClaim; }
-            }
-            const recheckPackets = citedPackets();
-            const recheckProfiles = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
-            const rechecked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, { profile: recheckProfiles[0], fallbackProfiles: recheckProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.verification });
-            verifierProfile = rechecked.profile;
-            verification = verificationRecord(claim, verifierProfile, rechecked.value, "TARGETED_RESCAN"); history.push(verification);
-            if (!["SUPPORTED", "UNSUPPORTED"].includes(verification.status)) {
-              try {
-                const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
-                const adjudicated = await generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, history, citedUnits()), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.adjudication });
-                history.push(verificationRecord(claim, adjudicated.profile, adjudicated.value, "ADJUDICATION"));
-              } catch (error) { rethrowFatal(error); failedStages.push(`ADJUDICATION:${claim.id}`); }
+            try {
+              const rescanned = await generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, { profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()), schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.rescan, discretionary: true, maxClaims: maxDomainClaimsPerBatch === undefined ? undefined : 1 });
+              if (rescanned.value.claims[0]) {
+                try {
+                  const revised = createGovernanceClaim(rescanned.value.claims[0], { provider: rescanned.profile.provider, model: rescanned.profile.model, profileId: rescanned.profile.id, domain: claim.extractor.domain, rescanOf: originalClaim.id });
+                  if (!validateClaimMappings(revised, knowledge).valid || localInvalidVerification(revised, allUnits(claimPackets))) throw new Error("Rescanned claim mapping or exact evidence citation failed deterministic validation");
+                  claim = revised; claimRecords.set(revised.id, revised);
+                } catch { claim = originalClaim; }
+              }
+              const recheckPackets = citedPackets();
+              const recheckProfiles = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
+              const rechecked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, { profile: recheckProfiles[0], fallbackProfiles: recheckProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.verification, discretionary: true });
+              verifierProfile = rechecked.profile;
+              verification = verificationRecord(claim, verifierProfile, rechecked.value, "TARGETED_RESCAN"); history.push(verification);
+              if (!["SUPPORTED", "UNSUPPORTED"].includes(verification.status)) {
+                try {
+                  const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
+                  const adjudicated = await generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, history, citedUnits()), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.adjudication, useProtectedHeadroom: true });
+                  history.push(verificationRecord(claim, adjudicated.profile, adjudicated.value, "ADJUDICATION"));
+                } catch (error) {
+                  rethrowFatal(error);
+                  const { code } = classifyCognitiveFailure(error);
+                  history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Independent adjudication unavailable: ${code}.` }, "ADJUDICATION"));
+                  failedStages.push(`ADJUDICATION:${claim.id}`);
+                }
+              }
+            } catch (error) {
+              rethrowFatal(error);
+              const { code } = classifyCognitiveFailure(error);
+              history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Targeted reanalysis unavailable: ${code}.` }, "TARGETED_RESCAN"));
+              failedStages.push(`CLAIM_REANALYSIS:${claim.id}`);
             }
           }
         }
@@ -1050,7 +1066,7 @@ export async function executeCognitiveRun(run, options = {}) {
     if (finding) lockedFindings.push(finding); else unresolvedClaims.push({ id: stableId("unresolved-claim", { claimId: claim.id, adjudicatedId: adjudicated.id }), claimId: claim.id, adjudicatedClaimId: adjudicated.id, statement: claim.statement, severity: claim.severity, domains: claim.domains, status: adjudicated.status, reasons: unique([...adjudicated.mappingIssues, ...lockRecord.issues]) });
   }
   const verificationDetail = { verificationCount: verificationRecords.length, adjudicatedClaimCount: adjudicatedClaims.length, lockedFindingCount: lockedFindings.length, unresolvedClaimCount: unresolvedClaims.length };
-  const verificationStatus = failedStages.some((item) => item.startsWith("CROSS_PROVIDER_VERIFICATION:") || item.startsWith("ADJUDICATION:")) ? "PARTIAL" : "COMPLETED";
+  const verificationStatus = failedStages.some((item) => /^(CROSS_PROVIDER_VERIFICATION|CLAIM_REANALYSIS|ADJUDICATION):/.test(item)) ? "PARTIAL" : "COMPLETED";
   stage(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail);
   await finishOrchestrationStep(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail, onCheckpoint);
 
@@ -1092,7 +1108,7 @@ export async function executeCognitiveRun(run, options = {}) {
           const challenge = { id: stableId("verification-challenge", { findingId, triggers: groundingTriggers }), claimId: claim.id, verifierProvider: checked.profile.provider, verifierModel: checked.profile.model, status: "CONFLICTING", rationale: groundingTriggers.filter((item) => item.affectedFindingIds.includes(findingId)).map((item) => item.rationale).join(" "), checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], attempt: "FACT_CHECK_GROUNDING_CHALLENGE" };
           try {
             const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
-            const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication });
+            const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication, discretionary: true });
             const record = verificationRecord(claim, rechecked.profile, rechecked.value, "FACT_CHECK_REANALYSIS"); verificationRecords.push(challenge, record);
             const adjudicated = createAdjudicatedClaim(claim, [...previous, challenge, record], sourceUnits, knowledge); adjudicatedClaims.push(adjudicated);
             const locked = lockAdjudicatedClaim(claim, adjudicated, sourceUnits); findingLockRecords.push(locked.lockRecord); replacement = locked.finding;
@@ -1105,7 +1121,7 @@ export async function executeCognitiveRun(run, options = {}) {
       provisional = await buildProvisional();
     }
     if (applied.repairsPending) {
-      const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: [checked.profile.provider] });
+      const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: [checked.profile.provider], discretionary: true });
       factCheck = repairedCheck.value; applied = applyFactCheck(synthesis, factCheck, false); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
       for (const trigger of applied.triggers) reanalysisTrace.push({ id: stableId("reanalysis", trigger), trigger: trigger.issueType, itemId: trigger.itemId, status: trigger.issueType === "NARRATIVE_WORDING_ERROR" && factCheckIntegrity.valid ? "RESOLVED" : "QUARANTINED", rationale: trigger.rationale });
     }

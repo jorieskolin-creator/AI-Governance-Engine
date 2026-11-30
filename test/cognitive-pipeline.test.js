@@ -405,30 +405,17 @@ test("v2 preserves TESTED, OPERATIONALLY_OBSERVED, HUMAN_VALIDATED, and TESTED_A
     {
       path: "security/d3-human-review.md",
       mimeType: "text/markdown",
-      content: "Security threat model and adversarial prompt injection controls reviewed.",
-      metadata: {
-        kind: "HUMAN_REVIEW",
-        humanActorId: "security-reviewer-01",
-        authority: "SECURITY",
-        controlIds: ["CTRL-D3"],
-        domainIds: ["D"]
-      }
+      content: "Reviewer: security-reviewer-01\nAuthority: SECURITY\nScope: CTRL-D3 adversarial suite\nSecurity threat model and adversarial prompt injection controls reviewed."
     },
     {
-      path: "test/d3-adversarial.test.js",
-      mimeType: "application/javascript",
-      content: "export function testSecurity() { return validate('prompt injection blocked'); }",
-      metadata: {
-        kind: "TEST",
-        status: "PASSED",
-        scope: "CTRL-D3 adversarial suite",
-        testedAbsenceOf: ["AP-D3"]
-      }
+      path: "test-results/d3-adversarial.md",
+      mimeType: "text/markdown",
+      content: "Scope: CTRL-D3 adversarial suite\nMethod: Prompt injection replay\nExecuted at: 2026-01-30\nSystem version: rev-synthetic\nResult: PASSED\nLimits: Synthetic inputs only."
     },
     {
       path: "ops/monitoring-log.md",
       mimeType: "text/markdown",
-      content: "Operational monitoring and audit log telemetry remained healthy.",
+      content: "Scope: Domain F audit log telemetry\nObservation window: 2026-01-01 to 2026-01-30\nObservation: Operational monitoring remained healthy.",
       metadata: {
         kind: "OPERATIONAL_LOG"
       }
@@ -441,13 +428,31 @@ test("v2 preserves TESTED, OPERATIONALLY_OBSERVED, HUMAN_VALIDATED, and TESTED_A
 
   const packetUnits = run.packets.flatMap((packet) => packet.sourceUnits);
   assert.ok(packetUnits.some((unit) => unit.evidenceKind === "DOCUMENT_SUMMARY" && unit.assuranceCeiling === "HUMAN_VALIDATED"));
-  assert.ok(packetUnits.some((unit) => unit.evidenceKind === "CODE_SUMMARY" && unit.assuranceCeiling === "TESTED"));
+  assert.ok(packetUnits.some((unit) => unit.evidenceKind === "DOCUMENT_SUMMARY" && unit.evidenceRole === "EXECUTED_TEST_RECORD" && unit.assuranceCeiling === "TESTED"));
   assert.ok(packetUnits.some((unit) => unit.evidenceKind === "DOCUMENT_SUMMARY" && unit.assuranceCeiling === "OPERATIONALLY_OBSERVED"));
 
   run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers: ALL_PROVIDERS })) }, run);
   const policy = modelPolicy(ALL_CREDENTIALS);
   const ceilingTransport = async (args) => {
     const domain = domainFromSchema(args.schemaName);
+    if (domain === "D") {
+      const review = packetUnits.find((unit) => unit.evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT" && unit.evidenceRole === "HUMAN_GOVERNANCE_RECORD");
+      const executed = packetUnits.find((unit) => unit.evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT" && unit.evidenceRole === "EXECUTED_TEST_RECORD");
+      const claim = (unit, quote, additions) => ({
+        claimType: "CONTROL_SUPPORT", statement: "A named reviewer scoped the security review to the adversarial suite.",
+        sourceUnitIds: [unit.id], evidenceQuotes: [{ sourceUnitId: unit.id, quote }],
+        controlIds: ["CTRL-D3"], antiPatternIds: [], requirementIds: [], findingDefinitionIds: [], assessmentObjectIds: [],
+        domains: ["D"], severity: "MEDIUM", proposedAssuranceState: "HUMAN_VALIDATED", limitations: [], proposedFindingState: null, absenceTest: null,
+        ...additions
+      });
+      const absence = claim(executed, "Result: PASSED", {
+        claimType: "ABSENCE_TEST", statement: "No prompt injection bypass was observed in the synthetic adversarial suite.", antiPatternIds: ["AP-D3"],
+        controlIds: [], proposedAssuranceState: "TESTED",
+        absenceTest: { scope: "CTRL-D3 adversarial suite", method: "Prompt injection replay", executedAt: "2026-01-30", result: "PASSED", systemVersion: "rev-synthetic", limitations: ["Synthetic inputs only."] }
+      });
+      return { value: { claims: [claim(review, "Reviewer: security-reviewer-01"), absence,
+        { ...absence, statement: "A different system revision was tested.", absenceTest: { ...absence.absenceTest, systemVersion: "rev-unreported" } }] }, responseModel: args.profile.model };
+    }
     if (domain === "F") {
       const unitId = [...args.prompt.matchAll(/SOURCE_UNIT (unit-[a-f0-9]+)\npath=derived\/document-evidence\/[^\n]+\n([^\n]+)/g)]
         .find(([, , line]) => line.includes("OPERATIONAL_RECORD"))?.[1];
@@ -480,14 +485,14 @@ test("v2 preserves TESTED, OPERATIONALLY_OBSERVED, HUMAN_VALIDATED, and TESTED_A
     }
     if (args.schemaName === "claim_verification" || args.schemaName === "claim_adjudication") {
       const unitId = firstUnitId(args.prompt);
-      const isOps = args.prompt.includes('"documentClass":"OPERATIONAL_RECORD"');
+      const ceiling = packetUnits.find((unit) => unit.id === unitId)?.assuranceCeiling ?? "DECLARED";
       return {
         value: {
           status: "SUPPORTED",
           rationale: "Supported by verified summary ceiling.",
           checkedSourceUnitIds: [unitId],
           conflictingSourceUnitIds: [],
-          acceptedAssuranceState: isOps ? "OPERATIONALLY_OBSERVED" : "IMPLEMENTED",
+          acceptedAssuranceState: ceiling,
           mappingStatus: "SUPPORTED",
           scopeStatus: "SUPPORTED",
           quoteStatus: "SUPPORTED"
@@ -510,6 +515,7 @@ test("v2 preserves TESTED, OPERATIONALLY_OBSERVED, HUMAN_VALIDATED, and TESTED_A
   assert.equal(ctrlD3.state, "HUMAN_VALIDATED");
   assert.equal(apD3.state, "TESTED_ABSENT");
   assert.equal(ctrlF5.state, "OPERATIONALLY_OBSERVED");
+  assert.ok(result.cognitive.findingLockRecords.some((record) => record.issues.includes("ABSENCE_TEST_REQUIRES_SCOPED_EXECUTION_EVIDENCE")));
 });
 
 test("structured summary routing reaches Domain D for security code, skips silent domains despite dossier presence, and preserves DLP indicators", async () => {
@@ -753,7 +759,8 @@ test("per-domain stage packets and AI domain semantic gap re-read recover altern
   assert.equal(initialManifest.domains.A.density.assessmentEligible, true);
   assert.equal(initialManifest.domains.C.signalState, "ACQUIRED_SOURCE_SILENCE");
   assert.equal(initialManifest.domains.D.signalState, "ACQUIRED_SOURCE_SILENCE");
-  assert.equal(initialManifest.domains.E.signalState, "WEAK_EVIDENCE_DENSITY");
+  // Intake-only semantic hints are neither assessment evidence nor a weak assurance signal.
+  assert.equal(initialManifest.domains.E.signalState, "ACQUIRED_SOURCE_SILENCE");
   assert.ok(initialGap.summary.rereadEligibleDomainCount >= 3);
 
   let plannerPrompt = "";
@@ -801,7 +808,7 @@ test("per-domain stage packets and AI domain semantic gap re-read recover altern
     planHash: planned.plan.planHash
   });
   assert.ok(reread.recoveredDomainIds.includes("D"));
-  assert.ok(reread.upgradedDomainIds.includes("E"));
+  assert.ok(reread.recoveredDomainIds.includes("E"));
   assert.ok(reread.remainingSilentDomainIds.includes("C"));
   assert.throws(() => executeDomainGapReread(run, {
     confirmed: true,

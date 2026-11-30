@@ -2,6 +2,7 @@ import { invariant, LIFECYCLE_STAGES } from "../contracts.js";
 import { sha256, stableId } from "./hash.js";
 import { activeIntakeQuestionIds, INTAKE_QUESTIONNAIRE } from "../knowledge/intake-questionnaire.js";
 import { classifyIntakeSearchEvidence, htmlArchitectureTitleName, INTAKE_SEARCH_REGISTRY, intakeSearchField } from "../intake/search-registry.js";
+import { authoritativeArtifactClass, distinctiveSolutionName, isRootProjectManifest, isRootReadme, isSubjectDocumentPath, localDeclarationText, permitsLocalIntake } from "../intake/evidence-qualification.js";
 
 export const SOLUTION_FACT_CLASSES = Object.freeze(["OBSERVED", "INFERRED", "SELF_DECLARED"]);
 export const SOLUTION_FACT_STATUSES = Object.freeze(["CANDIDATE", "CONFIRMED", "CONFLICTING", "UNKNOWN"]);
@@ -10,6 +11,7 @@ export const INTAKE_FACT_ORIGINS = Object.freeze(["OBSERVED", "AI_CANDIDATE", "S
 export const INTAKE_SUPPORT_STATUSES = Object.freeze(["SUPPORTED", "PARTIAL", "UNSUPPORTED", "CONFLICTING", "NOT_CHECKED"]);
 
 const criticalFields = new Set(["name", "intendedPurpose", "accountableOwner", "jurisdictions", "currentStage", "classification.prohibitedPractice"]);
+const subjectFields = new Set(["name", "intendedPurpose", "accountableOwner", "operatingBoundary.environment"]);
 const deployRequiredFields = Object.freeze([
   "name", "accountableOwner", "intendedPurpose", "expectedValue", "currentStage", "targetStage", "jurisdictions", "roles", "users",
   "operatingBoundary.allowedUses", "operatingBoundary.excludedUses", "operatingBoundary.environment", "operatingBoundary.userScope",
@@ -47,18 +49,6 @@ function normalizedFieldValue(field, value) {
 }
 const unique = (values) => [...new Set(values.filter((item) => item !== undefined && item !== null && item !== ""))];
 
-function artifactClass(path, metadata = {}) {
-  if (metadata.artifactClass) return metadata.artifactClass;
-  const value = path.toLowerCase().replaceAll("\\", "/");
-  if (/(^|\/)(?:node_modules|vendor|third_party|dist|build|coverage|generated|outputs?|out|\.next|target)(\/|$)/.test(value) || /(?:package-lock|pnpm-lock|yarn\.lock)$/.test(value)) return "DEPENDENCY_OR_GENERATED";
-  if (/(^|\/)(?:fixtures?|mocks?|examples?|samples?)(\/|$)/.test(value)) return "FIXTURE_OR_EXAMPLE";
-  if (/(^|\/)(?:test|tests|spec|specs|__tests__)(\/|$)/.test(value) || /(^|\/)(?:test|spec)[._-][^/]+$/.test(value) || /(?:^|[._-])(?:test|spec)\.[^.]+$/.test(value)) return "TEST";
-  if (/\.(?:md|txt|html?|pdf|docx?|xlsx?|csv)$/.test(value)) return "DOCUMENTATION";
-  if (/\.(?:json|ya?ml|toml|ini|xml|properties|conf|cfg|gradle|kts|tf)$/.test(value) || /dockerfile|makefile|procfile|\.env/.test(value)) return "CONFIGURATION";
-  if (/\.(?:js|mjs|cjs|ts|tsx|jsx|py|java|go|rs|rb|php|cs|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|c|cc|cpp|cxx|h|hh|hpp|kt|swift|scala|groovy|graphql|gql|prisma|proto|vue|svelte|astro)$/.test(value)) return "PRODUCTION_CODE";
-  return "OTHER";
-}
-
 function fact(field, value, options = {}) {
   const empty = value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
   const item = {
@@ -82,28 +72,31 @@ function sourceText(sources) {
       id: source.id ?? source.sourceUnitId ?? stableId("source-unit", { path: source.path, content: source.content }),
       sourceId: source.sourceId ?? null,
       path: source.path,
-      artifactClass: source.artifactClass ?? artifactClass(source.path, source.metadata),
+      artifactClass: source.evidenceRole != null && source.artifactClass ? source.artifactClass : authoritativeArtifactClass(source.path, source.format),
+      evidenceRole: source.evidenceRole ?? null,
       format: source.format ?? null,
       evidenceKind: source.evidenceKind ?? null,
       evidenceClass: source.evidenceClass ?? null,
       locator: source.locator ?? null,
-      content: String(source.content ?? ""),
+      content: localDeclarationText(source),
       index
     };
-    return { ...item, searchEvidenceType: classifyIntakeSearchEvidence(item) };
+    return { ...item, searchEvidenceType: permitsLocalIntake(source) ? classifyIntakeSearchEvidence(item) : null };
   });
 }
 
 function explicitMatches(sources, value, field, searchOverrides) {
   const needles = (Array.isArray(value) ? value : [value]).map(normalize).filter(Boolean);
   if (!needles.length) return [];
-  return unique(searchEntries(sources, field, searchOverrides).filter((entry) => needles.every((needle) => normalize(entry.text).includes(needle))).map((entry) => entry.sourceUnitId));
+  return unique(searchEntries(sources, field, searchOverrides).filter((entry) => subjectFields.has(field)
+    ? normalizedFieldValue(field, entry.text) === normalizedFieldValue(field, value)
+    : needles.every((needle) => normalize(entry.text).includes(needle))).map((entry) => entry.sourceUnitId));
 }
 
 function labelledValue(sources, field, searchOverrides) {
   const entry = labelledEntry(sources, field, searchOverrides);
   if (!entry) return null;
-  if (entry.conflict) return { value: null, sourceUnitIds: entry.sourceUnitIds, candidates: entry.candidates, conflict: true };
+  if (entry.conflict) return { ...entry, value: null };
   const candidate = entry.text;
   return candidate && !/^(?:and|or|but|based|because|which|that|if|when|where)\b/i.test(candidate)
     ? { value: candidate, sourceUnitIds: entry.sourceUnitIds }
@@ -149,7 +142,7 @@ function searchEntries(sources, fieldId, searchOverrides) {
   const seen = new Set();
   const add = (text, source) => {
     const value = Array.isArray(text) ? text.join(", ") : typeof text === "boolean" ? String(text) : String(text ?? "").trim();
-    if (!value || value.length > 10_000) return;
+    if (!value || value.length > 10_000 || fieldId === "name" && !distinctiveSolutionName(value)) return;
     const key = `${source.id}:${normalize(value)}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -160,11 +153,14 @@ function searchEntries(sources, fieldId, searchOverrides) {
     for (const source of eligible) {
       for (const line of source.content.split(/\r?\n/)) {
         const match = line.match(labelPattern);
+        if (fieldId === "name" && source.path.includes("/") && !isSubjectDocumentPath(source.path)
+            && !/^\s*(?:[-*]\s*)?(?:solution|system|product)\s+name\s*[:=]/i.test(line)) continue;
         if (match?.[1]?.trim()) add(match[1], source);
       }
     }
   }
-  if (strategies.has("HEADING_VALUE")) {
+  // A section heading (including a model-proposed alias) cannot establish a subject's name.
+  if (fieldId !== "name" && strategies.has("HEADING_VALUE")) {
     const headingPattern = new RegExp(`^\\s*#{1,6}\\s+(?:${rule.headingAliases.map(escaped).join("|")})\\s*#*\\s*$`, "i");
     for (const source of eligible) {
       const lines = source.content.split(/\r?\n/);
@@ -189,7 +185,7 @@ function searchEntries(sources, fieldId, searchOverrides) {
   if (strategies.has("STRUCTURED_PROPERTY") || strategies.has("MANIFEST_PROPERTY")) {
     const keys = new Set([...rule.labels, fieldId.split(".").at(-1)].map((label) => normalize(words(label))));
     for (const source of eligible) {
-      if (strategies.has("MANIFEST_PROPERTY") && source.searchEvidenceType === "PROJECT_MANIFEST" && fieldId === "name") {
+      if (strategies.has("MANIFEST_PROPERTY") && source.searchEvidenceType === "PROJECT_MANIFEST" && isRootProjectManifest(source.path) && fieldId === "name") {
         try {
           const name = JSON.parse(source.content).name;
           if (!GENERIC_MANIFEST_NAME.test(String(name ?? "").trim())) add(name, source);
@@ -202,23 +198,21 @@ function searchEntries(sources, fieldId, searchOverrides) {
       }
       if (!strategies.has("STRUCTURED_PROPERTY")) continue;
       try {
-        const state = { nodes: 0 };
-        const visit = (value, depth = 0) => {
-          if (!value || typeof value !== "object") return;
-          if (depth > 25 || ++state.nodes > 20_000) throw new Error("Structured search limit exceeded");
-          for (const [key, child] of Object.entries(value)) {
-            if (keys.has(normalize(words(key))) && (typeof child === "string" || typeof child === "boolean" || Array.isArray(child) && child.every((item) => ["string", "boolean"].includes(typeof item)))) {
-              if (fieldId !== "name" || !GENERIC_MANIFEST_NAME.test(String(child).trim())) add(child, source);
-            }
-            if (child && typeof child === "object") visit(child, depth + 1);
+        const root = JSON.parse(source.content);
+        const group = fieldId.includes(".") ? fieldId.split(".")[0] : null;
+        for (const record of [root, group && root?.[group]]) {
+          if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+          for (const [key, child] of Object.entries(record)) {
+            if (!keys.has(normalize(words(key))) || typeof child !== "string" && typeof child !== "boolean"
+                && !(Array.isArray(child) && child.every((item) => ["string", "boolean"].includes(typeof item)))) continue;
+            if (fieldId !== "name" || typeof child === "string" && !GENERIC_MANIFEST_NAME.test(child.trim())) add(child, source);
           }
-        };
-        visit(JSON.parse(source.content));
+        }
       } catch { /* non-JSON and redaction-invalidated structures use other registered strategies */ }
     }
   }
   if (strategies.has("README_TITLE")) {
-    for (const source of eligible.filter((item) => item.searchEvidenceType === "README")) {
+    for (const source of eligible.filter((item) => item.searchEvidenceType === "README" && isRootReadme(item.path) && (!item.locator?.includes(";lines:") || /;lines:1-\d+$/.test(item.locator)))) {
       const heading = source.content.match(/^\s*#\s+(.{2,140})$/m);
       if (heading && !GENERIC_README_TITLE.test(heading[1].trim())) add(heading[1].trim(), source);
     }
@@ -230,7 +224,7 @@ function searchEntries(sources, fieldId, searchOverrides) {
     }
   }
   if (strategies.has("PDF_DOCUMENT_TITLE")) {
-    for (const source of eligible.filter((item) => item.format === "PDF" && /^page:1;heading:1(?:;lines:\d+-\d+)?$/.test(item.locator ?? ""))) add(source.content, source);
+    for (const source of eligible.filter((item) => item.format === "PDF" && isSubjectDocumentPath(item.path) && /^page:1;heading:1(?:;lines:\d+-\d+)?$/.test(item.locator ?? ""))) add(source.content, source);
   }
   if (strategies.has("PDF_PURPOSE_LEDE")) {
     for (const source of eligible.filter((item) => item.format === "PDF" && /(?:purpose|intended[-_ ]?use|overview|solution[-_ ]?brief)/i.test(item.path ?? "") && /^page:1;paragraph:1(?:;lines:\d+-\d+)?$/.test(item.locator ?? ""))) add(source.content, source);
@@ -238,14 +232,25 @@ function searchEntries(sources, fieldId, searchOverrides) {
   return entries.sort((a, b) => a.sourcePriority - b.sourcePriority || a.sourceIndex - b.sourceIndex);
 }
 
+function groupCandidateEvidence(entries, key = ({ value }) => normalize(value)) {
+  const byValue = new Map();
+  for (const entry of entries) {
+    const id = key(entry);
+    const candidate = byValue.get(id) ?? { value: entry.value, sourceUnitIds: [] };
+    if (!candidate.sourceUnitIds.includes(entry.sourceUnitId)) candidate.sourceUnitIds.push(entry.sourceUnitId);
+    byValue.set(id, candidate);
+  }
+  return [...byValue.values()];
+}
+
 function labelledEntry(sources, field, searchOverrides) {
   const entries = searchEntries(sources, field, searchOverrides);
   if (!entries.length) return null;
-  const candidates = unique(entries.map((entry) => entry.text));
-  const normalizedCandidates = unique(candidates.map(normalize));
-  return normalizedCandidates.length > 1
-    ? { text: null, conflict: true, candidates, sourceUnitIds: unique(entries.map((entry) => entry.sourceUnitId)) }
-    : { text: entries[0].text, conflict: false, candidates, sourceUnitIds: unique(entries.map((entry) => entry.sourceUnitId)) };
+  const candidateEvidence = groupCandidateEvidence(entries.map(({ text, sourceUnitId }) => ({ value: text, sourceUnitId })));
+  const sourceUnitIds = unique(entries.map((entry) => entry.sourceUnitId));
+  return candidateEvidence.length > 1
+    ? { conflict: true, candidates: candidateEvidence.map(({ value }) => value), candidateEvidence, sourceUnitIds }
+    : { text: entries[0].text, sourceUnitIds };
 }
 
 function matchEnumOption(text, options) {
@@ -271,7 +276,7 @@ function detectedEnum(sources, field, options, searchOverrides) {
     candidates.push(entry.value);
   }
   const sourceUnitIds = unique(parsed.map((entry) => entry.sourceUnitId));
-  if (candidates.length > 1) return { value: null, sourceUnitIds, candidates: candidates.filter((item) => item !== "UNKNOWN"), conflict: true };
+  if (candidates.length > 1) return { value: null, sourceUnitIds, candidates: candidates.filter((item) => item !== "UNKNOWN"), candidateEvidence: groupCandidateEvidence(parsed.filter(({ value }) => value !== "UNKNOWN")), conflict: true };
   return { value: candidates[0], sourceUnitIds };
 }
 
@@ -334,9 +339,8 @@ function detectedQuestionAnswer(sources, question, searchOverrides) {
 function detectedName(sources, searchOverrides) {
   const candidates = searchEntries(sources, "name", searchOverrides).map((entry) => ({ value: entry.text, sourceUnitId: entry.sourceUnitId }));
   if (!candidates.length) return null;
-  const canonical = new Map();
-  for (const candidate of candidates) canonical.set(normalizedFieldValue("name", candidate.value), [...(canonical.get(normalizedFieldValue("name", candidate.value)) ?? []), candidate]);
-  if (canonical.size > 1) return { value: null, conflict: true, candidates: unique(candidates.map((item) => item.value)), sourceUnitIds: unique(candidates.map((item) => item.sourceUnitId)) };
+  const candidateEvidence = groupCandidateEvidence(candidates, ({ value }) => normalizedFieldValue("name", value));
+  if (candidateEvidence.length > 1) return { value: null, conflict: true, candidates: candidateEvidence.map(({ value }) => value), candidateEvidence, sourceUnitIds: unique(candidates.map((item) => item.sourceUnitId)) };
   return { value: candidates[0].value, sourceUnitIds: unique(candidates.map((item) => item.sourceUnitId)), strength: "EXPLICIT" };
 }
 
@@ -348,8 +352,8 @@ function detectedList(sources, field, values, searchOverrides) {
     sourceUnitId: entry.sourceUnitId
   })).filter((entry) => entry.value.length);
   if (!candidates.length) return { value: [], sourceUnitIds: [] };
-  const distinct = unique(candidates.map((entry) => [...entry.value].sort().join("|")));
-  if (distinct.length > 1) return { value: null, sourceUnitIds: unique(candidates.map((entry) => entry.sourceUnitId)), candidates: candidates.map((entry) => entry.value), conflict: true };
+  const candidateEvidence = groupCandidateEvidence(candidates, ({ value }) => [...value].sort().join("|"));
+  if (candidateEvidence.length > 1) return { value: null, sourceUnitIds: unique(candidates.map((entry) => entry.sourceUnitId)), candidates: candidateEvidence.map(({ value }) => value), candidateEvidence, conflict: true };
   return { value: candidates[0].value, sourceUnitIds: unique(candidates.map((entry) => entry.sourceUnitId)) };
 }
 
@@ -530,7 +534,8 @@ export function discoverSolutionProfile(rawSources, declaredDossier = null, conf
   const wrapListDetection = (entry) => !entry ? entry : {
     ...entry,
     value: entry.value ? [entry.value] : entry.value,
-    ...(entry.candidates ? { candidates: entry.candidates.map((item) => Array.isArray(item) ? item : [item]) } : {})
+    ...(entry.candidates ? { candidates: entry.candidates.map((item) => Array.isArray(item) ? item : [item]) } : {}),
+    ...(entry.candidateEvidence ? { candidateEvidence: entry.candidateEvidence.map(({ value, sourceUnitIds }) => ({ value: Array.isArray(value) ? value : [value], sourceUnitIds })) } : {})
   };
   const detectedByField = {
     ...detected,
@@ -594,7 +599,7 @@ export function discoverSolutionProfile(rawSources, declaredDossier = null, conf
       limitations: conflictsWithDetected ? ["User confirmation cannot erase the contradictory observed candidate."] : userEdited ? ["The user changed the discovered value; the resulting value is self-declared even when similar source text exists."] : priorFact?.limitations ?? (sourceUnitIds.length ? [] : hasValue ? ["The value is self-declared but not located in the submitted source material."] : ["No value was detected or declared."])
     });
     if (conflictsWithDetected) facts[field].candidates = conflictingCandidates
-      ? discovery.candidates.map((candidate) => ({ value: candidate, factClass: "OBSERVED", sourceUnitIds: discovery.sourceUnitIds }))
+      ? discovery.candidateEvidence.map((candidate) => ({ ...candidate, factClass: "OBSERVED" }))
       : [{ value, factClass: "SELF_DECLARED" }, { value: discovery.value, factClass: "OBSERVED", sourceUnitIds: discovery.sourceUnitIds }];
   }
   addSemanticContradictions(dossier, facts, contradictions);
@@ -643,7 +648,7 @@ export function discoverSolutionProfile(rawSources, declaredDossier = null, conf
     suggestedDossier: dossier,
     sourceCount: sources.length,
     artifactCounts: Object.fromEntries([...new Set(sources.map((item) => item.artifactClass))].sort().map((classification) => [classification, sources.filter((item) => item.artifactClass === classification).length])),
-    sourceHash: sha256(sources.map(({ id, path, artifactClass }) => ({ id, path, artifactClass })))
+    sourceHash: sha256(sources.map(({ id, path, artifactClass, evidenceRole }) => ({ id, path, artifactClass, ...(evidenceRole ? { evidenceRole } : {}) })))
   };
   return { ...profile, hash: sha256(profile) };
 }

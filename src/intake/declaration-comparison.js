@@ -2,6 +2,7 @@ import { classifyArtifact, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { discoverSolutionProfile, flattenDossier } from "../core/solution-profile.js";
 import { discoverDeclaredTopics } from "./documentation-input.js";
+import { deniesProviderClaims, isRootReadme, localDeclarationText, permitsLocalDeclaration, permitsLocalImplementation } from "./evidence-qualification.js";
 import { scanImplementationGovernance } from "./implementation-governance-evidence.js";
 import { scanSourcePromptAndSchemaSignals } from "./prompt-schema-evidence.js";
 
@@ -24,10 +25,7 @@ const materialFields = new Set([
   "operatingBoundary.integrationScope",
   ...Object.keys(booleanFields)
 ]);
-const fixtureOrSamplePath = /(?:^|\/)(?:fixtures?|examples?|samples?|mocks?|__mocks__|testdata)(?:\/|$)|(?:^|[._-])(?:example|sample|mock|template|golden)(?:[._-]|$)/i;
-const testCodePath = /(?:^|\/)(?:tests?|specs?|__tests__)(?:\/|$)|(?:^|[._-])(?:test|spec)\.[^/]+$/i;
 const docsDirPath = /(?:^|\/)(?:documentation|docs)(?:\/|$)/i;
-const readme = /(?:^|\/)readme(?:\.[^/]*)?$/i;
 const manifestOrDeployConfig = /(?:^|\/)(?:package\.json|pyproject\.toml|cargo\.toml|go\.mod|dockerfile(?:\.[^/]*)?|railway\.json|vercel\.json|\.env\.example)$/i;
 const dedicatedPromptPath = /(?:^|\/)(?:prompts?|instructions?|system[-_]?prompts?)(?:\/|$)|(?:\.prompt\.(?:md|txt|ya?ml|json)$)|(?:^|\/)(?:system[-_]?prompt|developer[-_]?prompt|user[-_]?prompt)\.(?:md|txt|ya?ml|json)$/i;
 
@@ -37,12 +35,12 @@ const HUMAN_GATE_CODE_PATTERN = /\b(?:humanOverride|manualReview|requiresConfirm
 const RETENTION_CODE_PATTERN = /\b(?:expires_at|sweepExpired|retention|purge|delete\s+from|ttl)\b/i;
 const OFFLINE_OR_NO_INTEGRATION_DECLARATION = /\b(?:no external|offline[- ]only|local[- ]only|air[- ]gapped|none)\b/i;
 
-const cite = (unit) => ({ sourceUnitId: unit.id, path: unit.path, locator: unit.locator, sha256: unit.sha256 });
+const cite = (unit) => ({ sourceUnitId: unit.id, ...(unit.sourceId ? { sourceId: unit.sourceId } : {}), path: unit.path, locator: unit.locator, sha256: unit.sha256 });
 const normalizeComparableText = (value) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 
 function configuredBooleans(unit) {
-  if (unit.evidenceClass === "DECLARED" || unit.path === "intended-use-dossier.json" ||
-      classifyArtifact(unit.path) !== "CONFIGURATION" || fixtureOrSamplePath.test(unit.path) || docsDirPath.test(unit.path) || !unit.path.endsWith(".json")) return [];
+  if (!permitsLocalImplementation(unit) || unit.evidenceClass === "DECLARED" || unit.path === "intended-use-dossier.json" ||
+      classifyArtifact(unit.path) !== "CONFIGURATION" || docsDirPath.test(unit.path) || !unit.path.endsWith(".json")) return [];
   let config;
   try { config = JSON.parse(unit.content); }
   catch { return []; }
@@ -72,8 +70,10 @@ function compareDocumentTier(tierUnits, evidenceTier, dossier, values) {
     if (declared == null || declared === "" || declared === "UNKNOWN" || Array.isArray(declared) && !declared.length) continue;
     const disagreement = profile.contradictions.find((item) => item.field === field && !item.ruleId && item.sourceUnitIds.some((id) => citations.has(id)));
     if (disagreement) {
-      const candidates = disagreement.observedCandidates.length ? disagreement.observedCandidates : [disagreement.observedValue];
-      rows.push(comparison(field, evidenceTier, declared, candidates.filter((value) => value != null).map((value) => ({ value, citations: disagreement.sourceUnitIds.map((id) => citations.get(id)).filter(Boolean) }))));
+      const candidates = (fact?.candidates ?? []).filter((candidate) => candidate.factClass === "OBSERVED");
+      rows.push(comparison(field, evidenceTier, declared, candidates.map(({ value, sourceUnitIds }) => ({
+        value, citations: sourceUnitIds.map((id) => citations.get(id)).filter(Boolean)
+      }))));
     } else if (fact?.sourceUnitIds?.length) {
       rows.push(comparison(field, evidenceTier, declared, [{ value: declared, citations: fact.sourceUnitIds.map((id) => citations.get(id)).filter(Boolean) }]));
     }
@@ -85,7 +85,7 @@ function compareDeclaredTopicsWithDocs(snapshot, docUnits) {
   const rows = [];
   const declaredTopics = snapshot.declaredDocumentation?.topics ?? {};
   if (!docUnits.length || !Object.keys(declaredTopics).length) return rows;
-  const discovered = discoverDeclaredTopics(docUnits);
+  const discovered = discoverDeclaredTopics(docUnits.map((unit) => ({ ...unit, content: localDeclarationText(unit) })));
   const unitById = new Map(docUnits.map((unit) => [unit.id, cite(unit)]));
   for (const [topicId, record] of Object.entries(declaredTopics)) {
     const declared = record?.value;
@@ -107,11 +107,9 @@ function compareDeclaredTopicsWithDocs(snapshot, docUnits) {
 function compareCodebaseImplementation(snapshot, units) {
   const rows = [];
   const dossier = snapshot.effectiveDossier;
-  const codeUnits = units.filter((unit) => unit.evidenceClass !== "DECLARED"
+  const codeUnits = units.filter((unit) => permitsLocalImplementation(unit) && unit.evidenceClass !== "DECLARED"
     && unit.path !== "intended-use-dossier.json"
-    && !fixtureOrSamplePath.test(unit.path)
-    && !testCodePath.test(unit.path)
-    && (classifyArtifact(unit.path) === "PRODUCTION_CODE" || manifestOrDeployConfig.test(unit.path) || dedicatedPromptPath.test(unit.path)));
+    && (unit.artifactClass === "PRODUCTION_CODE" || classifyArtifact(unit.path) === "PRODUCTION_CODE" || manifestOrDeployConfig.test(unit.path) || dedicatedPromptPath.test(unit.path)));
   if (!codeUnits.length) return rows;
 
   const agentExecUnits = codeUnits.filter((unit) => classifyArtifact(unit.path) === "PRODUCTION_CODE" && AGENT_EXECUTION_CODE_PATTERN.test(unit.content));
@@ -419,13 +417,9 @@ function verifyDeclaredReferences(snapshot, registeredSources) {
 export function buildDeclarationComparison(snapshot, units, registeredSources = []) {
   const dossier = snapshot.effectiveDossier;
   const values = flattenDossier(dossier);
-  const readmeUnits = units.filter((unit) => readme.test(unit.path) && !fixtureOrSamplePath.test(unit.path) && !docsDirPath.test(unit.path) && unit.evidenceClass !== "DECLARED");
-  const additionalDocUnits = units.filter((unit) => unit.path !== "intended-use-dossier.json"
-    && unit.evidenceClass !== "DECLARED"
-    && !readme.test(unit.path)
-    && !fixtureOrSamplePath.test(unit.path)
-    && !testCodePath.test(unit.path)
-    && classifyArtifact(unit.path) === "DOCUMENTATION");
+  const qualifiedDocs = units.filter((unit) => unit.path !== "intended-use-dossier.json" && unit.evidenceClass !== "DECLARED" && permitsLocalDeclaration(unit));
+  const readmeUnits = qualifiedDocs.filter((unit) => isRootReadme(unit.path));
+  const additionalDocUnits = qualifiedDocs.filter((unit) => !isRootReadme(unit.path));
   const configuration = units.flatMap(configuredBooleans);
   const rows = [
     ...compareDocumentTier(readmeUnits, "README_DOCUMENTATION", dossier, values),
@@ -471,8 +465,8 @@ export function validateDeclarationComparison(comparisonRecord, snapshot) {
 export function createSafeComparisonSummary(comparisonRecord, options = {}) {
   if (!comparisonRecord) return null;
   const registeredSources = Array.isArray(options.registeredSources) ? options.registeredSources : [];
-  const packetSourceUnits = Array.isArray(options.packetSourceUnits) ? options.packetSourceUnits : [];
-  const hasPacketContext = registeredSources.length > 0 || packetSourceUnits.length > 0;
+  const packetSourceUnits = Array.isArray(options.packetSourceUnits) ? options.packetSourceUnits.filter((unit) => !deniesProviderClaims(unit)) : [];
+  const hasPacketContext = registeredSources.length > 0 || Array.isArray(options.packetSourceUnits);
   const packetUnitIds = new Set(packetSourceUnits.map((unit) => unit.id));
   const unitsBySourceId = new Map();
   for (const unit of packetSourceUnits) {
@@ -481,19 +475,23 @@ export function createSafeComparisonSummary(comparisonRecord, options = {}) {
     unitsBySourceId.set(ownerId, [...(unitsBySourceId.get(ownerId) ?? []), unit.id]);
   }
   const derivedIdsByPath = new Map();
+  const derivedIdsBySourceId = new Map();
   for (const source of registeredSources) {
     const normalizedPath = String(source.path ?? "").replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
-    if (!normalizedPath) continue;
+    if (!normalizedPath || deniesProviderClaims(source)) continue;
     const candidateIds = [
-      ...(source.derivedUnitIds ?? []).filter((id) => !packetUnitIds.size || packetUnitIds.has(id)),
+      ...(source.derivedUnitIds ?? []).filter((id) => !Array.isArray(options.packetSourceUnits) || packetUnitIds.has(id)),
       ...(unitsBySourceId.get(source.id) ?? [])
     ];
-    if (candidateIds.length) derivedIdsByPath.set(normalizedPath, [...new Set(candidateIds)]);
+    const ids = [...new Set(candidateIds)];
+    derivedIdsBySourceId.set(source.id, ids);
+    derivedIdsByPath.set(normalizedPath, derivedIdsByPath.has(normalizedPath) ? [] : ids);
   }
   const resolveCitationUnitIds = (citation) => {
     if (!citation) return [];
     if (!hasPacketContext) return citation.sourceUnitId ? [citation.sourceUnitId] : [];
     if (citation.sourceUnitId && packetUnitIds.has(citation.sourceUnitId)) return [citation.sourceUnitId];
+    if (citation.sourceId) return derivedIdsBySourceId.get(citation.sourceId) ?? unitsBySourceId.get(citation.sourceId) ?? [];
     const normalizedPath = String(citation.path ?? "").replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
     return derivedIdsByPath.get(normalizedPath) ?? [];
   };

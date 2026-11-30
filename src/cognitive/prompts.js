@@ -241,5 +241,5 @@ ${stableStringify({ recommendation: deterministic.recommendation, transitionBoun
 }
 
 export function packetHash(packets) {
-  return sha256(packets.map((item) => ({ approvedPacketHash: item.hash ?? null, transmittedUnits: item.sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 })) })));
+  return sha256(packets.map((item) => ({ approvedPacketHash: item.approvedHash ?? item.hash ?? null, transmittedUnits: item.sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 })) })));
 }

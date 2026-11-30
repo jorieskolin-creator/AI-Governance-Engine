@@ -1,5 +1,8 @@
 import { renderAssuranceSummary, standaloneReportHtml } from "/report.js";
-import { binaryMimeTypes, classifyUploadPath, provisionalIngestionManifest } from "/upload-types.js";
+import {
+  binaryMimeTypes, normalizeScopeExclusions, previewRepositoryFile, readReviewedRepositoryFiles,
+  REPOSITORY_SCOPE_VERSION, repositoryFileSelection, repositoryScopeMatcher
+} from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
 import {
   embeddedDocumentationHandoff,
@@ -731,9 +734,12 @@ function missingAnalysisFields(dossier) {
 
 function requestIntakeApproval(resolutions) {
   const unresolvedCount = Object.values(resolutions).filter((decision) => ["USER_SELECTED_UNKNOWN", "CONFLICT_REQUIRES_RESOLUTION"].includes(decision.resolutionState)).length;
-  $("intake-approval-message").textContent = unresolvedCount
+  const ingestion = latestDiscoveryContext?.sourceIngestion;
+  const scopeNotice = ingestion?.repositoryScope && ingestion.coverageStatus === "INCOMPLETE_REVIEW_REQUIRED"
+    ? ` This reviewed scope has ${ingestion.relevantExclusionCount} potentially material omission(s) or unavailable file(s). Go back to review the source exceptions or approve with these limits; omitted evidence cannot support a finding.` : "";
+  $("intake-approval-message").textContent = (unresolvedCount
     ? `${unresolvedCount} applicable Intake field(s) remain empty or unresolved. You may go back and add information or approve the draft with those gaps. Analysis will treat them as evidence limitations.`
-    : "All applicable Intake fields are filled. Approve this revision to make it available for analysis.";
+    : "All applicable Intake fields are filled. Approve this revision to make it available for analysis.") + scopeNotice;
   const dialog = $("intake-approval-dialog");
   dialog.returnValue = "";
   dialog.showModal();
@@ -746,56 +752,74 @@ function bytesToBase64(buffer) {
   return btoa(binary);
 }
 
-async function browserFileSource(file) {
-  if (file.size > 15 * 1024 * 1024) throw new Error(`${file.name} exceeds the 15 MB source limit.`);
-  const path = file.webkitRelativePath || file.name;
-  const mimeType = classifyUploadPath(path, file.type).mimeType;
+async function browserFileSource(file, path, mimeType) {
   const encoding = binaryMimeTypes.has(mimeType) ? "base64" : "utf8";
   const content = encoding === "base64" ? bytesToBase64(await file.arrayBuffer()) : await file.text();
   return { path, mimeType, encoding, content };
 }
 
-function previewSelectedSources() {
-  const files = [...$("source-folder").files, ...$("source-files").files];
-  const classified = files.map((file) => classifyUploadPath(file.webkitRelativePath || file.name, file.type));
-  const accepted = classified.filter((item) => item.disposition === "ACCEPTED").length;
-  const exceptions = classified.filter((item) => item.disposition !== "ACCEPTED");
-  const details = exceptions.slice(0, 8).map((item) => `${item.path}: ${label(item.reasonCode)}`).join("; ");
-  $("discovery-status").textContent = `${files.length} selected · ${accepted} supported · ${exceptions.length} excluded or review-required before submission.${details ? ` ${details}${exceptions.length > 8 ? `; and ${exceptions.length - 8} more` : ""}.` : ""}`;
+function currentRepositorySelection() {
+  const folder = [...$("source-folder").files];
+  const individual = [...$("source-files").files];
+  if (!folder.length && !individual.length) return null;
+  const { assessedRoot, files } = repositoryFileSelection(folder, individual);
+  const exclusions = normalizeScopeExclusions($("repository-scope-exclusions").value.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
+    const separator = line.indexOf("|");
+    if (separator < 0) throw new Error("Use path | reason for each exclusion.");
+    return { path: line.slice(0, separator).trim(), reason: line.slice(separator + 1) };
+  }));
+  const matchRule = repositoryScopeMatcher(exclusions);
+  const entries = files.map(({ path, file }) => ({ path, file, preview: previewRepositoryFile(path, file.type, file.size, matchRule) }));
+  const matchingRules = new Set(files.map(({ path }) => matchRule(path)?.path));
+  const unused = exclusions.filter(({ path }) => !matchingRules.has(path));
+  const selectionMode = folder.length ? individual.length ? "FOLDER_AND_FILES" : "FOLDER_SELECTION" : "INDIVIDUAL_FILES";
+  return { assessedRoot, exclusions, entries, unused, selectionMode };
 }
 
-async function selectedSources() {
-  const files = [...$("source-folder").files, ...$("source-files").files];
-  if (!files.length) return { sources: sampleSources, sourceIngestion: null };
+function previewSelectedSources() {
+  const hasFiles = $("source-folder").files.length + $("source-files").files.length > 0;
+  $("repository-scope").classList.toggle("hidden", !hasFiles);
+  $("repository-scope-inventory").replaceChildren();
+  $("repository-scope-root").textContent = "";
+  $("repository-scope-reviewed").disabled = false;
+  if (!hasFiles) {
+    $("discovery-status").textContent = "Upload sources to generate the first cited Intake draft.";
+    return;
+  }
+  try {
+    const { assessedRoot, entries, unused } = currentRepositorySelection();
+    $("repository-scope-root").textContent = assessedRoot ? `Assessed folder root: ${assessedRoot}/ (stripped from paths below). Individual files, if selected, use their file names.` : "No folder root selected. Individually selected files use their file names.";
+    const included = entries.filter(({ preview }) => preview.disposition === "ACCEPTED").length;
+    const excluded = entries.filter(({ preview }) => preview.disposition === "EXCLUDED_BY_SCOPE").length;
+    const containers = entries.filter(({ preview }) => preview.reasonCode === "UNSUPPORTED_SOURCE_CONTAINER").length;
+    const summary = `${entries.length} selected · ${included} proposed for Intake · ${excluded} excluded by scope · ${entries.length - included - excluded} unavailable. Review all omissions before submission.`;
+    $("repository-scope-summary").textContent = summary + (containers ? ` ${containers} ZIP archive(s) must be extracted locally and selected as a folder.` : "")
+      + (unused.length ? ` No effective match for: ${unused.map(({ path }) => path).join(", ")}.` : "");
+    const list = document.createDocumentFragment();
+    for (const { path, file, preview } of entries) {
+      const decision = preview.disposition === "ACCEPTED" ? "Include for local screening" : preview.disposition === "EXCLUDED_BY_SCOPE"
+        ? `Excluded by scope (potentially material): ${preview.reason}` : `Unavailable: ${label(preview.reasonCode)}`;
+      list.append(el("li", "", `${path} · ${file.size} bytes · ${decision}`));
+    }
+    $("repository-scope-inventory").append(list);
+    $("discovery-status").textContent = "Review the selected scope before discovery.";
+  } catch (error) {
+    $("repository-scope-summary").textContent = error.message;
+    $("repository-scope-reviewed").disabled = true;
+    $("discovery-status").textContent = "Resolve the source scope issue before discovery.";
+  }
+}
+
+async function selectedSources(attempt) {
+  const selection = currentRepositorySelection();
+  if (!selection) return { sources: sampleSources };
+  if (!$("repository-scope-reviewed").checked) throw new Error("Review and confirm the selected repository scope before discovery.");
   if (preparedSources) return preparedSources;
-  const sources = [];
-  const items = [];
-  for (const file of files) {
-    const path = file.webkitRelativePath || file.name;
-    const classification = classifyUploadPath(path, file.type);
-    if (classification.disposition !== "ACCEPTED") {
-      items.push({ ...classification, size: file.size });
-      continue;
-    }
-    try {
-      sources.push(await browserFileSource(file));
-      items.push({ ...classification, size: file.size });
-    } catch (error) {
-      items.push({ ...classification, size: file.size, disposition: "PARSE_FAILED", reasonCode: /15 MB/.test(error.message) ? "SOURCE_SIZE_LIMIT" : "BROWSER_READ_FAILED", riskClass: "REVIEW_REQUIRED" });
-    }
-  }
-  const selectionMode = $("source-folder").files.length && $("source-files").files.length ? "FOLDER_AND_FILES"
-    : $("source-folder").files.length ? "FOLDER_SELECTION" : "INDIVIDUAL_FILES";
-  const sourceIngestion = provisionalIngestionManifest(items, selectionMode);
-  const sourceContainerCount = sourceIngestion.items.filter((item) => item.reasonCode === "UNSUPPORTED_SOURCE_CONTAINER").length;
-  const sourceContainerNotice = sourceContainerCount ? ` ${sourceContainerCount} ZIP archive(s) must be extracted locally and selected as a folder.` : "";
-  if (!sources.length) throw new Error(`No supported source could be prepared. ${sourceIngestion.excludedCount} file(s) were excluded and ${sourceIngestion.failedCount + sourceIngestion.unsafeCount} require review.${sourceContainerNotice}`);
-  const currentFiles = [...$("source-folder").files, ...$("source-files").files];
-  if (files.some((file, index) => file !== currentFiles[index]) || files.length !== currentFiles.length) {
-    throw new Error("Source selection changed while reading files. Start discovery again.");
-  }
-  preparedSources = { sources, sourceIngestion };
-  $("discovery-status").textContent = `${sourceIngestion.acceptedCount} supported file(s) prepared · ${sourceIngestion.excludedCount} disclosed exclusion(s) · ${sourceIngestion.failedCount + sourceIngestion.unsafeCount} file(s) require review.${sourceContainerNotice}`;
+  const { assessedRoot, selectionMode, exclusions, entries } = selection;
+  const { sources, inventory } = await readReviewedRepositoryFiles(entries, browserFileSource, () => {
+    if (attempt !== discoveryAttempt) throw new Error("The selected scope changed. Review it and start discovery again.");
+  });
+  preparedSources = { sources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot, selectionMode, exclusions, inventory } };
   return preparedSources;
 }
 
@@ -896,16 +920,28 @@ function updateAcquisitionActions() {
   $("execute-local-reread").disabled = false;
 }
 
-function renderSourceIngestionExceptions(root) {
-  const exceptions = latestDiscoveryContext?.sourceIngestion?.items?.filter((item) => item.disposition !== "PARSED") ?? [];
+function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContext?.sourceIngestion) {
+  const scope = ingestion?.repositoryScope;
+  const exclusions = new Map(scope?.exclusions.map(({ path, reason }) => [path, reason]));
+  if (scope) {
+    const scopeView = el("div", "discovery-fact");
+    scopeView.append(el("strong", "", "Pinned source scope"), el("span", "", scope.assessedRoot ? `Assessed root: ${scope.assessedRoot}/` : "No folder root · individually submitted paths"),
+      el("small", "", `${ingestion.selectedCount} inventoried · ${ingestion.parsedCount} parsed · ${ingestion.relevantExclusionCount} potentially material omissions or unavailable files. This is not a full repository or secret scan.`),
+      el("small", "", `Acquisition manifest: ${ingestion.manifestHash}`));
+    if (scope.declarationHandoffHash) scopeView.append(el("small", "", "The Documentation Support handoff is bound as a declaration, not independent evidence."));
+    root.append(scopeView);
+  }
+  const exceptions = ingestion?.items?.filter((item) => item.disposition !== "PARSED" || item.limitedEvidenceRole) ?? [];
   if (!exceptions.length) return;
   const details = el("details", "discovery-candidate-details");
   details.append(el("summary", "", `Review ${exceptions.length} source ingestion exception(s)`));
-  details.append(el("p", "field-hint", "These files were not parsed into evidence. Their source-level limitations do not automatically apply to every Intake field."));
+  details.append(el("p", "field-hint", "These files were excluded, unavailable, or admitted for a limited evidence role. Their source-level limitations do not automatically apply to every Intake field."));
   const list = el("ul", "discovery-candidates");
   for (const item of exceptions) {
-    const reason = item.reasonCode === HANDOFF_REVIEW_ONLY ? HANDOFF_REVIEW_INSTRUCTION : label(item.reasonCode);
-    list.append(el("li", "", `${item.path} · ${label(item.disposition)} · ${reason}`));
+    const reason = item.scopeRulePath ? `${exclusions.get(item.scopeRulePath)} (rule: ${item.scopeRulePath}; potentially material)`
+      : item.reasonCode === HANDOFF_REVIEW_ONLY ? HANDOFF_REVIEW_INSTRUCTION : label(item.reasonCode);
+    const decision = item.limitedEvidenceRole ? `Limited evidence role: ${label(item.limitedEvidenceRole)}` : label(item.disposition);
+    list.append(el("li", "", `${item.path} · ${decision}${item.disposition === "PARSED" || item.limitedEvidenceRole === "DECLARATION_ONLY_HANDOFF" ? "" : ` · ${reason}`}`));
   }
   details.append(list); root.append(details);
 }
@@ -922,12 +958,17 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
     const diagnostics = el("div", "discovery-fact");
     diagnostics.append(
       el("strong", "", "Evidence acquisition diagnostics"),
-      el("span", "", `${counts.SELECTED} selected · ${counts.ACCEPTED} accepted · ${counts.PARSED} parsed · ${counts.CONTENT_EXTRACTED} content-extracted · ${counts.INTAKE_USEFUL} Intake-useful · ${counts.EXCLUDED} excluded · ${counts.FAILED} failed · ${counts.PRIVACY_BLOCKED} privacy-blocked`),
+      el("span", "", `${counts.SELECTED} selected · ${counts.ACCEPTED} accepted · ${counts.PARSED} parsed · ${counts.CONTENT_EXTRACTED} content-extracted · ${counts.INTAKE_USEFUL} Intake-useful · ${latestDiscoveryContext?.sourceIngestion?.excludedCount ?? counts.EXCLUDED} excluded · ${counts.FAILED} failed · ${counts.PRIVACY_BLOCKED} privacy-blocked`),
       el("small", "", `Technical loss: ${acquisitionDiagnostics.technicalLoss.count} source(s) (${acquisitionDiagnostics.technicalLoss.partialSourceCount} partially extracted, ${acquisitionDiagnostics.technicalLoss.unavailableSourceCount} unavailable). Genuine source silence: ${acquisitionDiagnostics.sourceSilence.count} source(s). GenAI: ${label(acquisitionDiagnostics.genAi.status)}.`)
     );
     root.append(diagnostics);
   }
   renderSourceIngestionExceptions(root);
+  const credentialShapes = dlpFindings.filter((item) => ["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY"].includes(item.type)).length;
+  const ambiguousAssignments = dlpFindings.filter((item) => item.type === "ASSIGNED_SECRET").length;
+  if (credentialShapes || ambiguousAssignments) {
+    root.append(el("p", "field-hint", `Local screening: ${credentialShapes} credential-shaped candidate(s); ${ambiguousAssignments} ambiguous sensitive assignment(s). Values were screened. These indicators require review and are not confirmed credentials.`));
+  }
   const fields = ["name", "accountableOwner", "intendedPurpose", "expectedValue", "jurisdictions", "roles", "users"];
   const grid = el("div", "discovery-grid");
   for (const field of fields) {
@@ -1015,9 +1056,10 @@ async function discoverCaseInformation() {
   setIntakeFlow("DETERMINISTIC");
   $("discovery-status").textContent = "Stage 2 of 5 · Parsing sources locally and building deterministic cited facts…";
   try {
-    const prepared = await selectedSources();
+    const prepared = await selectedSources(attempt);
+    if (attempt !== discoveryAttempt) return;
     if ($("documentation-handoff-file").files.length && !documentationHandoffSource) throw new Error("Choose a valid Documentation Support handoff or clear that file selection.");
-    if (!prepared.sources.length && !documentationHandoffSource) throw new Error("Select a folder, supported files, or a Documentation Support handoff.");
+    if (!prepared.sources.length && !prepared.repositoryScope && !documentationHandoffSource) throw new Error("Select a folder, supported files, or a Documentation Support handoff.");
     const preflight = await postJson("/api/v2/runs/preflight", { ...prepared, documentationHandoff: documentationHandoffSource });
     if (attempt !== discoveryAttempt) return;
     const manualValues = [...Object.entries(INTAKE_CONTROL_FIELDS)].filter(([, field]) => editedIntakeFields.has(field))
@@ -1090,8 +1132,10 @@ async function discoverCaseInformation() {
   } finally { $("discover-button").disabled = false; }
 }
 
-async function refreshDiscoveryContext() {
-  const view = await postJson(`/api/v2/runs/${encodeURIComponent(activeRunId)}/discover`);
+async function refreshDiscoveryContext(runId) {
+  if (runId !== activeRunId) return null;
+  const view = await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/discover`);
+  if (runId !== activeRunId) return null;
   latestDiscoveryContext = {
     ...latestDiscoveryContext,
     profile: view.solutionProfile,
@@ -1112,18 +1156,21 @@ async function refreshDiscoveryContext() {
 
 async function requestRetrievalPlan() {
   if (!activeRunId || !latestDiscoveryContext || !retrievalPlanningProviders.length) return;
+  const runId = activeRunId;
   const providers = [...retrievalPlanningProviders];
   if (!window.confirm(`Request suggestion-only retrieval planning from the configured ${providers.map(label).join(", ")} Workhorse route(s)? Only safe metrics, field definitions, artifact classes and controlled topic signals will be sent. No source content or candidate value will be sent.`)) return;
   $("error").classList.add("hidden"); $("request-retrieval-plan").disabled = true;
   $("discovery-status").textContent = "Requesting bounded retrieval suggestions from safe metrics only…";
   try {
-    await postJson(`/api/v2/runs/${encodeURIComponent(activeRunId)}/retrieval-plan`, {
+    await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/retrieval-plan`, {
       confirmed: true,
       purpose: "INTAKE_RETRIEVAL_PLANNING_FROM_SAFE_METRICS",
+      acquisitionManifestHash: latestDiscoveryContext.sourceIngestion.manifestHash,
       gapAnalysisHash: latestDiscoveryContext.intakeGapAnalysis.analysisHash,
       providers
     });
-    const context = await refreshDiscoveryContext();
+    const context = await refreshDiscoveryContext(runId);
+    if (!context) return;
     renderDiscovery(context.profile, context.dlpFindings, context.recheck, context.citationIndex, context.acquisitionDiagnostics);
     $("discovery-status").textContent = context.retrievalPlan?.status === "COMPLETED"
       ? "Retrieval suggestions are ready for review. They are not evidence and have not been executed."
@@ -1134,6 +1181,7 @@ async function requestRetrievalPlan() {
 }
 
 async function executeLocalReread() {
+  const runId = activeRunId;
   const plan = latestDiscoveryContext?.retrievalPlan?.plan;
   if (!activeRunId || !plan || latestDiscoveryContext?.recheck || latestDiscoveryContext?.stage !== "DETERMINISTIC_DISCOVERY_COMPLETED") {
     $("execute-local-reread").classList.add("hidden");
@@ -1143,12 +1191,14 @@ async function executeLocalReread() {
   $("error").classList.add("hidden"); $("execute-local-reread").disabled = true;
   $("discovery-status").textContent = "Running one bounded local re-read and rebuilding validated candidate diagnostics…";
   try {
-    await postJson(`/api/v2/runs/${encodeURIComponent(activeRunId)}/retrieval-plan/execute`, {
+    await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/retrieval-plan/execute`, {
       confirmed: true,
       purpose: "EXECUTE_VALIDATED_RETRIEVAL_PLAN_LOCALLY",
+      acquisitionManifestHash: latestDiscoveryContext.sourceIngestion.manifestHash,
       planHash: plan.planHash
     });
-    const context = await refreshDiscoveryContext();
+    const context = await refreshDiscoveryContext(runId);
+    if (!context) return;
     renderDiscovery(context.profile, context.dlpFindings, context.recheck, context.citationIndex, context.acquisitionDiagnostics);
     $("discovery-status").textContent = `Local re-read complete: ${context.localReread.recoveredFieldIds.length} recovered candidate(s), ${context.localReread.conflictingFieldIds.length} conflict(s), ${context.localReread.remainingUnknownFieldIds.length} remaining unknown(s). No value was selected or approved automatically.`;
   } catch (error) {
@@ -1203,6 +1253,7 @@ async function requestAiProposals() {
     recheck = await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/discover-recheck`, {
       confirmed: true,
       purpose: "INTAKE_PROPOSALS_FROM_SAFE_SUMMARIES",
+      acquisitionManifestHash: latestDiscoveryContext.sourceIngestion.manifestHash,
       acquiredFactPackageHash: latestDiscoveryContext.acquiredFacts.packageHash,
       selectedAcquiredFactIds, occupiedFieldIds
     });
@@ -1366,6 +1417,7 @@ function renderTrace(pkg) {
   const grid = el("div", "trace-grid");
   for (const [name, value] of values) { const item = el("div", "trace-item"); item.append(el("span", "", name), el("code", "", value)); grid.append(item); }
   $("trace").replaceChildren(grid);
+  if (pkg.sourceIngestion?.repositoryScope) renderSourceIngestionExceptions($("trace"), pkg.sourceIngestion);
 }
 
 function selectView(view) {
@@ -1412,6 +1464,11 @@ async function loadSample() {
   $("documentation-handoff-file").value = "";
   $("documentation-handoff-status").textContent = "No handoff selected.";
   renderDocumentationHandoff();
+  $("source-folder").value = "";
+  $("source-files").value = "";
+  $("repository-scope-exclusions").value = "";
+  $("repository-scope-reviewed").checked = false;
+  previewSelectedSources();
   $("folder-summary").textContent = `${sample.sources.length} controlled sample evidence files loaded`;
   $("file-summary").textContent = "No individual files selected";
   $("discovery-status").textContent = "Controlled sample loaded. Discover case information to run the same source-first AI workflow.";
@@ -1468,6 +1525,7 @@ async function waitForRun(runId) {
   for (let attempt = 0; attempt < 1000; attempt += 1) {
     const response = await fetch(`/api/v2/runs/${encodeURIComponent(runId)}`);
     const run = await response.json();
+    if (runId !== activeRunId) return;
     if (!response.ok) throw new Error(run.detail || run.error || "Cognitive run status is unavailable");
     setProgress("Evidence-gated AI analysis", progressText(run));
     if (run.status === "COMPLETED") return run;
@@ -1539,6 +1597,7 @@ async function runAssessment() {
   try {
     const currentRunResponse = await fetch(`/api/v2/runs/${encodeURIComponent(runId)}`);
     const currentRun = await currentRunResponse.json();
+    if (runId !== activeRunId) return;
     if (!currentRunResponse.ok) throw new Error(requestFailureMessage(currentRun));
     if (currentRun.status === "RECOVERY_REQUIRES_REUPLOAD" || currentRun.recovery?.requiresReupload) {
       throw new Error(currentRun.error || "Raw evidence is unavailable after recovery. Re-upload source material to create a new Intake draft.");
@@ -1551,17 +1610,21 @@ async function runAssessment() {
       await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash });
       await waitForRun(runId);
     }
+    if (runId !== activeRunId) return;
     const response = await fetch(`/api/v2/runs/${encodeURIComponent(runId)}/result`);
-    const body = await response.json(); if (!response.ok) throw new Error(body.detail || body.error || "Cognitive result is unavailable");
+    const body = await response.json();
+    if (runId !== activeRunId) return;
+    if (!response.ok) throw new Error(body.detail || body.error || "Cognitive result is unavailable");
     renderPackage(body);
     setIntakeFlow(null);
     if (activeRunId === runId) {
       activeRunId = null;
       clearIntakeApproval({ resetHistory: true });
     }
-  } catch (error) { $("error").textContent = error.message; $("error").classList.remove("hidden"); }
-  finally {
-    $("progress").classList.add("hidden");
+  } catch (error) {
+    if (runId === activeRunId) { $("error").textContent = error.message; $("error").classList.remove("hidden"); }
+  } finally {
+    if (!activeRunId || runId === activeRunId) $("progress").classList.add("hidden");
     $("start-analysis-button").disabled = !approvedIntakeRevision;
     updateDocumentationHandoffAction();
   }
@@ -1669,18 +1732,30 @@ $("dossier-form").addEventListener("input", (event) => {
 });
 $("summary-tab").addEventListener("click", () => selectView("summary")); $("workspace-tab").addEventListener("click", () => selectView("workspace"));
 $("print-button").addEventListener("click", printReport); $("html-button").addEventListener("click", downloadHtml); $("download-button").addEventListener("click", downloadPackage);
+function invalidateRepositoryReview() {
+  discoveryAttempt++;
+  clearIntakeApproval({ resetHistory: true });
+  sampleSources = []; preparedSources = null; activeRunId = null; latestDiscoveryContext = null; latestDeclaredTopicDraft = {}; intakeApprovalStarted = false;
+  latestSolutionProfile = null;
+  latestDiscoveryRecheck = null;
+  for (const id of ["request-retrieval-plan", "execute-local-reread", "intake-enrichment-choice", "discovery-results"]) $(id).classList.add("hidden");
+  $("repository-scope-reviewed").checked = false;
+  $("progress").classList.add("hidden");
+  $("assess-button").disabled = true; setIntakeFlow("UPLOAD");
+  updateDocumentationHandoffAction();
+  previewSelectedSources();
+}
 for (const [control, summary, kind] of [["source-files", "file-summary", "individual"], ["source-folder", "folder-summary", "folder"]]) {
   $(control).addEventListener("change", () => {
-    discoveryAttempt++;
-    clearIntakeApproval({ resetHistory: true });
-    sampleSources = []; preparedSources = null; activeRunId = null; latestDiscoveryContext = null; latestDeclaredTopicDraft = {}; intakeApprovalStarted = false;
-    for (const id of ["request-retrieval-plan", "execute-local-reread", "intake-enrichment-choice"]) $(id).classList.add("hidden");
-    $("assess-button").disabled = true; setIntakeFlow("UPLOAD");
+    if (control === "source-folder" || !($("source-folder").files.length + $("source-files").files.length)) $("repository-scope-exclusions").value = "";
     $(summary).textContent = `${$(control).files.length} ${kind} file(s) selected`;
-    updateDocumentationHandoffAction();
-    previewSelectedSources();
+    invalidateRepositoryReview();
   });
 }
+$("repository-scope-exclusions").addEventListener("input", invalidateRepositoryReview);
+$("repository-scope-reviewed").addEventListener("change", () => {
+  if (!$("repository-scope-reviewed").checked) invalidateRepositoryReview();
+});
 document.addEventListener("click", async (event) => {
   if (writeAccess !== "REQUIRED" || writeUnlocked || resumingGuardedClick) return;
   if (!isGuardedWriteTarget(event.target)) return;

@@ -56,9 +56,20 @@
           <label class="upload-box">Codebase or evidence folder<input id="source-folder" type="file" multiple webkitdirectory /><span id="folder-summary">No folder selected</span></label>
           <label class="upload-box">Individual documents and files<input id="source-files" type="file" multiple /><span id="file-summary">No individual files selected</span></label>
         </div>
+        <fieldset id="repository-scope" class="intake-workspace-section hidden">
+          <legend>Review the selected repository scope</legend>
+          <p id="repository-scope-root" class="field-hint"></p>
+          <p class="field-hint">Only listed files can be assessed. A folder selection is not proof of a complete repository or secret scan. Nothing is excluded automatically based on its directory.</p>
+          <label for="repository-scope-exclusions">Exclusions (optional)</label>
+          <textarea id="repository-scope-exclusions" rows="3" aria-describedby="repository-scope-instructions" placeholder="test/demo/ | Demo data only"></textarea>
+          <p id="repository-scope-instructions" class="field-hint">One <code>path | reason</code> per line. Paths are relative to the displayed root and case-sensitive. End a directory with <code>/</code>; otherwise the path matches one exact file.</p>
+          <p id="repository-scope-summary" role="status" class="field-hint"></p>
+          <details><summary>Inspect the selected file inventory and proposed decisions</summary><ul id="repository-scope-inventory" class="discovery-candidates"></ul></details>
+          <label><input id="repository-scope-reviewed" type="checkbox" /> I reviewed the listed inventory, exclusions and potential evidence gaps for this scope.</label>
+        </fieldset>
         <details class="intake-workspace-section handoff-details">
           <summary>Start from a Documentation Support summary (optional)</summary>
-          <p class="field-hint" id="handoff-instructions">A valid Documentation Support HTML or JSON export fills the first Intake draft. You can also include it in your selected files. Upload documentation, code and test results as separate evidence for the assessment.</p>
+          <p class="field-hint" id="handoff-instructions">A valid Documentation Support HTML or JSON export fills the first Intake draft as a declaration only. This separate input is outside the repository inventory. If the handoff is included in your selected repository files instead, the repository exclusions apply. Upload documentation, code and test results as separate evidence for the assessment.</p>
           <label class="upload-box">Documentation Support handoff<input id="documentation-handoff-file" type="file" accept=".html,.htm,.json" aria-describedby="handoff-instructions" /></label>
           <p id="documentation-handoff-status" class="field-hint" role="status">No handoff selected.</p>
         </details>

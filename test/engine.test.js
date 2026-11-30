@@ -135,13 +135,15 @@ test("prohibited practice is a non-averagable blocker", async () => {
   assert.deepEqual(result.hardGates.find((item) => item.code === "PROHIBITED_PRACTICE").requiredHumanAuthorities, ["LEGAL", "GOVERNANCE"]);
 });
 
-test("secret scanner creates a critical hard gate without exposing the value", async () => {
+test("a generic sensitive assignment gates progression as an unverified candidate", async () => {
   const result = await assessSolution(request({
     sources: [{ path: "config/runtime.js", kind: "CODE", content: "const api_key = 'this-is-a-sensitive-secret-value';" }]
   }));
   assert.equal(result.recommendation.outcome, "BLOCKED_IN_CURRENT_FORM");
-  assert.ok(result.hardGates.some((item) => item.code === "SECRET_CANDIDATE"));
-  assert.ok(result.evidence.some((item) => item.excerpt === "Potential secret material detected; value redacted."));
+  const gate = result.hardGates.find((item) => item.code === "SECRET_CANDIDATE");
+  assert.equal(gate?.outcome, "BLOCK");
+  assert.equal(gate?.basisStatus, "DETECTED_CANDIDATE");
+  assert.ok(result.evidence.some((item) => item.excerpt === "Generic sensitive assignment detected and redacted; credential status unverified."));
   assert.doesNotMatch(JSON.stringify(result), /this-is-a-sensitive-secret-value/);
 });
 

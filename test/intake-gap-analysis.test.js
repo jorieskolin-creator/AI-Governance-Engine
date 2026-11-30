@@ -8,8 +8,8 @@ import { classifyUploadPath, provisionalIngestionManifest } from "../public/uplo
 test("gap analysis separates bounded retrieval opportunity, source silence, and technical loss", async () => {
   const narrative = await readFile(new URL("./fixtures/evidence-acquisition/narrative-architecture.html", import.meta.url), "utf8");
   const sources = [
-    { path: "synthetic/narrative-architecture.html", mimeType: "text/html", content: narrative },
-    { path: "synthetic/labelled-intake.txt", mimeType: "text/plain", content: "Current user access: Internal only" }
+    { path: "docs/architecture.html", mimeType: "text/html", content: narrative },
+    { path: "docs/intake.txt", mimeType: "text/plain", content: "Current user access: Internal only" }
   ];
   const selected = [
     ...sources.map((source) => ({ ...classifyUploadPath(source.path, source.mimeType), size: source.content.length })),

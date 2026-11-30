@@ -123,20 +123,26 @@ export class StructuredModelClient {
     this.traces = [];
   }
 
-  async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [] }) {
+  async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission }) {
     if (media.length) throw new Error("Provider transmission cannot contain media; only local deterministic media summaries are allowed");
     const profiles = [...new Map([profile, ...fallbackProfiles].map((item) => [item.id, item])).values()];
-    const screenedPrompt = redactText(prompt).text;
+    // Screen auxiliary text but do not rewrite rendered, hash-bound evidence. validateRoute
+    // verifies the source units immediately before each attempt, including repair/fallback.
+    const screenedPrompt = validateRoute
+      ? prompt.split(/(^SOURCE_PACKET\n[\s\S]*?\nEND_SOURCE_PACKET$)/m).map((part, index) => index % 2 ? part : redactText(part).text).join("")
+      : redactText(prompt).text;
     let lastError;
     for (let routeAttempt = 0; routeAttempt < profiles.length; routeAttempt += 1) {
       const selectedProfile = profiles[routeAttempt];
       for (let retry = 0; retry <= 1; retry += 1) {
         this.signal?.throwIfAborted();
+        validateRoute?.(selectedProfile);
         const started = Date.now();
         const repairPrompt = retry === 0 ? screenedPrompt : `${screenedPrompt}\n\nSCHEMA_REPAIR: The previous response was malformed or violated the schema. Return one complete JSON value that exactly matches the supplied schema.`;
         const requestHash = sha256({ profile: selectedProfile.id, prompt: repairPrompt, schemaName, schema, packetHash, promptVersion });
         try {
           this.budget.reserve(selectedProfile.role, selectedProfile.maxOutputTokens ?? 0);
+          onTransmission?.(selectedProfile);
           const response = this.transport
             ? await this.transport({ profile: selectedProfile, prompt: repairPrompt, schemaName, schema, media: [], retry, routeAttempt, signal: this.signal })
             : await providerRequest(selectedProfile, this.policy.credentials[selectedProfile.provider], repairPrompt, schemaName, schema, this.signal);

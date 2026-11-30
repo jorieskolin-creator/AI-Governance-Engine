@@ -151,6 +151,10 @@ function automaticApproval(run, policy = modelPolicy(), stage = null) {
   return validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers })) }, run);
 }
 
+function staleScopeConsent(run, consent) {
+  return run.sourceIngestion?.repositoryScope && consent?.acquisitionManifestHash !== run.sourceIngestion.manifestHash;
+}
+
 const intakeMutations = new Set();
 
 async function withIntakeMutation(run, operation) {
@@ -426,7 +430,10 @@ const server = http.createServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/api/knowledge/diagnostics") return sendJson(response, 200, knowledge.diagnostics ?? { status: "UNKNOWN", issues: [{ severity: "WARNING", code: "DIAGNOSTICS_UNAVAILABLE", message: "Knowledge diagnostics were not generated at startup.", entryIds: [] }] });
     if (request.method === "POST" && url.pathname === "/api/discover") {
       const payload = await readJson(request);
-      const run = await createPreflight({ sources: payload.sources ?? [], sourceIngestion: payload.sourceIngestion });
+      const run = await createPreflight({
+        sources: payload.sources ?? [], sourceIngestion: payload.sourceIngestion,
+        repositoryScope: payload.repositoryScope, documentationHandoff: payload.documentationHandoff
+      });
       await runStore.create(run);
       let discoveryRecheck = { status: "NOT_REQUESTED", policy: "The deterministic Intake is returned without provider transmission. GenAI proposals require a separate explicit user request." };
       if (run.dlpFindings.some((item) => item.blocking)) {
@@ -482,6 +489,7 @@ const server = http.createServer(async (request, response) => {
       if (run.status !== "AWAITING_INTAKE_CONFIRMATION" || run.stage !== "DETERMINISTIC_DISCOVERY_COMPLETED") return sendJson(response, 409, { error: `Intake retrieval planning is not available while the run is ${run.status} at ${run.stage}` });
       const consent = await readJson(request);
       if (consent?.confirmed !== true || consent?.purpose !== RETRIEVAL_PLANNING_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before requesting GenAI retrieval planning" });
+      if (staleScopeConsent(run, consent)) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
       if (consent.gapAnalysisHash !== run.intakeGapAnalysis?.analysisHash) return sendJson(response, 409, { error: "The reviewed Intake gap analysis is no longer current" });
       if (!Array.isArray(consent.providers) || !consent.providers.length || new Set(consent.providers).size !== consent.providers.length || consent.providers.some((provider) => !COGNITIVE_PROVIDERS.includes(provider))) return sendJson(response, 400, { error: "At least one unique, supported retrieval-planning provider must be explicitly approved" });
       if (!run.intakeGapAnalysis?.summary?.boundedRetrievalFieldCount) return sendJson(response, 409, { error: "No bounded Intake retrieval opportunity is available" });
@@ -517,6 +525,7 @@ const server = http.createServer(async (request, response) => {
       if (run.status !== "AWAITING_INTAKE_CONFIRMATION" || run.stage !== "DETERMINISTIC_DISCOVERY_COMPLETED" || run.retrievalPlan?.status !== "COMPLETED" || run.localReread) return sendJson(response, 409, { error: "Local re-read is not available from the current run state" });
       const consent = await readJson(request);
       if (consent?.confirmed !== true || consent?.purpose !== LOCAL_REREAD_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before executing the retrieval plan locally" });
+      if (staleScopeConsent(run, consent)) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
       if (consent.planHash !== run.retrievalPlan.plan.planHash) return sendJson(response, 409, { error: "The reviewed retrieval plan is no longer current" });
       if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run mutation is already owned by another worker" });
       try {
@@ -562,6 +571,7 @@ const server = http.createServer(async (request, response) => {
       if (run.status !== "AWAITING_INTAKE_CONFIRMATION" || run.stage !== "DETERMINISTIC_DISCOVERY_COMPLETED" || run.discoveryRecheck) return sendJson(response, 409, { error: "AI Intake verification is not available from the current run state" });
       const consent = await readJson(request);
       if (consent?.confirmed !== true || consent?.purpose !== "INTAKE_PROPOSALS_FROM_SAFE_SUMMARIES") return sendJson(response, 400, { error: "Explicit confirmation is required before requesting GenAI Intake proposals" });
+      if (staleScopeConsent(run, consent)) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
       const occupiedFieldIds = consent.occupiedFieldIds ?? [];
       if (!Array.isArray(occupiedFieldIds) || occupiedFieldIds.length > 200 || occupiedFieldIds.some((field) => typeof field !== "string" || field.length > 150)) return sendJson(response, 400, { error: "Invalid occupied Intake field IDs" });
       if (consent.acquiredFactPackageHash !== run.acquiredFacts?.packageHash) return sendJson(response, 409, { error: "The reviewed acquired fact package is no longer current" });
@@ -608,7 +618,9 @@ const server = http.createServer(async (request, response) => {
       const run = await runStore.get(confirmMatch[1]);
       if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
       return await withIntakeMutation(run, async () => {
-        if (input?.expectedAcquisitionManifestHash !== undefined && input.expectedAcquisitionManifestHash !== run.sourceIngestion?.manifestHash) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
+        const expectedHash = input?.expectedAcquisitionManifestHash;
+        if (run.sourceIngestion?.repositoryScope && expectedHash === undefined) return sendJson(response, 409, { error: "The reviewed source selection requires its expected acquisition manifest hash" });
+        if (expectedHash !== undefined && expectedHash !== run.sourceIngestion?.manifestHash) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
         if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run mutation is already owned by another worker" });
         try {
           const approval = { ...input?.approval, actorRef: intakeApprovalActorRef(request) };
@@ -630,6 +642,7 @@ const server = http.createServer(async (request, response) => {
       if (!run.localSourceUnits?.length) return sendJson(response, 409, { error: "Process-local source material is unavailable; re-upload evidence if semantic gap re-read is needed" });
       const consent = await readJson(request);
       if (consent?.confirmed !== true || consent?.purpose !== DOMAIN_GAP_PLANNING_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before requesting GenAI domain gap planning" });
+      if (staleScopeConsent(run, consent)) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
       if (consent.domainGapAnalysisHash !== run.domainGapAnalysis?.analysisHash) return sendJson(response, 409, { error: "The reviewed domain gap analysis is no longer current" });
       if (!Array.isArray(consent.providers) || !consent.providers.length || new Set(consent.providers).size !== consent.providers.length || consent.providers.some((provider) => !COGNITIVE_PROVIDERS.includes(provider))) return sendJson(response, 400, { error: "At least one unique, supported provider must be explicitly approved" });
       if (!run.domainGapAnalysis?.summary?.rereadEligibleDomainCount) return sendJson(response, 409, { error: "No low-density domain retrieval opportunity is available" });
@@ -664,6 +677,7 @@ const server = http.createServer(async (request, response) => {
       if (!run.localSourceUnits?.length) return sendJson(response, 409, { error: "Process-local source material is unavailable" });
       const consent = await readJson(request);
       if (consent?.confirmed !== true || consent?.purpose !== DOMAIN_LOCAL_REREAD_PURPOSE) return sendJson(response, 400, { error: "Explicit confirmation is required before executing domain local re-read" });
+      if (staleScopeConsent(run, consent)) return sendJson(response, 409, { error: "The reviewed source selection has changed" });
       if (consent.planHash !== run.domainRetrievalPlan.plan.planHash) return sendJson(response, 409, { error: "The reviewed domain retrieval plan is no longer current" });
       if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run mutation is already owned by another worker" });
       try {
@@ -687,6 +701,7 @@ const server = http.createServer(async (request, response) => {
       const input = await readJson(request, { allowEmpty: true });
       const run = await runStore.get(executeMatch[1]);
       if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
+      if (run.sourceIngestion?.repositoryScope && input?.expectedSnapshotHash === undefined) return sendJson(response, 409, { error: "The reviewed source selection requires its expected approved Intake snapshot hash" });
       await withIntakeMutation(run, () => enqueueCognitiveRun(run, request, input?.expectedSnapshotHash));
       logOperational("INFO", "cognitive_execution_queued", { requestId, runId: run.id, runStatus: run.status, runStage: run.stage });
       dispatchQueuedRunsSafely();
@@ -702,6 +717,8 @@ const server = http.createServer(async (request, response) => {
       if (recoveredExecutionDataUnavailable(run)) return sendJson(response, 409, { error: "Memory-only media is unavailable; re-upload evidence to create a new Intake run" });
       if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run recovery is already owned by another worker" });
       try {
+        try { validateExecutionPacketManifest(run); }
+        catch (error) { throw Object.assign(error, { statusCode: 409 }); }
         prepareInterruptedRunRestart(run, input);
         await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
       } finally { await runStore.releaseLease(run.id); }

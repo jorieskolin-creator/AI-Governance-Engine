@@ -75,8 +75,19 @@ test("retrieval suggestions and local candidates have separate explicit UI autho
 test("ZIP source containers require explicit local extraction", () => {
   assert.match(index, /ZIP archives are not opened: extract them locally and select the extracted folder/);
   assert.match(app, /ZIP archive\(s\) must be extracted locally and selected as a folder/);
-  assert.match(app, /excluded or review-required before submission/);
+  assert.match(app, /Review all omissions before submission/);
   assert.match(app, /previewSelectedSources\(\)/);
+});
+
+test("repository inventory review precedes file acquisition and scope edits reset Intake approval", () => {
+  assert.match(index, /id="repository-scope-exclusions"/);
+  assert.match(index, /id="repository-scope-inventory"/);
+  assert.match(index, /id="repository-scope-reviewed"/);
+  assert.match(app, /repository-scope-exclusions"\)\.addEventListener\("input", invalidateRepositoryReview\)/);
+  assert.match(app, /if \(!\$\("repository-scope-reviewed"\)\.checked\) throw[^\n]+\n[^\n]+\n[^\n]+\n[^\n]+readReviewedRepositoryFiles/);
+  assert.match(app, /function invalidateRepositoryReview\(\) \{\s+discoveryAttempt\+\+;\s+clearIntakeApproval\(\{ resetHistory: true \}\)/);
+  assert.match(app, /expectedAcquisitionManifestHash: sourceHash/);
+  assert.match(app, /This is not a full repository or secret scan/);
 });
 
 test("the Intake workspace prefills AI proposals without a separate acceptance action", () => {

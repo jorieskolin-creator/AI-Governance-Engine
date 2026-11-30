@@ -1,8 +1,9 @@
 import { createRequire } from "node:module";
-import { dirname, extname } from "node:path";
+import { dirname } from "node:path";
 import { redactText } from "../core/privacy.js";
 export { redactText } from "../core/privacy.js";
-import { classifyArtifact, HUMAN_AUTHORITIES } from "../contracts.js";
+import { authoritativeArtifactClass, declarationText, EVIDENCE_ROLES, hasValidEvidenceQualification, isDemoImplementation, isReferenceHeading, localDeclarationText, qualificationForRole, qualifyEvidenceSource } from "../intake/evidence-qualification.js";
+import { invariant } from "../contracts.js";
 import { sha256, stableId } from "../core/hash.js";
 import { sanitizeRestrictedText } from "../../public/content-policy.js";
 import { HANDOFF_REVIEW_INSTRUCTION, HANDOFF_REVIEW_ONLY, isDocumentationHandoffJson } from "../../public/documentation-handoff.js";
@@ -223,29 +224,9 @@ async function extractSegments(source, bytes, ocrSession) {
   throw new Error(`Unsupported format for ${source.path}`);
 }
 
-function assuranceCeiling(source) {
-  const kind = source.metadata?.kind ?? sourceKindForPath(source.path);
-  if (["CODE", "CONFIGURATION"].includes(kind)) return "IMPLEMENTED";
-  if (["TEST", "SCAN_RESULT", "PENETRATION_TEST"].includes(kind)) {
-    const passed = [source.metadata?.executionStatus, source.metadata?.resultStatus, source.metadata?.status].includes("PASSED");
-    return passed && typeof source.metadata?.scope === "string" && source.metadata.scope.trim() ? "TESTED" : kind === "TEST" ? "IMPLEMENTED" : "DECLARED";
-  }
-  if (["OPERATIONAL_LOG", "MONITORING_RECORD"].includes(kind)) return "OPERATIONALLY_OBSERVED";
-  const human = source.metadata?.humanActorId && source.metadata.humanActorId !== "ENGINE" && HUMAN_AUTHORITIES.includes(source.metadata?.authority);
-  if (["HUMAN_REVIEW", "FORMAL_APPROVAL"].includes(kind) && human) return "HUMAN_VALIDATED";
-  return "DECLARED";
-}
-
-function sourceKindForPath(path) {
-  const extension = extname(path).toLowerCase();
-  if (/test|spec|eval/.test(path)) return "TEST";
-  if ([".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".py", ".java", ".go", ".rs", ".rb", ".php", ".cs", ".sql", ".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".kt", ".swift", ".scala", ".groovy", ".graphql", ".gql", ".prisma", ".proto", ".vue", ".svelte", ".astro"].includes(extension)) return "CODE";
-  if ([".json", ".yaml", ".yml", ".toml", ".ini", ".xml", ".properties", ".conf", ".cfg", ".gradle", ".kts", ".tf"].includes(extension) || /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|dockerfile(?:\.[^\\/]+)?|makefile|procfile)$/i.test(path)) return "CONFIGURATION";
-  return "DOCUMENT";
-}
-
-function chunkText(source, sourceId, segment, maxChars = 6000) {
+function chunkText(source, sourceId, segment, qualification, projectedText, maxChars = 6000) {
   const lines = segment.text.replaceAll("\r\n", "\n").split("\n");
+  const projectedLines = projectedText == null ? null : projectedText.split("\n");
   const chunks = [];
   let buffer = [];
   let chars = 0;
@@ -255,10 +236,19 @@ function chunkText(source, sourceId, segment, maxChars = 6000) {
     const raw = buffer.join("\n");
     const redacted = redactText(raw);
     const locator = `${segment.locator};lines:${startLine}-${endLine}`;
+    const excludedLineRanges = [];
+    if (projectedLines) for (let index = startLine - 1; index < endLine; index += 1) {
+      if (projectedLines[index] !== "" || !lines[index]) continue;
+      const relativeLine = index - startLine + 2;
+      const last = excludedLineRanges.at(-1);
+      if (last?.[1] === relativeLine - 1) last[1] = relativeLine;
+      else excludedLineRanges.push([relativeLine, relativeLine]);
+    }
     const unit = {
       id: stableId("unit", { sourceId, locator, text: redacted.text }), sourceId, path: sanitizeRestrictedText(source.path),
-      format: source.format, mimeType: source.mimeType, evidenceKind: source.metadata?.kind ?? sourceKindForPath(source.path), evidenceClass: source.metadata?.kind === "DECLARATION" ? "DECLARED" : "OBSERVED", assuranceCeiling: assuranceCeiling(source), locator, sha256: sha256(raw),
+      format: source.format, mimeType: source.mimeType, ...qualification, evidenceClass: qualification.evidenceKind === "DECLARATION" ? "DECLARED" : "OBSERVED", locator, sha256: sha256(raw),
       content: redacted.text, sensitivity: redacted.findings.map((item) => item.type),
+      ...(excludedLineRanges.length ? { excludedLineRanges } : {}),
       transmissionState: "PENDING_APPROVAL", coverage: { characters: raw.length, startLine, endLine },
       ...(segment.ocr ? { ocr: structuredClone(segment.ocr) } : {})
     };
@@ -293,6 +283,7 @@ export async function parseAndScreenSources(sources, options = {}) {
   const localSourceUnits = [];
   const dlpFindings = [];
   const registeredSources = [];
+  const parsedSourceIds = new Set();
   const failedSources = [];
   const ownsOcrSession = !options.ocrSession;
   const ocrSession = options.ocrSession ?? createLocalOcrSession({ budget: { pages: 0, pixels: 0 }, timeoutMs: options.ocrTimeoutMs });
@@ -308,20 +299,34 @@ export async function parseAndScreenSources(sources, options = {}) {
       const sourceHash = sha256(bytes);
       const safePath = sanitizeRestrictedText(source.path);
       const sourceId = stableId("src", { path: source.path, sourceHash });
+      if (parsedSourceIds.has(sourceId)) continue;
       const extraction = source.format === "HTML"
         ? { ...extractStructuredHtml(bytes.toString("utf8")), ocrDiagnostics: null }
         : await extractSegments(source, bytes, ocrSession);
       const segments = extraction.segments;
       const extractionLimitationCodes = extraction.limitationCodes;
-      const artifactClass = classifyArtifact(source.path, source.metadata);
-      const sourceKind = source.metadata?.kind ?? sourceKindForPath(source.path);
+      const qualification = qualifyEvidenceSource(source, segments, options);
+      const { artifactClass, evidenceKind: sourceKind, evidenceRole, evidenceSubject, assuranceCeiling: sourceAssuranceCeiling } = qualification;
+      const referenceOnly = evidenceRole === EVIDENCE_ROLES.REFERENCE_ONLY;
+      const declarationSource = evidenceRole === EVIDENCE_ROLES.SOLUTION_DECLARATION;
+      const approvedIntake = declarationSource && sourceKind === "DECLARATION";
       const localUnits = [];
       const sourceFindings = [];
+      let referenceHeadingDepth = 0;
       for (const segment of segments) {
+        const headingDepth = Number(segment.locator.match(/;heading:\d+:h([1-6])$/)?.[1]);
+        if (headingDepth) {
+          if (referenceHeadingDepth >= headingDepth) referenceHeadingDepth = 0;
+          if (!referenceHeadingDepth && isReferenceHeading(segment.text)) referenceHeadingDepth = headingDepth;
+        }
+        const limitedSegment = declarationSource && (referenceHeadingDepth > 0 || segment.ocr && segment.ocr.qualificationState !== "QUALIFIED");
+        const localQualification = limitedSegment
+          ? { ...qualification, ...qualificationForRole(referenceHeadingDepth ? EVIDENCE_ROLES.REFERENCE_ONLY : EVIDENCE_ROLES.CONTEXT_ONLY) }
+          : qualification;
         if (source.format === "PDF" && !segment.text.trim()) {
           const unit = {
             id: stableId("unit", { sourceId, locator: segment.locator, sourceHash, emptyVisualPage: true }), sourceId, path: safePath,
-            format: source.format, mimeType: source.mimeType, evidenceKind: "DOCUMENT", evidenceClass: "OBSERVED", assuranceCeiling: "DECLARED", locator: segment.locator, sha256: sourceHash,
+            format: source.format, mimeType: source.mimeType, ...qualification, ...qualificationForRole(referenceOnly ? EVIDENCE_ROLES.REFERENCE_ONLY : EVIDENCE_ROLES.CONTEXT_ONLY), evidenceClass: "OBSERVED", locator: segment.locator, sha256: sourceHash,
             content: "[PDF PAGE HAS NO EXTRACTABLE TEXT]", sensitivity: ["UNSCREENED_PDF_PAGE"], transmissionState: "PENDING_APPROVAL", coverage: { characters: 0 }
           };
           localUnits.push(unit);
@@ -333,7 +338,7 @@ export async function parseAndScreenSources(sources, options = {}) {
           const sanitized = source.metadata?.sanitized === true;
           const unit = {
             id: stableId("unit", { sourceId, locator: segment.locator, sourceHash }), sourceId, path: safePath,
-            format: source.format, mimeType: source.mimeType, evidenceKind: source.metadata?.kind ?? "DOCUMENT", evidenceClass: source.metadata?.kind === "DECLARATION" ? "DECLARED" : "OBSERVED", assuranceCeiling: assuranceCeiling(source), locator: segment.locator, sha256: sourceHash,
+            format: source.format, mimeType: source.mimeType, ...qualification, evidenceClass: "OBSERVED", locator: segment.locator, sha256: sourceHash,
             content: "[IMAGE CONTENT — LOCAL ONLY]", media: segment.media,
             sensitivity: sanitized ? [] : ["UNSCREENED_IMAGE"], transmissionState: "PENDING_APPROVAL", coverage: { images: 1 }
           };
@@ -344,7 +349,8 @@ export async function parseAndScreenSources(sources, options = {}) {
           }
           continue;
         }
-        for (const item of chunkText(source, sourceId, segment)) {
+        const projectedText = declarationSource && !approvedIntake && source.format === "TEXT" ? declarationText(segment.text) : null;
+        for (const item of chunkText(source, sourceId, segment, localQualification, projectedText)) {
           localUnits.push(item.unit);
           for (const finding of item.dlpFindings) {
             const record = { id: stableId("dlp", { unitId: item.unit.id, type: finding.type }), sourceUnitId: item.unit.id, ...finding, blocking: false };
@@ -352,45 +358,49 @@ export async function parseAndScreenSources(sources, options = {}) {
           }
         }
       }
-      const testCode = artifactClass === "TEST" && !/\.(?:md|txt|html?|pdf|docx?|xlsx?|csv)$/i.test(source.path);
-      const codeOrConfiguration = ["PRODUCTION_CODE", "CONFIGURATION"].includes(artifactClass) || testCode;
+      const codeOrConfiguration = [EVIDENCE_ROLES.IMPLEMENTATION, EVIDENCE_ROLES.TEST_IMPLEMENTATION].includes(evidenceRole);
       const tabular = ["CSV", "XLSX"].includes(source.format);
       const media = source.format === "IMAGE";
-      const approvedIntake = source.path === "intended-use-dossier.json" && source.metadata?.kind === "DECLARATION";
       if (approvedIntake) {
         for (const unit of localUnits) {
           unit.derivation = { contractVersion: APPROVED_INTAKE_SNAPSHOT_VERSION, rawContentIncluded: false };
         }
       }
-      const sourceAssuranceCeiling = assuranceCeiling(source);
-      const egressUnits = media
+      const declarationUnits = declarationSource ? localUnits.filter((unit) => unit.evidenceRole === evidenceRole)
+        .map((unit) => ({ ...unit, content: localDeclarationText(unit) })) : [];
+      const egressUnits = referenceOnly ? [] : media
         ? [createMediaEvidenceUnit({ sourceId, sourceHash, mimeType: source.mimeType, byteSize: bytes.length, ocrDiagnostics: extraction.ocrDiagnostics, assuranceCeiling: sourceAssuranceCeiling })]
         : tabular
           ? [createTabularEvidenceUnit({ sourceId, sourceHash, format: source.format, segments, findings: sourceFindings, assuranceCeiling: sourceAssuranceCeiling })]
           : approvedIntake
-            ? localUnits
+            ? structuredClone(localUnits)
             : codeOrConfiguration
               ? [createCodeEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), findings: sourceFindings, assuranceCeiling: sourceAssuranceCeiling })]
-              : [createDocumentEvidenceUnit({ sourceId, sourceHash, format: source.format, sourceKind, segments, findings: sourceFindings, assuranceCeiling: sourceAssuranceCeiling })];
-      const semanticUnit = !approvedIntake && !tabular ? createSemanticIntakeEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, localUnits }) : null;
-      if (semanticUnit) egressUnits.push(semanticUnit);
-      const promptSchemaUnit = !approvedIntake && !tabular && !media
-        ? createPromptSchemaEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), assuranceCeiling: sourceAssuranceCeiling })
-        : null;
-      if (promptSchemaUnit) egressUnits.push(promptSchemaUnit);
-      const implementationUnit = !approvedIntake && codeOrConfiguration
-        ? createImplementationGovernanceEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content: bytes.toString("utf8"), assuranceCeiling: sourceAssuranceCeiling })
-        : null;
-      if (implementationUnit) egressUnits.push(implementationUnit);
+              : [createDocumentEvidenceUnit({ sourceId, sourceHash, format: source.format, sourceKind, segments: declarationSource ? declarationUnits.map((unit) => ({ text: unit.content, ocr: unit.ocr })) : segments, findings: sourceFindings, assuranceCeiling: sourceAssuranceCeiling })];
+      if (!approvedIntake && !tabular && !media && (declarationSource || evidenceRole === EVIDENCE_ROLES.IMPLEMENTATION && !isDemoImplementation(source.path))) {
+        const semanticUnit = createSemanticIntakeEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, localUnits: declarationSource ? declarationUnits : localUnits });
+        if (semanticUnit) egressUnits.push(semanticUnit);
+      }
+      if (codeOrConfiguration && !media && !tabular) {
+        const content = bytes.toString("utf8");
+        const promptSchemaUnit = createPromptSchemaEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content, assuranceCeiling: sourceAssuranceCeiling });
+        if (promptSchemaUnit) egressUnits.push(promptSchemaUnit);
+        const implementationUnit = createImplementationGovernanceEvidenceUnit({ sourceId, sourceHash, path: source.path, sourceKind, content, assuranceCeiling: sourceAssuranceCeiling });
+        if (implementationUnit) egressUnits.push(implementationUnit);
+      }
+      for (const unit of egressUnits) {
+        Object.assign(unit, { evidenceRole, evidenceSubject });
+        invariant(hasValidEvidenceQualification(unit), "Derived evidence exceeds its qualified role");
+      }
       const acquisitionLane = media ? "MEDIA_LOCAL_OCR_ANALYSIS" : extraction.ocrDiagnostics ? "DOCUMENT_LOCAL_OCR_ANALYSIS" : tabular ? "TABULAR_LOCAL_ANALYSIS" : approvedIntake ? "APPROVED_INTAKE" : codeOrConfiguration ? "CODE_CONFIGURATION_LOCAL_ANALYSIS" : "DOCUMENT_LOCAL_ANALYSIS";
       const localOnly = !approvedIntake;
       localSourceUnits.push(...localUnits);
       sourceUnits.push(...egressUnits);
       registeredSources.push({
-        id: sourceId, path: safePath, mimeType: source.mimeType, format: source.format, artifactClass, sha256: sourceHash, size: bytes.length, metadata: source.metadata,
+        id: sourceId, path: safePath, mimeType: source.mimeType, format: source.format, ...qualification, sha256: sourceHash, size: bytes.length,
         acquisitionLane,
         rawContentPolicy: localOnly ? "LOCAL_ONLY" : "REDACTED_CONTENT_REQUIRES_APPROVAL",
-        egressPolicy: localOnly ? "DETERMINISTIC_SUMMARY_ONLY" : "REDACTED_SOURCE_UNITS",
+        egressPolicy: referenceOnly ? "NO_PROVIDER_EGRESS" : localOnly ? "DETERMINISTIC_SUMMARY_ONLY" : "REDACTED_SOURCE_UNITS",
         derivedUnitIds: localOnly ? egressUnits.map((unit) => unit.id) : [],
         analyzerVersion: media ? MEDIA_EVIDENCE_SUMMARY_VERSION : tabular ? TABULAR_EVIDENCE_SUMMARY_VERSION : codeOrConfiguration ? CODE_EVIDENCE_SUMMARY_VERSION : approvedIntake ? null : DOCUMENT_EVIDENCE_SUMMARY_VERSION,
         extractionDiagnostics: {
@@ -401,6 +411,7 @@ export async function parseAndScreenSources(sources, options = {}) {
           ocr: extraction.ocrDiagnostics
         }
       });
+      parsedSourceIds.add(sourceId);
     } catch (error) {
       if (!options.continueOnError) throw error;
       failedSources.push(parseFailure(error, source));
@@ -419,5 +430,6 @@ export async function parseAndScreenSources(sources, options = {}) {
 }
 
 export function sourceKindForUnit(unit) {
-  return unit.evidenceKind ?? sourceKindForPath(unit.path);
+  const artifact = authoritativeArtifactClass(unit.path, unit.format);
+  return unit.evidenceKind ?? ({ PRODUCTION_CODE: "CODE", CONFIGURATION: "CONFIGURATION", TEST: "TEST" })[artifact] ?? "DOCUMENT";
 }

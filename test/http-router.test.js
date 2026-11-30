@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -111,6 +112,49 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     });
     assert.equal(unparseablePreflight.status, 422);
     assert.equal(unparseablePreflight.body.failureCode, "NO_SUPPORTED_SOURCE_PARSED");
+
+    const scopedSources = [
+      { path: "README.md", mimeType: "text/markdown", content: "# Reviewed Router Service\n\nAccountable owner: Runtime team" },
+      { path: "test/demo-landing-zone/handoff.html", mimeType: "text/html", content: '<script id="doc-support-handoff" type="application/json">{invalid json</script>' },
+      { path: "public/demo-loader.js", mimeType: "application/javascript", content: "export const mode = 'demo';" }
+    ];
+    const scopedRequest = {
+      sources: scopedSources,
+      repositoryScope: {
+        version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot: "Landing",
+        exclusions: [{ path: "test/demo-landing-zone/", reason: "Synthetic inventory" }],
+        inventory: [...scopedSources.map(({ path }) => ({ path })), { path: "src/production.js", disposition: "KNOWN_IRRELEVANT" }]
+      }
+    };
+    const post = (endpoint, body) => request(baseUrl, endpoint, { method: "POST", body: JSON.stringify(body) });
+    const scopedDiscover = await post("/api/discover", scopedRequest);
+    const scopedPreflight = await post("/api/v2/runs/preflight", scopedRequest);
+    assert.equal(scopedDiscover.status, 200);
+    assert.equal(scopedPreflight.status, 201);
+    assert.deepEqual(scopedDiscover.body.sourceIngestion, scopedPreflight.body.sourceIngestion);
+    assert.equal(scopedPreflight.body.documentationHandoff, null);
+    assert.deepEqual(scopedPreflight.body.sourceManifest.map(({ path }) => path), ["README.md", "public/demo-loader.js"]);
+    assert.equal(scopedPreflight.body.sourceIngestion.items.find(({ path }) => path === "src/production.js").reasonCode, "SOURCE_NOT_SUBMITTED");
+    const editedScope = structuredClone(scopedRequest);
+    editedScope.repositoryScope.exclusions[0].reason = "Synthetic demo data only";
+    const revisedScope = await post("/api/v2/runs/preflight", editedScope);
+    assert.equal(revisedScope.status, 201);
+    assert.notEqual(revisedScope.body.runId, scopedPreflight.body.runId);
+    const scopedConfirmUrl = `/api/v2/runs/${revisedScope.body.runId}/confirm`;
+    const scopedDossier = validateDossier({ ...revisedScope.body.solutionProfile.suggestedDossier, name: "Reviewed Router Service", accountableOwner: "Runtime team" });
+    const scopedApproval = { dossier: scopedDossier, resolutions: createIntakeResolutionDraft(scopedDossier, revisedScope.body.solutionProfile), approval: { confirmed: true } };
+    const unboundScope = await post(scopedConfirmUrl, scopedApproval);
+    assert.equal(unboundScope.status, 409);
+    assert.match(unboundScope.body.error, /requires its expected acquisition manifest hash/);
+    const staleScope = await post(scopedConfirmUrl, { ...scopedApproval, expectedAcquisitionManifestHash: scopedPreflight.body.sourceIngestion.manifestHash });
+    assert.equal(staleScope.status, 409);
+    assert.match(staleScope.body.error, /source selection has changed/);
+    const scopedConfirmed = await post(scopedConfirmUrl, { ...scopedApproval, expectedAcquisitionManifestHash: revisedScope.body.sourceIngestion.manifestHash });
+    assert.equal(scopedConfirmed.status, 200, JSON.stringify(scopedConfirmed.body.error));
+    assert.equal(scopedConfirmed.body.executionPacketManifest.acquisitionManifestHash, revisedScope.body.sourceIngestion.manifestHash);
+    const scopedExecute = await post(`/api/v2/runs/${revisedScope.body.runId}/execute`, {});
+    assert.equal(scopedExecute.status, 409);
+    assert.match(scopedExecute.body.error, /requires its expected approved Intake snapshot hash/);
 
     const preflight = await request(baseUrl, "/api/v2/runs/preflight", {
       method: "POST",

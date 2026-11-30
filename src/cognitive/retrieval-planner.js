@@ -174,7 +174,8 @@ export async function planIntakeRetrieval(run, input, options = {}) {
       schemaName: "intake_retrieval_planner",
       schema: INTAKE_RETRIEVAL_PLANNER_SCHEMA,
       packetHash: contextHash,
-      promptVersion: PROMPT_VERSIONS.retrievalPlanning
+      promptVersion: PROMPT_VERSIONS.retrievalPlanning,
+      validateRoute: (profile) => invariant(input.providers.includes(profile.provider) && run.intakeGapAnalysis?.analysisHash === input.gapAnalysisHash, "Retrieval planning route or consent is stale")
     });
     failurePhase = "OUTPUT_NORMALIZATION";
     const normalized = normalizeSuggestions(generated.value.suggestions, context);

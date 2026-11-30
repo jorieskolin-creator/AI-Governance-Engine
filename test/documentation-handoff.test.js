@@ -13,6 +13,7 @@ import {
   PROMOTED_DOCUMENTATION_TOPICS
 } from "../public/documentation-handoff.js";
 import { createPreflight, confirmPreflightDossier, publicPreflightView } from "../src/cognitive/preflight.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { validateDossier } from "../src/contracts.js";
 import { sha256 } from "../src/core/hash.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
@@ -22,11 +23,32 @@ const golden = await readFile(new URL("./fixtures/doc-support-handoff.golden.jso
 const verify = (json) => parseDocumentationHandoff(json, webcrypto.subtle);
 const script = (json, type = "application/json") => `<script id="doc-support-handoff" type="${type}">${json}</script>`;
 const handoffHtml = `<!doctype html><title>Documentation Support summary</title>${script(golden)}`;
-const evidence = { path: "Documentation/validation-notes.md", mimeType: "text/markdown", content: "Accountable owner: Review service lead\n\nIndependent synthetic validation notes." };
+const evidence = { path: "Documentation/validation-notes.md", mimeType: "text/markdown", content: "Solution name: Independent review service\nAccountable owner: Review service lead\n\nIndependent synthetic validation notes." };
 const uploadedHandoffs = [
   { path: "handoff.json", mimeType: "application/json", content: golden },
   { path: "handoff.html", mimeType: "text/html", content: handoffHtml }
 ];
+
+test("repository scope is enforced before embedded handoff detection and retains included handoffs as limited declarations", async () => {
+  const sources = [evidence, { ...uploadedHandoffs[1], path: "test/demo/handoff.html" }];
+  const scope = { version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot: "Landing", inventory: sources.map(({ path }) => ({ path })) };
+  const excluded = await createPreflight({ sources, repositoryScope: { ...scope, exclusions: [{ path: "test/demo/", reason: "Demo handoff" }] } });
+  assert.equal(excluded.documentationHandoff, null);
+  assert.equal(excluded.sourceIngestion.repositoryScope.declarationHandoffHash, null);
+  assert.equal(excluded.sourceIngestion.items.find(({ path }) => path === sources[1].path).disposition, "EXCLUDED_BY_SCOPE");
+  const malformed = { ...sources[1], content: `<html>${script("{malformed json")}</html>` };
+  const ignored = await createPreflight({ sources: [evidence, malformed], repositoryScope: { ...scope, exclusions: [{ path: sources[1].path, reason: "Demo handoff" }] } });
+  assert.equal(ignored.documentationHandoff, null);
+  await assert.rejects(() => createPreflight({ sources: [evidence, malformed], repositoryScope: { ...scope, exclusions: [] } }), { statusCode: 422 });
+  const admitted = await createPreflight({ sources, repositoryScope: { ...scope, exclusions: [] } });
+  const item = admitted.sourceIngestion.items.find(({ path }) => path === sources[1].path);
+  assert.equal(item.disposition, "LIMITED_EVIDENCE_ROLE");
+  assert.equal(item.limitedEvidenceRole, "DECLARATION_ONLY_HANDOFF");
+  assert.equal(item.sourceHash, sha256(handoffHtml));
+  assert.equal(admitted.sourceIngestion.repositoryScope.declarationHandoffHash, admitted.documentationHandoff.payloadHash);
+  assert.equal(admitted.sourceIngestion.parsedCount, 1);
+  assert.ok(publicPreflightView(admitted).citationIndex.every(({ path }) => path !== item.path));
+});
 
 // The browser uses an inert template; the test adapter supplies the same selector API with htmlparser2.
 function extract(html) {

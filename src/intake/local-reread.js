@@ -1,6 +1,6 @@
 import { invariant } from "../contracts.js";
 import { discoverSolutionProfile } from "../core/solution-profile.js";
-import { sha256, stableId, stableStringify } from "../core/hash.js";
+import { sha256, stableId } from "../core/hash.js";
 import { redactText } from "../cognitive/source-intake.js";
 import { validateIntakeRetrievalPlan } from "../cognitive/retrieval-planner.js";
 import { createAcquiredFactPackage } from "./acquired-facts.js";
@@ -8,6 +8,7 @@ import { createAcquisitionDiagnostics, setAcquisitionGenAiStatus } from "./acqui
 import { createIntakeCandidatePackage, validateIntakeCandidatePackage } from "./candidate-contract.js";
 import { createIntakeGapAnalysis, validateIntakeGapAnalysis } from "./gap-analysis.js";
 import { classifyIntakeSearchEvidence, intakeSearchField } from "./search-registry.js";
+import { deniesProviderClaims, localDeclarationText, permitsLocalIntake } from "./evidence-qualification.js";
 
 export const LOCAL_REREAD_VERSION = "local-bounded-reread-1.0.0";
 export const LOCAL_REREAD_PURPOSE = "EXECUTE_VALIDATED_RETRIEVAL_PLAN_LOCALLY";
@@ -49,7 +50,7 @@ function expectedOutcome(beforePackage, afterPackage, targetFieldIds) {
 }
 
 function boundedSourceUnits(run, plan) {
-  const available = run.localSourceUnits.filter((unit) => unit.path !== "intended-use-dossier.json" && !unit.media && (!unit.ocr || unit.ocr.qualificationState === "QUALIFIED"));
+  const available = run.localSourceUnits.filter((unit) => unit.path !== "intended-use-dossier.json" && permitsLocalIntake(unit));
   const indexed = available.map((unit, index) => ({ unit, index, evidenceType: classifyIntakeSearchEvidence(unit) }));
   const selectedIndexes = new Set();
   for (const suggestion of plan.suggestions) {
@@ -57,7 +58,10 @@ function boundedSourceUnits(run, plan) {
     const evidenceTypes = suggestion.sourcePriorities.length ? suggestion.sourcePriorities : registered.evidenceTypes;
     const terms = [...new Set([...registered.labels, ...suggestion.searchConcepts, ...suggestion.labelAliases].map((term) => term.toLocaleLowerCase()))];
     const eligibleIndexes = indexed.filter(({ evidenceType }) => evidenceTypes.includes(evidenceType)).map(({ index }) => index);
-    const matchingIndexes = terms.length ? eligibleIndexes.filter((index) => terms.some((term) => available[index].content.toLocaleLowerCase().includes(term))) : eligibleIndexes;
+    const matchingIndexes = terms.length ? eligibleIndexes.filter((index) => {
+      const text = localDeclarationText(available[index]).toLocaleLowerCase();
+      return terms.some((term) => text.includes(term));
+    }) : eligibleIndexes;
     for (const index of matchingIndexes) {
       selectedIndexes.add(index);
       const next = available[index + 1];
@@ -127,13 +131,12 @@ export function executeLocalReread(run, input, options = {}) {
   });
   const searchOverrides = Object.fromEntries(plan.suggestions.map(({ fieldId, ...suggestion }) => [fieldId, structuredClone(suggestion)]));
   const rereadProfile = discoverSolutionProfile(screenedUnits, null, {}, { searchOverrides });
-  const afterPackage = createIntakeCandidatePackage(rereadProfile, run.localSourceUnits, [...run.dlpFindings, ...passFindings]);
+  const { packageHash: spareHash, ...rereadPackage } = createIntakeCandidatePackage(rereadProfile, run.localSourceUnits, [...run.dlpFindings, ...passFindings]);
   const targetFieldIds = plan.suggestions.map((suggestion) => suggestion.fieldId);
   const targets = new Set(targetFieldIds);
-  const beforeByField = new Map(beforePackage.candidates.map((candidate) => [candidate.fieldId, candidate]));
-  for (const candidate of afterPackage.candidates) {
-    if (!targets.has(candidate.fieldId)) invariant(stableStringify(candidate) === stableStringify(beforeByField.get(candidate.fieldId)), `Local re-read changed non-target field ${candidate.fieldId}`);
-  }
+  const rereadByField = new Map(rereadPackage.candidates.map((candidate) => [candidate.fieldId, candidate]));
+  rereadPackage.candidates = beforePackage.candidates.map((candidate) => targets.has(candidate.fieldId) ? rereadByField.get(candidate.fieldId) : candidate);
+  const afterPackage = validateIntakeCandidatePackage({ ...rereadPackage, packageHash: sha256(rereadPackage) });
   const acquiredFacts = createAcquiredFactPackage(afterPackage);
   let acquisitionDiagnostics = createAcquisitionDiagnostics({
     sourceIngestion: run.sourceIngestion,
@@ -149,8 +152,8 @@ export function executeLocalReread(run, input, options = {}) {
     candidatePackage: afterPackage,
     acquisitionDiagnostics,
     sourceIngestion: run.sourceIngestion,
-    localSourceUnits: run.localSourceUnits,
-    providerUnits: run.packets.flatMap((packet) => packet.sourceUnits)
+    localSourceUnits: run.localSourceUnits.filter(permitsLocalIntake),
+    providerUnits: run.packets.flatMap((packet) => packet.sourceUnits).filter((unit) => !deniesProviderClaims(unit))
   });
   validateIntakeGapAnalysis(gapAnalysis);
   const outcome = expectedOutcome(beforePackage, afterPackage, targetFieldIds);

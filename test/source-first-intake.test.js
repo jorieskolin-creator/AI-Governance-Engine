@@ -146,7 +146,7 @@ test("conflicting labelled Intake entries remain unresolved and retain all candi
 });
 
 test("ambiguous labelled options and overlapping category names fail closed", () => {
-  const profile = discoverSolutionProfile([{ id: "unit-ambiguous", path: "template.md", artifactClass: "DOCUMENTATION", content: `
+  const profile = discoverSolutionProfile([{ id: "unit-ambiguous", path: "case-policy.md", artifactClass: "DOCUMENTATION", content: `
 AI system qualification: YES / NO / UNKNOWN
 Prohibited practice categories: NONE_OF_THE_ABOVE, SOCIAL_SCORING
 Data categories: public non-personal data` }]);
@@ -163,7 +163,7 @@ Data categories: public non-personal data` }]);
 
 test("conflicting solution names do not depend on source upload order", () => {
   const sources = [
-    { id: "unit-package", path: "packages/worker/package.json", artifactClass: "CONFIGURATION", content: JSON.stringify({ name: "worker-service" }) },
+    { id: "unit-package", path: "package.json", artifactClass: "CONFIGURATION", content: JSON.stringify({ name: "worker-service" }) },
     { id: "unit-readme", path: "README.md", artifactClass: "DOCUMENTATION", content: "# Governance Workspace" }
   ];
   for (const ordered of [sources, [...sources].reverse()]) {
@@ -199,9 +199,9 @@ test("recognized extensionless and dot-prefixed configuration files are accepted
   assert.equal(resolveUploadMimeType("unrecognized.binary"), "");
   const run = await createPreflight({ sources: [{ path: ".env.example", mimeType: resolveUploadMimeType(".env.example"), encoding: "utf8", content: "OPENAI_API_KEY=replace-me" }] });
   assert.equal(run.registeredSources[0].artifactClass, "CONFIGURATION");
-  assert.equal(run.localSourceUnits[0].evidenceKind, "CONFIGURATION");
-  assert.equal(run.packets[0].sourceUnits[0].evidenceKind, "CODE_SUMMARY");
-  assert.equal(run.sourceIngestion.items[0].egressPolicy, "DETERMINISTIC_SUMMARY_ONLY");
+  assert.equal(run.localSourceUnits[0].evidenceRole, "REFERENCE_ONLY");
+  assert.equal(run.packets.length, 0);
+  assert.equal(run.sourceIngestion.items[0].egressPolicy, "NO_PROVIDER_EGRESS");
 });
 
 test("mixed repository ingestion continues and discloses every exclusion", () => {
@@ -304,15 +304,17 @@ test("solution-name normalization avoids separator-only conflicts and retains ge
   assert.equal(conflictResult.solutionProfile.fields.name.candidates.length, 2);
 });
 
-test("a synthetic credential in a test fixture does not become a confirmed secret gate", async () => {
+test("a credential-shaped test fixture triggers the candidate gate without confirming a secret", async () => {
   const input = sampleRequest();
   input.sources = [{ path: "scripts/test-dlp-distributed-sampling.mjs", content: "const syntheticFixture = 'AKIA1234567890ABCDEF'; // test fixture only" }];
   const result = await assessSolution(input);
-  assert.equal(result.hardGates.some((item) => item.code === "SECRET_CANDIDATE"), false);
-  assert.ok(result.evidence.some((item) => item.signal === "hardcoded-secret" && item.evidenceClass === "TEST_FIXTURE_INDICATOR"));
+  const gate = result.hardGates.find((item) => item.code === "SECRET_CANDIDATE");
+  assert.equal(gate?.outcome, "BLOCK");
+  assert.equal(gate?.basisStatus, "DETECTED_CANDIDATE");
+  assert.ok(result.evidence.some((item) => item.signal === "hardcoded-secret" && item.evidenceClass === "AUTOMATED_INDICATOR"));
 });
 
-test("a real credential candidate in production code fails closed", async () => {
+test("a credential-shaped candidate in production code fails closed", async () => {
   const input = sampleRequest();
   input.sources = [{ path: "src/runtime-config.js", content: "export const productionCredential = 'AKIAZYXWVUTSRQPONMLK';" }];
   const result = await assessSolution(input);

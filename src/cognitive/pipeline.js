@@ -21,6 +21,9 @@ import { completeCognitiveStep, createCognitiveStepLedger, startCognitiveStep } 
 import { rethrowFatal } from "./failure-policy.js";
 import { createSafeComparisonSummary, validateDeclarationComparison } from "../intake/declaration-comparison.js";
 import { buildDomainStagePackets, validateDomainStagePacketManifest } from "../intake/domain-stage-packets.js";
+import { evidencePacketHash, qualificationHash, validatePacketEvidence, validateProviderEvidence } from "./evidence-egress.js";
+import { validateExecutionPacketManifest } from "./preflight.js";
+import { deniesProviderClaims } from "../intake/evidence-qualification.js";
 
 const HIGH_INTEGRITY = new Set(["HIGH", "CRITICAL"]);
 const unique = (values) => [...new Set(values.filter(Boolean))];
@@ -91,14 +94,38 @@ function profilesForPackets(policy, role, run, packets, options = {}) {
   return candidates.filter((profile, index) => index === 0 || transmittedPackets(run, profile.provider, primaryPackets).length === primaryPackets.length);
 }
 
+function generateWithEvidence(client, run, stage, packets, request) {
+  return client.generate({
+    ...request,
+    validateRoute: (profile) => {
+      if (run.executionPacketManifest && run.executionPacketManifest.qualificationHash !== qualificationHash(run.packets)) {
+        throw Object.assign(new Error("Approved evidence changed after packet qualification"), { fatal: true });
+      }
+      try { validateProviderEvidence(run, packets, profile.provider); }
+      catch (error) { throw Object.assign(error, { fatal: true }); }
+    },
+    onTransmission: (profile) => recordTransmission(run, stage, profile, packets)
+  });
+}
+
+function selectPacketUnits(packets, ids) {
+  const selected = new Set(ids);
+  return packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => selected.has(unit.id)) }))
+    .filter((packet) => packet.sourceUnits.length);
+}
+
 function recordTransmission(run, stageName, profile, packets) {
   const transmittedUnits = packets.flatMap((item) => item.sourceUnits);
   run.transmissionManifest.push({
     id: stableId("transmission", { stageName, profile: profile.id, packets: packets.map((item) => item.id), sequence: run.transmissionManifest.length }),
     stage: stageName, provider: profile.provider, configuredModel: profile.model,
     packetIds: packets.map((item) => item.id), sourceUnitIds: transmittedUnits.map((unit) => unit.id),
-    packetHashes: packets.map((item) => sha256(item.sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 })))),
+    packetHashes: packets.map((item) => evidencePacketHash(item.sourceUnits)),
     approvedPacketHashes: packets.map((item) => item.approvedHash ?? item.hash),
+    selection: {
+      omittedUnitCount: allUnits(run.packets).length - transmittedUnits.length,
+      reasonCode: !packets.length ? "LOCKED_CONTEXT_ONLY" : stageName === "SOLUTION_UNDERSTANDING" ? "PROVIDER_AUTHORIZATION" : "STAGE_EVIDENCE_SELECTION"
+    },
     containsRawEvidence: transmittedUnits.some((unit) => unit.derivation?.rawContentIncluded === true),
     derivationContracts: unique(transmittedUnits.map((unit) => unit.derivation?.contractVersion)),
     transmittedAt: new Date().toISOString()
@@ -402,6 +429,7 @@ function structuredSummaryDomains(unit) {
 function localRouting(sourceUnits) {
   const routes = new Map(); const ambiguous = [];
   for (const unit of sourceUnits) {
+    if (deniesProviderClaims(unit)) continue;
     if (unit.path === "intended-use-dossier.json") {
       routes.set(unit.id, Object.keys(DOMAINS));
       continue;
@@ -456,9 +484,10 @@ async function mapLimitSettled(items, limit, worker) {
 
 function localInvalidVerification(claim, sourceUnits) {
   const links = evidenceLinksForClaim(claim, sourceUnits);
-  const unknown = claim.sourceUnitIds.filter((id) => !sourceUnits.some((unit) => unit.id === id));
+  const unknown = claim.sourceUnitIds.filter((id) => !sourceUnits.some((unit) => unit.id === id && !deniesProviderClaims(unit)));
   const invalidLinks = links.filter((item) => !item.locallyVerified);
-  if (!unknown.length && links.length === claim.evidenceQuotes.length && !invalidLinks.length) return null;
+  const uncited = claim.sourceUnitIds.filter((id) => !links.some((item) => item.sourceUnitId === id));
+  if (!unknown.length && links.length === claim.evidenceQuotes.length && !invalidLinks.length && !uncited.length) return null;
   return {
     status: "UNSUPPORTED",
     rationale: unknown.length ? `Claim cites unknown source-unit IDs: ${unknown.join(", ")}` : "One or more claimed evidence quotes do not exist at the cited source location.",
@@ -672,12 +701,14 @@ function localScannerArtifacts(run, now) {
     return items.map(({ controls: _unused, ...clean }) => clean);
   });
   return {
-    registryFindings: secretFindings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }), message: "Potential secret candidate detected and redacted during preflight" })),
+    registryFindings: secretFindings.map((item) => ({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: stableId("evd", { dlp: item.id }),
+      message: item.type === "ASSIGNED_SECRET" ? "Ambiguous sensitive assignment redacted; credential status requires review." : "Credential-shaped candidate redacted; credential status has not been verified." })),
     evidence: [
       ...secretFindings.map((item) => ({
         id: stableId("evd", { dlp: item.id }), sourceId: item.sourceUnitId, path: "preflight-redaction", kind: "SCAN_RESULT", sha256: sha256(item),
-        excerpt: "Potential secret material detected; value redacted.", signal: "hardcoded-secret", domainIds: ["D"], controlIds: ["CTRL-D1"], antiPatternIds: ["AP-D1"],
-        assuranceState: "TESTED", polarity: "RISK", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        excerpt: item.type === "ASSIGNED_SECRET" ? "Generic sensitive assignment redacted; credential status unverified." : "Credential-shaped pattern detected; value redacted and credential status unverified.",
+        signal: "hardcoded-secret", domainIds: ["D"], controlIds: ["CTRL-D1"], antiPatternIds: ["AP-D1"],
+        assuranceState: "DECLARED", polarity: "RISK", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
         stale: false, capturedAt, metadata: { scanner: "local-preflight-dlp", dlpType: item.type }
       })),
       ...nonSecretEvidence,
@@ -756,8 +787,7 @@ function applyFactCheck(synthesis, checked, allowCorrections) {
 
 async function runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders = [] }) {
   const profiles = profilesForPackets(policy, "FACT_CHECK", run, [], { excludeProviders, requireAll: false });
-  const checked = await client.generate({ profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: factCheckPrompt(synthesis, lockedFindings, provisional), schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA, packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }), promptVersion: PROMPT_VERSIONS.factCheck });
-  recordTransmission(run, "FINAL_FACT_CHECK", checked.profile, [], false);
+  const checked = await generateWithEvidence(client, run, "FINAL_FACT_CHECK", [], { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: factCheckPrompt(synthesis, lockedFindings, provisional), schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA, packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }), promptVersion: PROMPT_VERSIONS.factCheck });
   return { profile: checked.profile, value: checked.value };
 }
 
@@ -768,6 +798,8 @@ export async function executeCognitiveRun(run, options = {}) {
   const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
   const declaredDocumentation = run.approvedIntake?.declaredDocumentation ?? null;
   const declarationComparison = run.declarationComparison ? validateDeclarationComparison(run.declarationComparison, run.approvedIntake) : null;
+  if (run.approvedIntake) validateExecutionPacketManifest(run);
+  else validatePacketEvidence(run);
   const sourceUnits = allUnits(run.packets);
   const comparisonSummary = createSafeComparisonSummary(declarationComparison, {
     registeredSources: run.registeredSources,
@@ -810,21 +842,18 @@ export async function executeCognitiveRun(run, options = {}) {
     const solutionProfiles = profilesForPackets(policy, "SOLUTION_UNDERSTANDING", run, run.packets, { requireAll: false });
     let solutionProfile = solutionProfiles[0];
     const solutionPackets = transmittedPackets(run, solutionProfile.provider);
-    const generated = await client.generate({ profile: solutionProfile, fallbackProfiles: solutionProfiles.slice(1), prompt: solutionPrompt(run.dossier, solutionPackets, declarationContext, comparisonSummary), schemaName: "solution_model", schema: SOLUTION_MODEL_SCHEMA, packetHash: packetHash(solutionPackets), promptVersion: PROMPT_VERSIONS.solution });
+    const generated = await generateWithEvidence(client, run, "SOLUTION_UNDERSTANDING", solutionPackets, { profile: solutionProfile, fallbackProfiles: solutionProfiles.slice(1), prompt: solutionPrompt(run.dossier, solutionPackets, declarationContext, comparisonSummary), schemaName: "solution_model", schema: SOLUTION_MODEL_SCHEMA, packetHash: packetHash(solutionPackets), promptVersion: PROMPT_VERSIONS.solution });
     solutionProfile = generated.profile;
-    recordTransmission(run, "SOLUTION_UNDERSTANDING", solutionProfile, solutionPackets);
-    const candidate = normalizeSolutionCandidates(run.dossier, generated.value, sourceUnits);
+    const candidate = normalizeSolutionCandidates(run.dossier, generated.value, allUnits(solutionPackets));
     const observed = candidate.candidateFacts.filter((item) => item.status === "CANDIDATE");
     if (observed.length) {
-      const citedIds = new Set(observed.flatMap((item) => item.sourceUnitIds)); const factPackets = run.packets.filter((packet) => packet.sourceUnits.some((unit) => citedIds.has(unit.id)));
+      const factPackets = selectPacketUnits(solutionPackets, observed.flatMap((item) => item.sourceUnitIds));
       try {
         const verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, factPackets, { excludeProviders: [solutionProfile.provider] });
         let verifier = verifierProfiles[0];
         const approvedPackets = transmittedPackets(run, verifier.provider, factPackets);
-        const factUnits = [...new Map(observed.flatMap((fact) => fact.sourceUnitIds.map((id) => sourceUnits.find((unit) => unit.id === id))).filter(Boolean).map((unit) => [unit.id, unit])).values()];
-        const checked = await client.generate({ profile: verifier, fallbackProfiles: verifierProfiles.slice(1), prompt: solutionFactVerificationPrompt(candidate, factUnits), schemaName: "solution_fact_verification", schema: SOLUTION_FACT_VERIFICATION_SCHEMA, packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.solutionVerification });
+        const checked = await generateWithEvidence(client, run, "SOLUTION_FACT_VERIFICATION", approvedPackets, { profile: verifier, fallbackProfiles: verifierProfiles.slice(1), prompt: solutionFactVerificationPrompt({ candidateFacts: observed }, allUnits(approvedPackets)), schemaName: "solution_fact_verification", schema: SOLUTION_FACT_VERIFICATION_SCHEMA, packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.solutionVerification });
         verifier = checked.profile;
-        recordTransmission(run, "SOLUTION_FACT_VERIFICATION", verifier, approvedPackets);
         solutionModel = applySolutionFactVerification(candidate, checked.value, verifier);
         if (solutionModel.integrityIssues.length) failedStages.push("SOLUTION_FACT_VERIFICATION_INCOMPLETE");
       } catch (error) {
@@ -854,9 +883,8 @@ export async function executeCognitiveRun(run, options = {}) {
       const ambiguousPackets = run.packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => routing.ambiguous.includes(unit)) })).filter((packet) => packet.sourceUnits.length);
       const profiles = profilesForPackets(policy, "ROUTING", run, ambiguousPackets, { requireAll: false });
       const approvedPackets = transmittedPackets(run, profiles[0].provider, ambiguousPackets);
-      const generated = await client.generate({ profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: routingPrompt(approvedPackets.flatMap((item) => item.sourceUnits)), schemaName: "semantic_packet_routing", schema: ROUTING_SCHEMA, packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.routing });
-      recordTransmission(run, "PACKET_ROUTING", generated.profile, approvedPackets);
-      const ambiguousIds = new Set(routing.ambiguous.map((unit) => unit.id));
+      const generated = await generateWithEvidence(client, run, "PACKET_ROUTING", approvedPackets, { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: routingPrompt(allUnits(approvedPackets)), schemaName: "semantic_packet_routing", schema: ROUTING_SCHEMA, packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.routing });
+      const ambiguousIds = new Set(allUnits(approvedPackets).map((unit) => unit.id));
       for (const route of generated.value.routes) if (ambiguousIds.has(route.sourceUnitId) && route.domains.length) routing.routes.set(route.sourceUnitId, unique(route.domains));
     } catch (error) { rethrowFatal(error); run.trace.push({ stage: "PACKET_ROUTING", status: "SEMANTIC_FALLBACK", at: new Date().toISOString(), error: error.message }); }
     for (const unit of routing.ambiguous) if (!routing.routes.has(unit.id)) routing.routes.set(unit.id, Object.keys(DOMAINS));
@@ -880,9 +908,10 @@ export async function executeCognitiveRun(run, options = {}) {
     const packets = packetsForDomain(run, profiles[0].provider, routing.routes, domain, domainStagePacket);
     if (!packets.length) throw new Error(`No approved evidence packet is available to the selected ${domain} assessor`);
     const created = []; let lastProfile = profiles[0];
+    const sentUnits = allUnits(packets);
     for (const batch of batches(workItems)) {
       const scopedKnowledge = knowledgeForWorkItems(knowledge, domain, batch);
-      const output = await client.generate({
+      const output = await generateWithEvidence(client, run, `DOMAIN_${domain}`, packets, {
         profile: profiles[0], fallbackProfiles: profiles.slice(1),
         prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
           declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
@@ -892,13 +921,17 @@ export async function executeCognitiveRun(run, options = {}) {
         packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.domain
       });
       lastProfile = output.profile;
-      recordTransmission(run, `DOMAIN_${domain}`, output.profile, packets);
       for (const candidate of output.value.claims) {
         try {
           const claim = createGovernanceClaim(candidate, { provider: output.profile.provider, model: output.profile.model, profileId: output.profile.id, domain });
           stampCanonicalObjectIds(claim, knowledge);
           const mapping = validateClaimMappings(claim, knowledge); if (!mapping.valid) throw new Error(mapping.issues.join("; "));
-          created.push(claim);
+          const invalid = localInvalidVerification(claim, sentUnits);
+          if (invalid) {
+            verificationRecords.push(verificationRecord(claim, null, invalid, "LOCAL_BATCH_EVIDENCE_INTEGRITY"));
+            unresolvedClaims.push({ id: stableId("unresolved-batch-claim", claim.id), claimId: claim.id, adjudicatedClaimId: null, statement: claim.statement, severity: claim.severity, domains: claim.domains, status: "UNSUPPORTED", reasons: [invalid.rationale] });
+            claimRecords.set(claim.id, claim);
+          } else created.push(claim);
         } catch (error) { run.trace.push({ stage: `DOMAIN_${domain}`, status: "CLAIM_REJECTED", at: new Date().toISOString(), error: error.message }); }
       }
     }
@@ -919,43 +952,42 @@ export async function executeCognitiveRun(run, options = {}) {
   stage(run, "EVIDENCE_VERIFICATION", "RUNNING");
   await beginOrchestrationStep(run, "EVIDENCE_VERIFICATION", onCheckpoint);
   for (const originalClaim of claims) {
-    let claim = originalClaim; const history = []; const citedUnits = () => claim.sourceUnitIds.map((id) => sourceUnits.find((unit) => unit.id === id)).filter(Boolean);
+    let claim = originalClaim; const history = [];
+    const citedPackets = () => selectPacketUnits(run.packets, claim.sourceUnitIds);
+    const citedUnits = () => allUnits(citedPackets());
     const localInvalid = localInvalidVerification(claim, sourceUnits);
     if (localInvalid) history.push(verificationRecord(claim, null, localInvalid, "LOCAL_EVIDENCE_INTEGRITY"));
     else {
-      const claimPackets = run.packets.filter((packet) => packet.sourceUnits.some((unit) => claim.sourceUnitIds.includes(unit.id)));
+      const claimPackets = citedPackets();
       let verifierProfiles;
       try { verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] }); }
       catch (error) { history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: error.message, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY")); failedStages.push(`CROSS_PROVIDER_VERIFICATION:${claim.id}`); }
       if (verifierProfiles) {
-        const checked = await client.generate({ profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: sha256(citedUnits().map((unit) => unit.sha256)), promptVersion: PROMPT_VERSIONS.verification });
+        const checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification });
         let verifierProfile = checked.profile;
-        recordTransmission(run, "EVIDENCE_VERIFICATION", verifierProfile, transmittedPackets(run, verifierProfile.provider, claimPackets));
         let verification = verificationRecord(claim, verifierProfile, checked.value, "PRIMARY"); history.push(verification);
         if (shouldRescan(claim, verification, consolidated.contradictionGraph, sourceUnits)) {
           let extractorProfiles;
           try { extractorProfiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, claimPackets, { preferredProfileIds: [claim.extractor.profileId], excludeProviders: [verifierProfile.provider] }); }
           catch { extractorProfiles = []; }
           if (extractorProfiles.length) {
-            const rescanned = await client.generate({ profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()), schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: sha256(citedUnits().map((unit) => unit.sha256)), promptVersion: PROMPT_VERSIONS.rescan });
-            recordTransmission(run, "TARGETED_RESCAN", rescanned.profile, transmittedPackets(run, rescanned.profile.provider, claimPackets));
+            const rescanned = await generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, { profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()), schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.rescan });
             if (rescanned.value.claims[0]) {
               try {
                 const revised = createGovernanceClaim(rescanned.value.claims[0], { provider: rescanned.profile.provider, model: rescanned.profile.model, profileId: rescanned.profile.id, domain: claim.extractor.domain, rescanOf: originalClaim.id });
-                if (!validateClaimMappings(revised, knowledge).valid) throw new Error("Rescanned claim mapping failed deterministic validation");
+                if (!validateClaimMappings(revised, knowledge).valid || localInvalidVerification(revised, allUnits(claimPackets))) throw new Error("Rescanned claim mapping or exact evidence citation failed deterministic validation");
                 claim = revised; claimRecords.set(revised.id, revised);
               } catch { claim = originalClaim; }
             }
-            const recheckProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
-            const rechecked = await client.generate({ profile: recheckProfiles[0], fallbackProfiles: recheckProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: sha256(citedUnits().map((unit) => unit.sha256)), promptVersion: PROMPT_VERSIONS.verification });
+            const recheckPackets = citedPackets();
+            const recheckProfiles = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
+            const rechecked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, { profile: recheckProfiles[0], fallbackProfiles: recheckProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.verification });
             verifierProfile = rechecked.profile;
-            recordTransmission(run, "EVIDENCE_VERIFICATION_RECHECK", verifierProfile, transmittedPackets(run, verifierProfile.provider, claimPackets));
             verification = verificationRecord(claim, verifierProfile, rechecked.value, "TARGETED_RESCAN"); history.push(verification);
             if (!["SUPPORTED", "UNSUPPORTED"].includes(verification.status)) {
               try {
-                const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
-                const adjudicated = await client.generate({ profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, history, citedUnits()), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: sha256(citedUnits().map((unit) => unit.sha256)), promptVersion: PROMPT_VERSIONS.adjudication });
-                recordTransmission(run, "ADJUDICATION", adjudicated.profile, transmittedPackets(run, adjudicated.profile.provider, claimPackets));
+                const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
+                const adjudicated = await generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, history, citedUnits()), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.adjudication });
                 history.push(verificationRecord(claim, adjudicated.profile, adjudicated.value, "ADJUDICATION"));
               } catch (error) { rethrowFatal(error); failedStages.push(`ADJUDICATION:${claim.id}`); }
             }
@@ -985,9 +1017,8 @@ export async function executeCognitiveRun(run, options = {}) {
   let synthesisStepStatus;
   try {
     const profiles = profilesForPackets(policy, "SYNTHESIS", run, [], { requireAll: false });
-    const generated = await client.generate({ profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: synthesisPrompt({ solutionModel, lockedFindings, deterministic: provisional, actions: provisional.actions }), schemaName: "readiness_synthesis", schema: SYNTHESIS_SCHEMA, packetHash: provisional.packageHash, promptVersion: PROMPT_VERSIONS.synthesis });
-    synthesisProvider = generated.profile.provider;
-    recordTransmission(run, "CONTROLLED_SYNTHESIS", generated.profile, [], false);
+    const generated = await generateWithEvidence(client, run, "CONTROLLED_SYNTHESIS", [], { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: synthesisPrompt({ solutionModel, lockedFindings, deterministic: provisional, actions: provisional.actions }), schemaName: "readiness_synthesis", schema: SYNTHESIS_SCHEMA, packetHash: provisional.packageHash, promptVersion: PROMPT_VERSIONS.synthesis });
+    synthesisProvider = generated.profile;
     const sanitized = sanitizeSynthesis(generated.value, provisional, lockedFindings); synthesis = sanitized; integrityIncidents.push(...sanitized.integrityIncidents); stage(run, "CONTROLLED_SYNTHESIS", "COMPLETED"); synthesisStepStatus = "COMPLETED";
   } catch (error) { rethrowFatal(error); failedStages.push("CONTROLLED_SYNTHESIS"); stage(run, "CONTROLLED_SYNTHESIS", "FAILED", { error: error.message }); synthesisStepStatus = "FAILED"; }
   await finishOrchestrationStep(run, "CONTROLLED_SYNTHESIS", synthesisStepStatus, null, onCheckpoint);
@@ -1005,14 +1036,13 @@ export async function executeCognitiveRun(run, options = {}) {
         const existing = lockedFindings.find((item) => item.id === findingId); const claim = existing ? claimRecords.get(existing.claimId) : null;
         let replacement = null; let outcome = "UNLOCKED_NOT_VERIFIABLE"; let rationale = "The challenged finding could not be reopened because its claim record was unavailable.";
         if (existing && claim) {
-          const claimPackets = run.packets.filter((packet) => packet.sourceUnits.some((unit) => claim.sourceUnitIds.includes(unit.id)));
-          const citedUnits = claim.sourceUnitIds.map((id) => sourceUnits.find((unit) => unit.id === id)).filter(Boolean);
+          const claimPackets = selectPacketUnits(run.packets, claim.sourceUnitIds);
+          const citedUnits = allUnits(claimPackets);
           const previous = verificationRecords.filter((item) => item.claimId === claim.id);
           const challenge = { id: stableId("verification-challenge", { findingId, triggers: groundingTriggers }), claimId: claim.id, verifierProvider: checked.profile.provider, verifierModel: checked.profile.model, status: "CONFLICTING", rationale: groundingTriggers.filter((item) => item.affectedFindingIds.includes(findingId)).map((item) => item.rationale).join(" "), checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], attempt: "FACT_CHECK_GROUNDING_CHALLENGE" };
           try {
             const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
-            const rechecked = await client.generate({ profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: sha256(citedUnits.map((unit) => unit.sha256)), promptVersion: PROMPT_VERSIONS.adjudication });
-            recordTransmission(run, "FACT_CHECK_CLAIM_REANALYSIS", rechecked.profile, transmittedPackets(run, rechecked.profile.provider, claimPackets));
+            const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication });
             const record = verificationRecord(claim, rechecked.profile, rechecked.value, "FACT_CHECK_REANALYSIS"); verificationRecords.push(challenge, record);
             const adjudicated = createAdjudicatedClaim(claim, [...previous, challenge, record], sourceUnits, knowledge); adjudicatedClaims.push(adjudicated);
             const locked = lockAdjudicatedClaim(claim, adjudicated, sourceUnits); findingLockRecords.push(locked.lockRecord); replacement = locked.finding;

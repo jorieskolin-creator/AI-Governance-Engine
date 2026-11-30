@@ -19,10 +19,116 @@ import { PROMPT_SCHEMA_EVIDENCE_VERSION, validatePromptSchemaEvidence } from "..
 import { SEMANTIC_INTAKE_EVIDENCE_VERSION, validateSemanticIntakeEvidence } from "../src/intake/semantic-intake-evidence.js";
 import { createTabularEvidenceUnit, TABULAR_EVIDENCE_SUMMARY_VERSION, validateTabularEvidenceSummary } from "../src/intake/tabular-evidence.js";
 import { setAcquisitionGenAiStatus, validateAcquisitionDiagnostics } from "../src/intake/acquisition-diagnostics.js";
-import { classifyUploadPath, provisionalIngestionManifest } from "../public/upload-types.js";
+import {
+  classifyUploadPath, normalizeRepositoryPath, normalizeScopeExclusions, previewRepositoryFile, provisionalIngestionManifest,
+  readReviewedRepositoryFiles, REPOSITORY_SCOPE_VERSION, repositoryFileSelection, repositoryScopeMatcher
+} from "../public/upload-types.js";
 
 const rawMarker = "internal-project-orchid-customer-table";
 const modelPolicy = (env) => createModelPolicy(env);
+
+const reviewedScope = (inventory, exclusions = [], assessedRoot = null) => ({
+  version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot, exclusions, inventory
+});
+
+test("reviewed browser scope strips the root and never reads excluded or unavailable file bodies", async () => {
+  const file = (name, webkitRelativePath = "", size = 20) => ({ name, webkitRelativePath, size, type: "" });
+  const folder = [file("inventory.json", "Landing/test/demo-landing-zone/inventory.json"), file("demo-loader.js", "Landing/public/demo-loader.js"),
+    file("page.html", "Landing/public/page.html"), file("notes.unsupported", "Landing/notes.unsupported"), file("entry.js", "Landing/build/entry.js"),
+    file("inventory.json", "Landing/test/demo-landing-zone-backup/inventory.json"), file("large.js", "Landing/large.js", 16 * 1024 * 1024)];
+  const { assessedRoot, files } = repositoryFileSelection(folder, [file("private.md"), file("selected.md")]);
+  const rules = normalizeScopeExclusions([{ path: "test/demo-landing-zone/", reason: "Demo data" }, { path: "private.md", reason: "Separate review" }]);
+  const match = repositoryScopeMatcher(rules);
+  const entries = files.map(({ path, file }) => ({ path, file, preview: previewRepositoryFile(path, file.type, file.size, match) }));
+  const read = [];
+  const result = await readReviewedRepositoryFiles(entries, async (_, path, mimeType) => {
+    read.push(path);
+    return { path, mimeType, content: "Synthetic content" };
+  }, () => {});
+  assert.equal(assessedRoot, "Landing");
+  assert.deepEqual(read, ["public/demo-loader.js", "public/page.html", "build/entry.js", "test/demo-landing-zone-backup/inventory.json", "selected.md"]);
+  assert.equal(result.inventory.length, folder.length + 2);
+  const run = await createPreflight({ sources: result.sources, repositoryScope: reviewedScope(result.inventory, rules, assessedRoot) });
+  assert.deepEqual(run.registeredSources.map(({ path }) => path), read);
+  assert.equal(run.sourceIngestion.items.find(({ path }) => path === "large.js").reasonCode, "SOURCE_SIZE_LIMIT");
+  assert.equal(run.sourceIngestion.items.find(({ path }) => path === "private.md").disposition, "EXCLUDED_BY_SCOPE");
+  assert.throws(() => repositoryFileSelection([file("selected.md", "Landing/selected.md")], [file("selected.md")]), /duplicate path/i);
+  assert.throws(() => repositoryFileSelection([file("a", "A/a"), file("b", "B/b")], []), /one folder root/i);
+});
+
+test("reviewed acquisition excludes demo data before screening and discloses omitted production evidence", async () => {
+  const sources = [
+    { path: "README.md", mimeType: "text/markdown", content: "# Landing Service\n\nAccountable owner: Runtime team" },
+    { path: "test/demo-landing-zone/inventory.md", mimeType: "text/markdown", content: "# Demo Inventory\n\nSolution name: Inventory Sandbox\nAccountable owner: Sample team\nOperating environment: Production\nIntended purpose: Populate example inventory" },
+    { path: "public/demo-loader.js", mimeType: "application/javascript", content: 'export const loadDemo = () => fetch("/test/demo-landing-zone/inventory.json");' },
+    { path: "public/index.html", mimeType: "text/html", content: "<!doctype html><title>Landing Service</title><p>Review local inventory</p>" },
+    { path: "src/production-route.js", mimeType: "application/javascript", content: "export const route = '/production';" }
+  ];
+  const inventory = [...sources.map(({ path }) => ({ path })),
+    { path: "src/unsubmitted.js", disposition: "PARSED", reasonCode: "CLAIMED_PARSE" }, { path: "src/policy.unknownlang", disposition: "UNSUPPORTED_BINARY" }];
+  const exclusions = [{ path: "test/demo-landing-zone/", reason: "Synthetic inventory" }, { path: "src/production-route.js", reason: "Separate runtime review" }];
+  const options = { now: new Date("2026-08-05T08:00:00Z") };
+  const run = await createPreflight({ sources, repositoryScope: reviewedScope(inventory, exclusions, "Landing") }, options);
+  const manifest = run.sourceIngestion;
+  const byPath = new Map(manifest.items.map((item) => [item.path, item]));
+  assert.deepEqual(run.registeredSources.map(({ path }) => path), ["README.md", "public/demo-loader.js", "public/index.html"]);
+  assert.ok(run.localSourceUnits.some(({ path }) => path === "public/index.html"));
+  assert.equal(run.solutionProfile.fields.name.value, "Landing Service");
+  assert.equal(run.solutionProfile.fields.accountableOwner.value, "Runtime team");
+  assert.notEqual(run.solutionProfile.fields["operatingBoundary.environment"].value, "PRODUCTION");
+  assert.notEqual(run.solutionProfile.fields.intendedPurpose.value, "Populate example inventory");
+  assert.ok(run.localSourceUnits.every((unit) => !unit.path.startsWith("test/demo-landing-zone/") && !unit.content.includes("Sample team")));
+  assert.ok(publicPreflightView(run).citationIndex.every(({ path }) => !path.startsWith("test/demo-landing-zone/") && path !== "src/production-route.js"));
+  assert.equal(byPath.get("src/production-route.js").scopeRulePath, "src/production-route.js");
+  assert.equal(byPath.get("src/production-route.js").disposition, "EXCLUDED_BY_SCOPE");
+  assert.equal(byPath.get("src/production-route.js").riskClass, "REVIEW_REQUIRED");
+  assert.equal(byPath.get("src/production-route.js").sourceHash, undefined);
+  assert.equal(byPath.get("src/unsubmitted.js").reasonCode, "SOURCE_NOT_SUBMITTED");
+  assert.equal(byPath.get("src/policy.unknownlang").disposition, "UNSUPPORTED_SOURCE_LIKE");
+  assert.equal(byPath.get("README.md").sourceHash, sha256(sources[0].content));
+  assert.equal(manifest.coverageStatus, "INCOMPLETE_REVIEW_REQUIRED");
+  assert.equal(manifest.relevantExclusionCount, 4);
+  assert.equal(manifest.repositoryScope.exclusions[0].reason, "Separate runtime review");
+  const withoutExclusions = await createPreflight({ sources, repositoryScope: reviewedScope(sources.map(({ path }) => ({ path }))) }, options);
+  assert.equal(withoutExclusions.sourceIngestion.coverageStatus, "SUBMITTED_SCOPE_ONLY");
+  assert.equal(withoutExclusions.sourceIngestion.items.find(({ path }) => path === sources[1].path).limitedEvidenceRole, "REFERENCE_ONLY");
+  assert.equal(withoutExclusions.solutionProfile.fields.name.value, "Landing Service");
+  assert.equal(withoutExclusions.solutionProfile.fields.accountableOwner.value, "Runtime team");
+  assert.equal(withoutExclusions.solutionProfile.fields["operatingBoundary.environment"].status, "UNKNOWN");
+  assert.equal(withoutExclusions.solutionProfile.fields.intendedPurpose.status, "UNKNOWN");
+  const indexed = publicPreflightView(run).citationIndex;
+  for (const path of ["public/demo-loader.js", "public/index.html"]) {
+    const source = run.registeredSources.find((item) => item.path === path);
+    assert.ok(indexed.some((entry) => entry.sourceId === source.id && entry.sourceSha256 === source.sha256 && entry.evidenceRole === "IMPLEMENTATION"));
+  }
+  const reasonEdit = exclusions.map((rule) => ({ ...rule, reason: `${rule.reason} revised` }));
+  const revised = await createPreflight({ sources, repositoryScope: reviewedScope(inventory, reasonEdit, "Landing") }, options);
+  assert.notEqual(revised.id, run.id);
+  assert.notEqual(revised.sourceIngestion.manifestHash, manifest.manifestHash);
+  const tampered = structuredClone(manifest);
+  tampered.repositoryScope.exclusions[0].reason = "Changed after preflight";
+  assert.throws(() => validateSourceIngestionManifest(tampered), /integrity/i);
+});
+
+test("reviewed scope rejects ambiguous paths and legacy dispositions cannot hide ordinary source gaps", async () => {
+  const badPaths = ["/root/src.js", "C:/src.js", "src\\file.js", "src/../file.js", "./src.js", "src//file.js", "src/%2e%2e/file.js", "src/\u0000file.js", "src/\u202efile.js", "src/*.js"];
+  for (const path of badPaths) {
+    assert.throws(() => normalizeRepositoryPath(path), /repository-relative path/);
+    await assert.rejects(() => createPreflight({ sources: [], repositoryScope: reviewedScope([{ path }]) }), { statusCode: 422 });
+  }
+  assert.throws(() => normalizeRepositoryPath("src/"), /repository-relative path/);
+  assert.equal(normalizeRepositoryPath("src/", { allowDirectory: true }), "src/");
+  const source = { path: "README.md", mimeType: "text/markdown", content: "# Landing Service" };
+  for (const disposition of ["PARSED", "ACCEPTED", "KNOWN_IRRELEVANT", "UNSUPPORTED_BINARY"]) {
+    const run = await createPreflight({ sources: [source], sourceIngestion: { items: [{ path: "public/app.js", disposition }, { path: "src/missing.lang", disposition }] } });
+    assert.equal(run.sourceIngestion.coverageStatus, "INCOMPLETE_REVIEW_REQUIRED");
+    assert.equal(run.sourceIngestion.relevantExclusionCount, 2);
+  }
+  const scope = reviewedScope([{ path: "different.md" }]);
+  await assert.rejects(() => createPreflight({ sources: [source], repositoryScope: scope }), /every submitted source/i);
+  await assert.rejects(() => createPreflight({ sources: [source, source], repositoryScope: scope }), /source paths must be unique/i);
+  await assert.rejects(() => createPreflight({ sources: [], repositoryScope: { ...scope, reviewed: false } }), /explicit review/i);
+});
 
 test("synthetic regression inputs distinguish technical loss from genuine source silence", async () => {
   const fixture = (name) => readFile(new URL(`./fixtures/evidence-acquisition/${name}`, import.meta.url), "utf8");

@@ -148,7 +148,8 @@ export async function planDomainGapRetrieval(run, input, options = {}) {
     schemaName: "domain_gap_retrieval_plan",
     schema: DOMAIN_GAP_RETRIEVAL_SCHEMA,
     packetHash: contextHash,
-    promptVersion: PROMPT_VERSIONS.domainGapPlanning
+    promptVersion: PROMPT_VERSIONS.domainGapPlanning,
+    validateRoute: (profile) => invariant(input.providers.includes(profile.provider) && run.domainGapAnalysis?.analysisHash === input.domainGapAnalysisHash, "Domain gap planning route or consent is stale")
   });
 
   const returnedByDomain = new Map();
@@ -246,9 +247,10 @@ export function executeDomainGapReread(run, input, options = {}) {
   const dossierUnits = retainedUnits.filter((unit) => unit.path === "intended-use-dossier.json");
   const nonDossierUnits = retainedUnits.filter((unit) => unit.path !== "intended-use-dossier.json");
 
-  run.packets = packetize([...nonDossierUnits, ...refreshedExcerpts, ...dossierUnits], options.maxPacketChars);
+  const packets = packetize([...nonDossierUnits, ...refreshedExcerpts, ...dossierUnits], options.maxPacketChars);
+  const executionPacketManifest = createExecutionPacketManifest({ ...run, packets });
   const afterStagePackets = buildDomainStagePackets({
-    packets: run.packets,
+    packets,
     dlpFindings: run.dlpFindings,
     sourceIngestion: run.sourceIngestion
   });
@@ -258,9 +260,10 @@ export function executeDomainGapReread(run, input, options = {}) {
     registeredSources: run.registeredSources,
     dlpFindings: run.dlpFindings
   });
+  run.packets = packets;
   run.domainStagePackets = afterStagePackets;
   run.domainGapAnalysis = afterGapAnalysis;
-  run.executionPacketManifest = createExecutionPacketManifest(run);
+  run.executionPacketManifest = executionPacketManifest;
 
   const targetDomainIds = plan.suggestions.map((item) => item.domain);
   const recoveredDomainIds = [];

@@ -1,6 +1,7 @@
 import { ASSURANCE_STATES, classifyArtifact, DOMAINS, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 import { sanitizePromptExcerpt } from "./prompt-schema-evidence.js";
+import { deniesProviderClaims, EVIDENCE_ROLES, hasValidEvidenceQualification, localDeclarationText, qualificationForRole } from "./evidence-qualification.js";
 
 export const DOMAIN_EVIDENCE_STAGE_PACKET_VERSION = "domain-evidence-stage-packet-1.0.0";
 export const DOMAIN_GOVERNANCE_EXCERPT_VERSION = "domain-governance-excerpt-1.0.0";
@@ -483,7 +484,7 @@ export function scoreTextForDomains(text, domainSearchOverrides = {}) {
 }
 
 export function bindDerivedUnitToDomains(unit) {
-  if (!unit || unit.path === "intended-use-dossier.json") return null;
+  if (!unit || unit.path === "intended-use-dossier.json" || deniesProviderClaims(unit)) return null;
   let parsed;
   try { parsed = JSON.parse(unit.content); }
   catch { return null; }
@@ -627,8 +628,16 @@ export function eligibleLocalUnitsForDomainExcerpts(localSourceUnits = [], regis
   return localSourceUnits.filter((unit) => {
     if (!unit || unit.path === "intended-use-dossier.json" || unit.media) return false;
     if (unit.ocr && unit.ocr.qualificationState !== "QUALIFIED") return false;
-    if (["CSV", "XLSX", "CODE"].includes(unit.format)) return false;
+    if (["CSV", "XLSX", "CODE"].includes(unit.format) || /\.(?:json|xml)$/i.test(unit.path ?? "")) return false;
     const owner = sourceById.get(unit.sourceId);
+    const role = unit.evidenceRole ?? owner?.evidenceRole;
+    if (role != null) {
+      if (unit.evidenceRole && !hasValidEvidenceQualification(unit)) return false;
+      if (owner?.evidenceRole && (owner.evidenceRole !== role || !hasValidEvidenceQualification(owner))) return false;
+      if (![EVIDENCE_ROLES.SOLUTION_DECLARATION, EVIDENCE_ROLES.EXECUTED_TEST_RECORD, EVIDENCE_ROLES.OPERATIONAL_RECORD, EVIDENCE_ROLES.HUMAN_GOVERNANCE_RECORD].includes(role)) return false;
+      if (owner?.acquisitionLane === "MEDIA_LOCAL_OCR_ANALYSIS") return false;
+      return Boolean(localDeclarationText(unit).trim());
+    }
     const artifact = owner?.artifactClass ?? classifyArtifact(unit.path);
     if (["PRODUCTION_CODE", "CONFIGURATION", "FIXTURE_OR_EXAMPLE", "DEPENDENCY_OR_GENERATED"].includes(artifact)) return false;
     if (owner?.acquisitionLane === "CODE_CONFIGURATION_LOCAL_ANALYSIS" || owner?.acquisitionLane === "TABULAR_LOCAL_ANALYSIS" || owner?.acquisitionLane === "MEDIA_LOCAL_OCR_ANALYSIS") return false;
@@ -643,9 +652,10 @@ export function createDomainGovernanceExcerptUnits(localSourceUnits = [], regist
   const scoredCandidates = [];
 
   for (const localUnit of candidates) {
-    const domainScores = scoreTextForDomains(localUnit.content, domainSearchOverrides);
+    const content = localDeclarationText(localUnit);
+    const domainScores = scoreTextForDomains(content, domainSearchOverrides);
     if (!domainScores.size) continue;
-    const { sanitizedExcerpt, redactionTypes } = sanitizePromptExcerpt(localUnit.content, MAX_EXCERPT_CHARS);
+    const { sanitizedExcerpt, redactionTypes } = sanitizePromptExcerpt(content, MAX_EXCERPT_CHARS);
     if (!sanitizedExcerpt) continue;
     const domainBindings = [...domainScores.values()].sort((a, b) => a.domain.localeCompare(b.domain));
     const maxScore = Math.max(...domainBindings.map((item) => item.score));
@@ -657,7 +667,10 @@ export function createDomainGovernanceExcerptUnits(localSourceUnits = [], regist
   return scoredCandidates.slice(0, MAX_EXCERPT_UNITS_PER_RUN).map(({ localUnit, domainBindings, sanitizedExcerpt, redactionTypes }) => {
     const owner = sourceById.get(localUnit.sourceId);
     const sourceHash = owner?.sha256 ?? localUnit.sha256;
-    const assuranceCeiling = ASSURANCE_STATES.includes(localUnit.assuranceCeiling) && localUnit.assuranceCeiling !== "FORMALLY_APPROVED"
+    const role = localUnit.evidenceRole ?? owner?.evidenceRole;
+    const roleQualification = role ? qualificationForRole(role) : null;
+    const maximum = roleQualification?.assuranceCeiling ?? "HUMAN_VALIDATED";
+    const assuranceCeiling = ASSURANCE_STATES.includes(localUnit.assuranceCeiling) && ASSURANCE_STATES.indexOf(localUnit.assuranceCeiling) <= ASSURANCE_STATES.indexOf(maximum)
       ? localUnit.assuranceCeiling
       : "DECLARED";
     const summary = validateDomainGovernanceExcerpt({
@@ -679,6 +692,7 @@ export function createDomainGovernanceExcerptUnits(localSourceUnits = [], regist
       mimeType: "application/json",
       evidenceKind: "DOMAIN_GOVERNANCE_EXCERPT",
       evidenceClass: "DERIVED_OBSERVATION",
+      ...(roleQualification ? { evidenceRole: role, evidenceSubject: roleQualification.evidenceSubject } : {}),
       assuranceCeiling,
       locator: summary.locator,
       sha256: sha256(rendered),
@@ -698,7 +712,7 @@ export function createDomainGovernanceExcerptUnits(localSourceUnits = [], regist
 
 export function buildDomainStagePackets({ packets = [], dlpFindings = [], sourceIngestion = null } = {}) {
   const allUnits = packets.flatMap((packet) => packet.sourceUnits ?? []);
-  const nonDossierUnits = allUnits.filter((unit) => unit.path !== "intended-use-dossier.json");
+  const nonDossierUnits = allUnits.filter((unit) => unit.path !== "intended-use-dossier.json" && !deniesProviderClaims(unit));
   const bindingsByUnit = new Map();
   for (const unit of nonDossierUnits) {
     const bound = bindDerivedUnitToDomains(unit);

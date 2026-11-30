@@ -5,8 +5,8 @@ import { parseAndScreenSources } from "./source-intake.js";
 import { validateDossier } from "../contracts.js";
 import { discoverSolutionProfile, flattenDossier } from "../core/solution-profile.js";
 import { activeIntakeAnswers, INTAKE_QUESTIONNAIRE } from "../knowledge/intake-questionnaire.js";
-import { buildSourceIngestionManifest } from "../core/source-ingestion.js";
-import { createApprovedIntakeSnapshot } from "../intake/contracts.js";
+import { buildSourceIngestionManifest, prepareRepositoryScope } from "../core/source-ingestion.js";
+import { createApprovedIntakeSnapshot, validateApprovedIntakeSnapshot } from "../intake/contracts.js";
 import { createAcquiredFactPackage } from "../intake/acquired-facts.js";
 import { createAcquisitionDiagnostics } from "../intake/acquisition-diagnostics.js";
 import { createIntakeCandidatePackage, validateIntakeCandidatePackage } from "../intake/candidate-contract.js";
@@ -14,14 +14,18 @@ import { createIntakeGapAnalysis } from "../intake/gap-analysis.js";
 import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits } from "../intake/domain-stage-packets.js";
 import { approvedDocumentation, discoverDeclaredTopics, splitDocumentationInput } from "../intake/documentation-input.js";
 import { preferredDocumentationDraft } from "../../public/documentation-handoff.js";
+import { permitsLocalDeclaration, permitsLocalIntake } from "../intake/evidence-qualification.js";
+import { evidencePacketHash, qualificationHash, validatePacketEvidence } from "./evidence-egress.js";
 
 const DEFAULT_PACKET_CHARS = 18_000;
 
 export function createExecutionPacketManifest(run) {
+  validatePacketEvidence(run);
   const payload = {
     snapshotHash: run.approvedIntake.snapshotHash,
     acquisitionManifestHash: run.sourceIngestion.manifestHash,
-    packets: (run.packets ?? []).map((packet) => ({ id: packet.id, hash: packet.hash }))
+    qualificationHash: qualificationHash(run.packets),
+    packets: run.packets.map((packet) => ({ id: packet.id, hash: packet.hash }))
   };
   return { ...payload, manifestHash: sha256(payload) };
 }
@@ -32,6 +36,7 @@ export function validateExecutionPacketManifest(run) {
   const payload = {
     snapshotHash: manifest.snapshotHash,
     acquisitionManifestHash: manifest.acquisitionManifestHash,
+    qualificationHash: manifest.qualificationHash,
     packets: manifest.packets
   };
   if (sha256(payload) !== manifest.manifestHash) throw Object.assign(new Error("Execution packet manifest failed its integrity check"), { statusCode: 409 });
@@ -39,6 +44,11 @@ export function validateExecutionPacketManifest(run) {
   if (manifest.acquisitionManifestHash !== run.sourceIngestion?.manifestHash) throw Object.assign(new Error("Execution packets are not bound to the current acquisition manifest"), { statusCode: 409 });
   const current = (run.packets ?? []).map((packet) => ({ id: packet.id, hash: packet.hash }));
   if (sha256(manifest.packets) !== sha256(current)) throw Object.assign(new Error("Execution packets no longer match the confirmed packet manifest"), { statusCode: 409 });
+  if (!manifest.qualificationHash) throw Object.assign(new Error("Execution packet qualification is unbound; re-upload evidence and confirm Intake again"), { statusCode: 409 });
+  if (manifest.qualificationHash !== qualificationHash(run.packets)) throw Object.assign(new Error("Execution packet qualification no longer matches the confirmed manifest"), { statusCode: 409 });
+  validateApprovedIntakeSnapshot(run.approvedIntake, { acquisitionManifestHash: run.sourceIngestion.manifestHash });
+  if (sha256(run.dossier) !== sha256(run.approvedIntake.effectiveDossier)) throw Object.assign(new Error("Provider context no longer matches the approved Intake"), { statusCode: 409 });
+  validatePacketEvidence(run);
   return manifest;
 }
 
@@ -48,7 +58,7 @@ export function packetize(sourceUnits, maxChars = DEFAULT_PACKET_CHARS) {
   let size = 0;
   const flush = () => {
     if (!units.length) return;
-    const packetHash = sha256(units.map(({ id, sha256: hash }) => ({ id, hash })));
+    const packetHash = evidencePacketHash(units);
     packets.push({ id: stableId("packet", packetHash), hash: packetHash, sourceUnits: units, transmissionState: "PENDING_APPROVAL" });
     units = []; size = 0;
   };
@@ -59,6 +69,14 @@ export function packetize(sourceUnits, maxChars = DEFAULT_PACKET_CHARS) {
   }
   flush();
   return packets;
+}
+
+function citationIndex(run) {
+  const sourceHashes = new Map(run.registeredSources.map((source) => [source.id, source.sha256]));
+  return run.packets.flatMap((packet) => packet.sourceUnits.map((unit) => ({
+    sourceUnitId: unit.id, sourceId: unit.sourceId, sourceSha256: sourceHashes.get(unit.sourceId),
+    path: unit.path, locator: unit.locator, sha256: unit.sha256, evidenceRole: unit.evidenceRole
+  })));
 }
 
 export function publicPreflightView(run) {
@@ -99,34 +117,40 @@ export function publicPreflightView(run) {
     domainRetrievalPlan: run.domainRetrievalPlan ?? null,
     domainLocalReread: run.domainLocalReread ?? null,
     executionPacketManifest: run.executionPacketManifest ?? null,
-    citationIndex: run.packets.flatMap((packet) => packet.sourceUnits.map((unit) => ({ sourceUnitId: unit.id, path: unit.path, locator: unit.locator, sha256: unit.sha256 })))
+    citationIndex: citationIndex(run)
   };
 }
 
 export async function createPreflight(input, options = {}) {
-  const validated = validatePreflightInput(input, { dossierOptional: true, allowEmptySources: input?.documentationHandoff !== undefined });
+  const { sources, scope } = prepareRepositoryScope(input);
+  const validated = validatePreflightInput({ ...input, sources }, { dossierOptional: true, allowEmptySources: Boolean(scope) || input.documentationHandoff !== undefined });
   validated.dossier = screenSensitiveValue(validated.dossier);
   const { evidenceSources, handoffPaths, handoff } = await splitDocumentationInput(validated.sources, input.documentationHandoff);
-  const screened = await parseAndScreenSources(evidenceSources, { continueOnError: true, ...options.sourceIntake, allowEmpty: Boolean(handoff) });
+  const screened = await parseAndScreenSources(evidenceSources, { continueOnError: true, ...options.sourceIntake, allowEmpty: Boolean(handoff || scope) });
   const submitted = handoffPaths.size && Array.isArray(input.sourceIngestion?.items)
     ? { ...input.sourceIngestion, items: input.sourceIngestion.items.filter((item) => !handoffPaths.has(String(item.path).replaceAll("\\", "/").replace(/^\.\//, ""))) }
     : input.sourceIngestion;
   const now = options.now ?? new Date();
   const ttlMs = options.ttlMs ?? 60 * 60 * 1000;
+  const sourceIngestion = buildSourceIngestionManifest({
+    submitted, parsedSources: screened.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), failedSources: screened.failedSources,
+    scope, scopedSources: validated.sources, handoffPaths, declarationHandoffHash: handoff?.payloadHash ?? null
+  });
   const run = {
-    id: stableId("run", { dossier: validated.dossier, manifest: screened.registeredSources, handoffHash: handoff?.payloadHash ?? null, createdAt: now.toISOString() }),
+    id: stableId("run", { dossier: validated.dossier, manifest: screened.registeredSources, handoffHash: handoff?.payloadHash ?? null, createdAt: now.toISOString(), ...(scope ? { acquisitionManifestHash: sourceIngestion.manifestHash } : {}) }),
     schemaVersion: "2.6.0", status: "AWAITING_INTAKE_CONFIRMATION", stage: "DETERMINISTIC_DISCOVERY_COMPLETED",
     createdAt: now.toISOString(), expiresAt: new Date(now.getTime() + ttlMs).toISOString(), dossier: validated.dossier,
     registeredSources: screened.registeredSources, dlpFindings: screened.dlpFindings,
     documentationHandoff: handoff,
-    sourceIngestion: buildSourceIngestionManifest({ submitted, parsedSources: screened.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), failedSources: screened.failedSources }),
+    sourceIngestion,
     localSourceUnits: screened.localSourceUnits,
     packets: packetize(screened.sourceUnits, options.maxPacketChars), trace: [], result: null, error: null
   };
-  const qualifiedUnits = screened.localSourceUnits.filter((item) => item.path !== "intended-use-dossier.json" && (!item.ocr || item.ocr.qualificationState === "QUALIFIED"));
+  validatePacketEvidence(run);
+  const qualifiedUnits = screened.localSourceUnits.filter((item) => item.path !== "intended-use-dossier.json" && permitsLocalIntake(item));
   run.solutionProfile = discoverSolutionProfile(qualifiedUnits, validated.dossier);
   run.initialSolutionProfile = run.solutionProfile;
-  run.declaredTopicDraft = discoverDeclaredTopics(qualifiedUnits);
+  run.declaredTopicDraft = discoverDeclaredTopics(qualifiedUnits.filter(permitsLocalDeclaration));
   run.intakeCandidates = createIntakeCandidatePackage(run.solutionProfile, run.localSourceUnits, run.dlpFindings);
   run.acquiredFacts = createAcquiredFactPackage(run.intakeCandidates);
   run.acquisitionDiagnostics = createAcquisitionDiagnostics({
@@ -140,10 +164,10 @@ export async function createPreflight(input, options = {}) {
     candidatePackage: run.intakeCandidates,
     acquisitionDiagnostics: run.acquisitionDiagnostics,
     sourceIngestion: run.sourceIngestion,
-    localSourceUnits: run.localSourceUnits,
+    localSourceUnits: qualifiedUnits,
     providerUnits: run.packets.flatMap((packet) => packet.sourceUnits)
   });
-  run.trace.push({ stage: "PREFLIGHT", status: "COMPLETED", at: now.toISOString(), outputHash: sha256({ manifest: run.registeredSources, dlp: run.dlpFindings, packets: run.packets.map((item) => item.hash) }) });
+  run.trace.push({ stage: "PREFLIGHT", status: "COMPLETED", at: now.toISOString(), outputHash: sha256({ manifest: run.registeredSources, ...(scope ? { acquisitionManifestHash: sourceIngestion.manifestHash } : {}), dlp: run.dlpFindings, packets: run.packets.map((item) => item.hash) }) });
   return run;
 }
 
@@ -163,7 +187,7 @@ export function publicDiscoveryView(run) {
     retrievalPlan: run.retrievalPlan ?? null,
     localReread: run.localReread ?? null,
     discoveryRecheck: run.discoveryRecheck ?? null,
-    citationIndex: run.packets.flatMap((packet) => packet.sourceUnits.map((unit) => ({ sourceUnitId: unit.id, path: unit.path, locator: unit.locator, sha256: unit.sha256 })))
+    citationIndex: citationIndex(run)
   };
 }
 
@@ -276,15 +300,18 @@ export async function confirmPreflightDossier(run, input, options = {}) {
   const dossierSource = await parseAndScreenSources([{
     path: "intended-use-dossier.json", mimeType: "application/json", format: "TEXT", encoding: "utf8",
     content: JSON.stringify(effectiveDossier), metadata: { kind: "DECLARATION" }
-  }]);
+  }], { approvedIntake: true });
   const domainExcerptUnits = createDomainGovernanceExcerptUnits(sourceUnits, run.registeredSources);
+  const registeredSources = [...run.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), ...dossierSource.registeredSources];
+  const packets = packetize([...transmissionUnits, ...domainExcerptUnits, ...dossierSource.sourceUnits], options.maxPacketChars);
+  const executionPacketManifest = createExecutionPacketManifest({ ...run, approvedIntake, registeredSources, packets });
   run.solutionProfile = solutionProfile;
   run.dossier = structuredClone(effectiveDossier);
   run.approvedIntake = approvedIntake;
-  run.registeredSources = [...run.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), ...dossierSource.registeredSources];
+  run.registeredSources = registeredSources;
   run.dlpFindings = [...run.dlpFindings.filter((item) => !oldDossierUnitIds.has(item.sourceUnitId)), ...dossierSource.dlpFindings];
   run.localSourceUnits = [...sourceUnits, ...dossierSource.localSourceUnits];
-  run.packets = packetize([...transmissionUnits, ...domainExcerptUnits, ...dossierSource.sourceUnits], options.maxPacketChars);
+  run.packets = packets;
   run.domainStagePackets = buildDomainStagePackets({
     packets: run.packets,
     dlpFindings: run.dlpFindings,
@@ -298,7 +325,7 @@ export async function confirmPreflightDossier(run, input, options = {}) {
   });
   run.domainRetrievalPlan = null;
   run.domainLocalReread = null;
-  run.executionPacketManifest = createExecutionPacketManifest(run);
+  run.executionPacketManifest = executionPacketManifest;
   run.status = "AWAITING_TRANSMISSION_APPROVAL";
   run.stage = "INTAKE_CONFIRMED";
   run.trace.push({ stage: "INTAKE_CONFIRMATION", status: "COMPLETED", at: confirmationTime, outputHash: run.approvedIntake.snapshotHash });

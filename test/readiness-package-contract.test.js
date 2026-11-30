@@ -10,6 +10,7 @@ import { readFile } from "node:fs/promises";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 import { publicJsonValue } from "../public/content-policy.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 function compilePublishedSchema(schema) {
   const ajv = new Ajv2020({ allErrors: true, strict: true });
@@ -80,6 +81,24 @@ test("the published package schema closes nested ledgers and authority invariant
   const v1Shape = { ...v2Provisional, schemaVersion: "1.4.0" };
   delete v1Shape.cognitive;
   assert.equal(validateV1Like(v1Shape), true, JSON.stringify(validateV1Like.errors, null, 2));
+});
+
+test("reviewed source scope validates against both published source-ingestion schemas", async () => {
+  const run = await createPreflight({
+    sources: [{ path: "README.md", mimeType: "text/markdown", content: "# Landing Service" }],
+    repositoryScope: {
+      version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot: "Landing",
+      inventory: [{ path: "README.md" }, { path: "public/deployment.js" }],
+      exclusions: [{ path: "public/deployment.js", reason: "Separate deployment review" }]
+    }
+  });
+  for (const version of ["1.4.0", "2.6.0"]) {
+    const validate = compilePublishedSchema(readinessPackageJsonSchema(version).properties.sourceIngestion);
+    assert.equal(validate(run.sourceIngestion), true, JSON.stringify(validate.errors, null, 2));
+  }
+  assert.deepEqual(run.sourceIngestion.repositoryScope.exclusions, [{ path: "public/deployment.js", reason: "Separate deployment review" }]);
+  assert.equal(run.sourceIngestion.items.find(({ path }) => path === "public/deployment.js").scopeRulePath, "public/deployment.js");
+  assert.equal(run.sourceIngestion.coverageStatus, "INCOMPLETE_REVIEW_REQUIRED");
 });
 
 test("the published evidence contracts allow only privacy-safe ledger fields", async () => {

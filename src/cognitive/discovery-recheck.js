@@ -3,12 +3,13 @@ import { ModelBudget, StructuredModelClient } from "./provider-client.js";
 import { acquisitionAssistancePolicy } from "./model-policy.js";
 import { discoveryRecheckPrompt, packetHash, PROMPT_VERSIONS } from "./prompts.js";
 import { activeIntakeQuestionIds } from "../knowledge/intake-questionnaire.js";
-import { sha256, stableId } from "../core/hash.js";
+import { stableId } from "../core/hash.js";
 import { INTAKE_FIELD_REGISTRY, intakeField } from "../intake/field-registry.js";
 import { handoffControlDrafts } from "../../public/documentation-handoff.js";
 import { COGNITIVE_PROVIDERS } from "./provider-adapters.js";
 import { setAcquisitionGenAiStatus } from "../intake/acquisition-diagnostics.js";
 import { semanticIntakeUnitSupportsField } from "../intake/semantic-intake-evidence.js";
+import { evidencePacketHash, qualificationHash, validatePacketEvidence, validateProviderEvidence } from "./evidence-egress.js";
 
 const MAX_RECHECK_CHARS = 60_000;
 
@@ -57,6 +58,8 @@ export async function recheckDiscovery(run, input, options = {}) {
   setAcquisitionGenAiStatus(run, "REQUESTED");
   run.stage = "INTAKE_AI_VERIFICATION_IN_PROGRESS";
   run.trace.push({ stage: "INTAKE_AI_VERIFICATION", status: "RUNNING", at: new Date().toISOString() });
+  validatePacketEvidence(run);
+  const reviewedQualificationHash = qualificationHash(run.packets);
   const approval = validateExecutionApproval(input, run);
   const providers = commonApprovedProviders(approval);
   if (!providers.length) throw new Error("One provider must be explicitly approved for every discovery packet");
@@ -67,7 +70,7 @@ export async function recheckDiscovery(run, input, options = {}) {
     if (options.acquiredFactUnit && selected.length) selected[0] = { ...selected[0], sourceUnits: [...selected[0].sourceUnits, options.acquiredFactUnit] };
     return selected;
   };
-  let packets = packetsFor(profiles[0].provider);
+  const packets = packetsFor(profiles[0].provider);
   if (!packets.length) throw new Error("No approved evidence packet is available for discovery recheck");
   const activeQuestionIds = activeIntakeQuestionIds(run.solutionProfile.assessmentIntakeFacts);
   const gapByField = new Map(run.intakeGapAnalysis.fields.map((field) => [field.fieldId, field]));
@@ -90,9 +93,31 @@ export async function recheckDiscovery(run, input, options = {}) {
     return run.discoveryRecheck;
   }
   const client = options.client ?? new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 4, maxTokens: 120_000, maxMs: 360_000 }) });
-  const generated = await client.generate({ profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: discoveryRecheckPrompt(targetFields, packets), schemaName: "discovery_recheck", schema: DISCOVERY_RECHECK_SCHEMA, packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.discoveryRecheck });
+  const recordTransmission = (profile) => {
+    run.transmissionManifest ??= [];
+    const transmittedUnits = packets.flatMap((packet) => packet.sourceUnits);
+    run.transmissionManifest.push({
+      id: stableId("transmission", { stage: "DISCOVERY_RECHECK", provider: profile.provider, packets: packets.map((packet) => packet.id), sequence: run.transmissionManifest.length }),
+      stage: "DISCOVERY_RECHECK", provider: profile.provider, configuredModel: profile.model,
+      packetIds: packets.map((packet) => packet.id), packetHash: packetHash(packets),
+      packetHashes: packets.map((packet) => evidencePacketHash(packet.sourceUnits)), approvedPacketHashes: packets.map((packet) => packet.hash),
+      sourceUnitIds: transmittedUnits.map((unit) => unit.id), containsRawEvidence: false,
+      selection: { reasonCode: "INTAKE_RELEVANCE_AND_CONTEXT_LIMIT", omittedUnitCount: run.packets.flatMap((packet) => packet.sourceUnits).length
+        - transmittedUnits.filter((unit) => unit.evidenceKind !== "ACQUIRED_FACT_SELECTION").length },
+      derivationContracts: [...new Set(transmittedUnits.map((unit) => unit.derivation.contractVersion))],
+      approvedAt: approval.approvedAt, transmittedAt: new Date().toISOString()
+    });
+  };
+  const generated = await client.generate({
+    profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: discoveryRecheckPrompt(targetFields, packets),
+    schemaName: "discovery_recheck", schema: DISCOVERY_RECHECK_SCHEMA, packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.discoveryRecheck,
+    validateRoute: (route) => {
+      if (qualificationHash(run.packets) !== reviewedQualificationHash) throw new Error("Reviewed Intake evidence changed before transmission");
+      validateProviderEvidence(run, packets, route.provider, { approval, acquiredFactUnit: options.acquiredFactUnit });
+    },
+    onTransmission: recordTransmission
+  });
   const profile = generated.profile;
-  packets = packetsFor(profile.provider);
   const units = new Map(packets.flatMap((packet) => packet.sourceUnits).map((unit) => [unit.id, unit]));
   const targets = new Set(targetFields.map((item) => item.field));
   const targetByField = new Map(targetFields.map((item) => [item.field, item]));
@@ -136,22 +161,6 @@ export async function recheckDiscovery(run, input, options = {}) {
       ? { ...item, limitations: ["AI verification is advisory, requires user confirmation and cannot change the deterministic Intake draft."] }
       : { ...item, status: "REJECTED_UNSUPPORTED", recommendation: "PROVIDE_INFORMATION", value: "", sourceUnitIds: [], evidenceQuotes: [], rationale: "The returned item was not eligible for Intake preparation.", limitations: ["The model output failed citation or recommendation validation and was rejected."] };
   }).map((candidate) => ({ id: stableId("intake-proposal", candidate), ...candidate }));
-  run.transmissionManifest ??= [];
-  const transmittedUnits = packets.flatMap((packet) => packet.sourceUnits);
-  run.transmissionManifest.push({
-    id: stableId("transmission", { stage: "DISCOVERY_RECHECK", provider: profile.provider, packets: packets.map((packet) => packet.id), sequence: run.transmissionManifest.length }),
-    stage: "DISCOVERY_RECHECK",
-    provider: profile.provider,
-    configuredModel: profile.model,
-    packetIds: packets.map((packet) => packet.id),
-    packetHash: packetHash(packets),
-    packetHashes: packets.map((packet) => sha256(packet.sourceUnits.map((unit) => ({ id: unit.id, sha256: unit.sha256 })))),
-    sourceUnitIds: transmittedUnits.map((unit) => unit.id),
-    containsRawEvidence: transmittedUnits.some((unit) => unit.derivation?.rawContentIncluded === true),
-    derivationContracts: [...new Set(transmittedUnits.map((unit) => unit.derivation?.contractVersion).filter(Boolean))],
-    approvedAt: approval.approvedAt,
-    transmittedAt: new Date().toISOString()
-  });
   run.discoveryRecheck = { status: "COMPLETED", provider: profile.provider, configuredModel: profile.model, targetFields: targetFields.map((item) => item.field), candidates, trace: generated.trace };
   setAcquisitionGenAiStatus(run, "COMPLETED");
   run.stage = "INTAKE_AI_VERIFICATION_COMPLETED";

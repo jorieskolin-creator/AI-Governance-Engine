@@ -1,7 +1,7 @@
 import { HUMAN_AUTHORITIES, READINESS_OUTCOMES, invariant } from "./contracts.js";
 import { sha256 } from "./core/hash.js";
-import { EVIDENCE_ACQUISITION_VERSION, INGESTION_DISPOSITIONS } from "./core/source-ingestion.js";
-import { SOURCE_INGESTION_VERSION } from "../public/upload-types.js";
+import { EVIDENCE_ACQUISITION_VERSION, INGESTION_DISPOSITIONS, LIMITED_SOURCE_ROLES } from "./core/source-ingestion.js";
+import { REPOSITORY_SCOPE_VERSION, SOURCE_INGESTION_VERSION } from "../public/upload-types.js";
 import { COGNITIVE_CONTRACT_VERSION, COVERAGE_STATES, PUBLICATION_STATES } from "./cognitive/contracts.js";
 
 export const READINESS_PACKAGE_VERSIONS = Object.freeze(["1.4.0", "2.6.0"]);
@@ -45,7 +45,8 @@ const SOURCE_INGESTION_ITEM_SCHEMA = Object.freeze({
     path: { type: "string" }, size: { type: ["number", "null"], minimum: 0 }, mimeType: { type: "string" }, format: { type: ["string", "null"] },
     artifactClass: { type: "string" }, disposition: { type: "string", enum: INGESTION_DISPOSITIONS }, reasonCode: { type: "string" }, riskClass: { type: "string" },
     acquisitionLane: { type: "string" }, rawContentPolicy: { type: "string" }, egressPolicy: { type: "string" },
-    derivedUnitIds: STRING_ARRAY_SCHEMA, analyzerVersion: { type: ["string", "null"] }
+    derivedUnitIds: STRING_ARRAY_SCHEMA, analyzerVersion: { type: ["string", "null"] },
+    sourceHash: SHA256_SCHEMA, scopeRulePath: { type: "string" }, limitedEvidenceRole: { enum: LIMITED_SOURCE_ROLES }
   }
 });
 
@@ -59,7 +60,19 @@ const SOURCE_INGESTION_SCHEMA = Object.freeze({
     excludedCount: { type: "integer", minimum: 0 }, failedCount: { type: "integer", minimum: 0 }, unsafeCount: { type: "integer", minimum: 0 },
     laneCounts: { type: "object", additionalProperties: { type: "integer", minimum: 0 } }, coverageStatus: { type: "string" }, relevantExclusionCount: { type: "integer", minimum: 0 },
     items: { type: "array", items: SOURCE_INGESTION_ITEM_SCHEMA }, humanCoverageAcceptance: { type: ["object", "null"] },
-    manifestHash: SHA256_SCHEMA
+    manifestHash: SHA256_SCHEMA,
+    repositoryScope: {
+      type: "object", additionalProperties: false,
+      required: ["version", "reviewed", "assessedRoot", "exclusions", "declarationHandoffHash"],
+      properties: {
+        version: { const: REPOSITORY_SCOPE_VERSION }, reviewed: { const: true }, assessedRoot: { type: ["string", "null"] },
+        exclusions: { type: "array", items: {
+          type: "object", additionalProperties: false, required: ["path", "reason"],
+          properties: { path: { type: "string", minLength: 1, maxLength: 1024 }, reason: { type: "string", minLength: 1, maxLength: 240 } }
+        } },
+        declarationHandoffHash: { anyOf: [SHA256_SCHEMA, { type: "null" }] }
+      }
+    }
   }
 });
 
@@ -108,6 +121,7 @@ const CITATION_SCHEMA = Object.freeze({
   required: ["sourceUnitId", "path", "locator", "sha256"],
   properties: {
     sourceUnitId: { type: "string", minLength: 1 },
+    sourceId: { type: "string", minLength: 1 },
     path: { type: "string" },
     locator: { type: ["string", "null"] },
     sha256: SHA256_SCHEMA

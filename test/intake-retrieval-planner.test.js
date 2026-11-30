@@ -27,7 +27,7 @@ test("the WORKHORSE planner receives only safe metrics and returns suggestion-on
   const run = await createPreflight({ sources: [{
     path: "private/project-orchid-architecture.html",
     mimeType: "text/html",
-    content: `<h1>System overview</h1><p>${privateMarker} uses monitoring, incident handling, human oversight and an operating boundary.</p>`
+    content: `<h1>Architecture of ${privateMarker}</h1><p>This system uses monitoring, incident handling, human oversight and an operating boundary.</p>`
   }] });
   const before = {
     candidateHash: run.intakeCandidates.packageHash,

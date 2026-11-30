@@ -1,5 +1,6 @@
 import { DOMAINS, LIFECYCLE_STAGES, STATE_WEIGHT, lifecycleApplies } from "../contracts.js";
 import { sha256, stableId } from "../core/hash.js";
+import { EVIDENCE_ROLES, deniesProviderClaims } from "../intake/evidence-qualification.js";
 
 const STATE_RANK = Object.fromEntries(Object.keys(STATE_WEIGHT).map((state, index) => [state, index]));
 const DECISION_ELIGIBLE = new Set(["SUPPORTED", "PARTIAL"]);
@@ -40,7 +41,7 @@ export function evidenceLinksForClaim(claim, sourceUnits) {
   return array(claim.evidenceQuotes).map((entry) => {
     const unit = unitMap.get(entry.sourceUnitId);
     const quote = normalizeText(entry.quote);
-    const exists = Boolean(unit && !unit.media && normalizeText(unit.content).includes(quote));
+    const exists = Boolean(unit && !unit.media && !deniesProviderClaims(unit) && quote && normalizeText(unit.content).includes(quote));
     return {
       id: stableId("evidence-link", { claimId: claim.id, sourceUnitId: entry.sourceUnitId, locator: unit?.locator, quote }),
       sourceUnitId: entry.sourceUnitId,
@@ -65,7 +66,9 @@ export function normalizeSolutionCandidates(dossier, generated, sourceUnits) {
   const candidateFacts = suppliedFacts.slice(0, 50).map((fact) => {
     const sourceUnitIds = unique(array(fact.sourceUnitIds).filter((id) => unitMap.has(id)));
     const evidenceLinks = evidenceLinksForClaim({ id: stableId("solution-fact-draft", fact), evidenceQuotes: fact.evidenceQuotes }, sourceUnits);
-    const citationsValid = sourceUnitIds.length === array(fact.sourceUnitIds).length && evidenceLinks.length > 0 && evidenceLinks.every((item) => item.locallyVerified && sourceUnitIds.includes(item.sourceUnitId));
+    const citationsValid = sourceUnitIds.length === array(fact.sourceUnitIds).length && evidenceLinks.length > 0
+      && evidenceLinks.every((item) => item.locallyVerified && sourceUnitIds.includes(item.sourceUnitId))
+      && sourceUnitIds.every((id) => evidenceLinks.some((link) => link.sourceUnitId === id));
     const dossierOnly = sourceUnitIds.length > 0 && sourceUnitIds.every((id) => unitMap.get(id)?.path === "intended-use-dossier.json");
     const factClass = dossierOnly ? "DECLARED" : citationsValid ? "OBSERVED" : "INFERRED";
     if (!citationsValid) invalidCitations.push(fact.statement);
@@ -77,7 +80,7 @@ export function normalizeSolutionCandidates(dossier, generated, sourceUnits) {
       sourceUnitIds,
       evidenceLinks,
       localIntegrity: citationsValid ? "PASSED" : "FAILED",
-      status: dossierOnly ? "DECLARED" : citationsValid ? "CANDIDATE" : "UNRESOLVED"
+      status: !citationsValid ? "UNRESOLVED" : dossierOnly ? "DECLARED" : "CANDIDATE"
     };
     return { id: stableId("solution-fact", value), ...value };
   });
@@ -273,7 +276,8 @@ export function createAdjudicatedClaim(claim, verifications, sourceUnits, knowle
   const evidenceLinks = evidenceLinksForClaim(claim, sourceUnits);
   const sourceIds = new Set(claim.sourceUnitIds);
   const verifierIdsValid = finalVerification && array(finalVerification.checkedSourceUnitIds).every((id) => sourceIds.has(id));
-  const evidenceValid = evidenceLinks.length > 0 && evidenceLinks.every((item) => item.locallyVerified);
+  const evidenceValid = evidenceLinks.length > 0 && evidenceLinks.every((item) => item.locallyVerified)
+    && claim.sourceUnitIds.every((id) => evidenceLinks.some((link) => link.sourceUnitId === id));
   const integrityPassed = mapping.valid && verifierIdsValid && evidenceValid;
   const status = integrityPassed ? finalVerification.status : "UNSUPPORTED";
   const value = {
@@ -300,6 +304,9 @@ export function lockAdjudicatedClaim(claim, adjudicated, sourceUnits) {
   if (claim.claimType === "ABSENCE_TEST" && !validAbsenceTest(claim.absenceTest)) lockIssues.push("ABSENCE_TEST_CONTRACT_INCOMPLETE");
   const unitMap = new Map(sourceUnits.map((unit) => [unit.id, unit]));
   const units = claim.sourceUnitIds.map((id) => unitMap.get(id)).filter(Boolean);
+  if (units.length !== claim.sourceUnitIds.length || units.some(deniesProviderClaims)) lockIssues.push("CLAIM_EVIDENCE_ROLE_OR_SCOPE_INVALID");
+  if (claim.claimType === "ABSENCE_TEST" && units.some((unit) => unit.evidenceRole != null)
+      && !units.some((unit) => recordsAbsenceTest(unit, claim.absenceTest))) lockIssues.push("ABSENCE_TEST_REQUIRES_SCOPED_EXECUTION_EVIDENCE");
   const proposedState = lowerState(claim.proposedAssuranceState ?? "UNKNOWN", adjudicated.acceptedAssuranceState ?? "UNKNOWN");
   const acceptedState = capState(proposedState, units);
   const lockRecord = {
@@ -347,6 +354,12 @@ function capState(proposed, units) {
 
 function lowerState(left, right) {
   return (STATE_RANK[left] ?? 0) <= (STATE_RANK[right] ?? 0) ? left : right;
+}
+
+function recordsAbsenceTest(unit, test) {
+  if (!test || unit.evidenceRole !== EVIDENCE_ROLES.EXECUTED_TEST_RECORD || unit.evidenceKind !== "DOMAIN_GOVERNANCE_EXCERPT") return false;
+  const text = normalizeText(JSON.parse(unit.content).sanitizedExcerpt).toLowerCase();
+  return [test.scope, test.method, test.executedAt, test.systemVersion, test.result].every((value) => value && text.includes(normalizeText(value).toLowerCase()));
 }
 
 export function validAbsenceTest(test) {

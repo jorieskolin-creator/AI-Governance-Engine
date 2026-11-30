@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import PDFDocument from "pdfkit";
 import { createPreflight } from "../src/cognitive/preflight.js";
+import { parseAndScreenSources } from "../src/cognitive/source-intake.js";
+import { createDomainGovernanceExcerptUnits } from "../src/intake/domain-stage-packets.js";
+import { deniesProviderClaims, EVIDENCE_ROLES, hasValidEvidenceQualification } from "../src/intake/evidence-qualification.js";
 import { discoverSolutionProfile } from "../src/core/solution-profile.js";
 import { INTAKE_FIELD_REGISTRY } from "../src/intake/field-registry.js";
 import { INTAKE_SEARCH_REGISTRY, htmlArchitectureTitleName, intakeSearchField } from "../src/intake/search-registry.js";
@@ -29,6 +32,77 @@ test("the versioned deterministic search registry covers every canonical Intake 
   assert.ok(intakeSearchField("intendedPurpose").labels.includes("intended use"));
   assert.ok(intakeSearchField("accountableOwner").labels.includes("owner"));
   assert.match(INTAKE_SEARCH_REGISTRY.conflictPolicy, /never silently resolves a conflict/i);
+});
+
+const markdownSource = (path, content) => ({ path, format: "TEXT", mimeType: "text/markdown", content });
+const jsonSource = (path, body, metadata) => ({ path, format: "TEXT", mimeType: "application/json", content: JSON.stringify(body), metadata });
+
+test("qualification preserves independent declarations but keeps reference values local and out of Intake", async () => {
+  const declaration = "# Meridian Workspace\n\nAccountable owner: Platform Team\nOperating environment: Sandbox";
+  const screened = await parseAndScreenSources([
+    markdownSource("README.md", `${declaration}\n## Demo configuration\nOwner: Sample Team\nEnvironment: Production`),
+    markdownSource("docs/architecture.md", "Accountable owner: Risk Team"),
+    markdownSource("docs/architecture.md", "Accountable owner: Risk Team"),
+    markdownSource("docs/ownership.md", "Accountable owner: Risk Team"),
+    markdownSource("docs/guides/README.md", "# Integration Guide\n## Name\nAuxiliary project\nEnvironment: Production"),
+    markdownSource("test/demo-landing-zone/inventory.md", "Solution name: Demo Service\nOwner: Demo Team\nEnvironment: Production"),
+    markdownSource("docs/ownership-example.md", "Accountable owner: Sample Team"),
+    markdownSource("docs/report.md", "<!-- @generated -->\nSolution name: Generated Service\nEnvironment: Production"),
+    jsonSource("packages/worker/package.json", { name: "auxiliary-worker" }),
+    { path: "public/demo-loader.js", format: "CODE", mimeType: "application/javascript", content: "export const rateLimit = true;" },
+    { path: "public/demo.html", format: "HTML", mimeType: "text/html", content: "<title>Demo UI</title><main>Interactive workspace</main>" }
+  ]);
+  const byPath = new Map(screened.registeredSources.map((source) => [source.path, source]));
+  for (const path of ["test/demo-landing-zone/inventory.md", "docs/ownership-example.md", "docs/report.md"]) {
+    const source = byPath.get(path);
+    assert.equal(source.evidenceRole, EVIDENCE_ROLES.REFERENCE_ONLY);
+    assert.equal(source.egressPolicy, "NO_PROVIDER_EGRESS");
+    assert.deepEqual(source.derivedUnitIds, []);
+    assert.ok(screened.localSourceUnits.some((unit) => unit.sourceId === source.id));
+    assert.ok(!screened.sourceUnits.some((unit) => unit.sourceId === source.id));
+  }
+  for (const path of ["public/demo-loader.js", "public/demo.html"]) {
+    assert.equal(byPath.get(path).evidenceRole, EVIDENCE_ROLES.IMPLEMENTATION);
+    assert.ok(screened.sourceUnits.some((unit) => unit.sourceId === byPath.get(path).id && !deniesProviderClaims(unit)));
+  }
+  const profile = discoverSolutionProfile(screened.localSourceUnits);
+  assert.equal(profile.fields.name.value, "Meridian Workspace");
+  assert.equal(profile.fields["operatingBoundary.environment"].value, "ISOLATED_SANDBOX");
+  assert.equal(profile.fields.accountableOwner.status, "CONFLICTING");
+  const observations = Object.fromEntries(profile.fields.accountableOwner.candidates.map(({ value, sourceUnitIds }) => [value, sourceUnitIds.length]));
+  assert.deepEqual(observations, { "Platform Team": 1, "Risk Team": 2 });
+  assert.equal(profile.fields.accountableOwner.sourceUnitIds.length, 3);
+  assert.equal(screened.registeredSources.filter((source) => source.path === "docs/architecture.md").length, 1);
+  assert.doesNotMatch(JSON.stringify(createDomainGovernanceExcerptUnits(screened.localSourceUnits, screened.registeredSources)), /Sample Team|Environment: Production|Auxiliary project/);
+});
+
+test("only scoped record artifacts can exceed static assurance, regardless of supplied metadata", async () => {
+  const labels = { kind: "TEST", executionStatus: "PASSED", scope: "Authorization" };
+  const screened = await parseAndScreenSources([
+    { path: "src/auth.js", format: "CODE", mimeType: "application/javascript", content: "export const authorize = () => false;", metadata: { kind: "OPERATIONAL_LOG", artifactClass: "DOCUMENTATION" } },
+    { path: "test/auth.test.js", format: "TEXT", mimeType: "text/plain", content: "export const test = () => false;", metadata: labels },
+    jsonSource("test-results/auth.json", { executionStatus: "PASSED", scope: "Authorization for the staging API", failures: 0 }),
+    jsonSource("test-results/failed.json", { executionStatus: "PASSED", scope: "Authorization", failures: 1 }, labels),
+    markdownSource("ops/monitoring-log.md", "Scope: Staging API\nObservation window: 2026-01-01 to 2026-01-10\nObservation: Incident monitoring found elevated latency."),
+    markdownSource("ops/runtime-log.md", "Operational monitoring is planned."),
+    jsonSource("intended-use-dossier.json", { name: "Submitted bypass" }, { kind: "DECLARATION" })
+  ]);
+  const expected = [
+    [EVIDENCE_ROLES.IMPLEMENTATION, "IMPLEMENTED"], [EVIDENCE_ROLES.TEST_IMPLEMENTATION, "IMPLEMENTED"],
+    [EVIDENCE_ROLES.EXECUTED_TEST_RECORD, "TESTED"], [EVIDENCE_ROLES.CONTEXT_ONLY, "DECLARED"],
+    [EVIDENCE_ROLES.OPERATIONAL_RECORD, "OPERATIONALLY_OBSERVED"], [EVIDENCE_ROLES.CONTEXT_ONLY, "DECLARED"],
+    [EVIDENCE_ROLES.REFERENCE_ONLY, "UNKNOWN"]
+  ];
+  assert.deepEqual(screened.registeredSources.map((source) => [source.evidenceRole, source.assuranceCeiling]), expected);
+  assert.ok([...screened.registeredSources, ...screened.localSourceUnits, ...screened.sourceUnits].every(hasValidEvidenceQualification));
+  assert.ok(screened.sourceUnits.filter((unit) => deniesProviderClaims(unit)).length >= 3);
+  assert.equal(screened.registeredSources.at(-1).derivedUnitIds.length, 0);
+  const excerpts = createDomainGovernanceExcerptUnits(screened.localSourceUnits, screened.registeredSources);
+  assert.ok(excerpts.some((unit) => unit.evidenceRole === EVIDENCE_ROLES.OPERATIONAL_RECORD));
+  assert.ok(excerpts.every((unit) => unit.evidenceRole !== EVIDENCE_ROLES.TEST_IMPLEMENTATION && !deniesProviderClaims(unit)));
+  const approved = await parseAndScreenSources([jsonSource("intended-use-dossier.json", { name: "Confirmed Workspace" })], { approvedIntake: true });
+  assert.equal(approved.sourceUnits[0].evidenceRole, EVIDENCE_ROLES.SOLUTION_DECLARATION);
+  assert.equal(approved.sourceUnits[0].derivation.rawContentIncluded, false);
 });
 
 function purposePdf() {

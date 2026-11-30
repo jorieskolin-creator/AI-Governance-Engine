@@ -1,13 +1,7 @@
 import { classifyArtifact, HUMAN_AUTHORITIES, productionAccessOnExperimentStage } from "../contracts.js";
 import { sha256, stableId } from "./hash.js";
 import { activeIntakeAnswers, INTAKE_QUESTIONNAIRE } from "../knowledge/intake-questionnaire.js";
-
-const SECRET_PATTERNS = [
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
-  /\b(?:sk|rk|pk)_(?:live|test)_[a-z0-9]{16,}\b/i,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /(?:api[_-]?key|secret|password|token)\s*[:=]\s*["'][^"'\s]{12,}["']/i
-];
+import { isCredentialFinding, redactText } from "./privacy.js";
 
 const SIGNAL_PATTERNS = [
   { signal: "threat-model", path: /threat[-_ ]?model/i, text: /threat model|trust boundar|abuse case/i, controls: ["CTRL-D1", "CTRL-D3"], domains: ["D"] },
@@ -51,21 +45,6 @@ function excerpt(content, matchIndex) {
   return content.slice(start, end).replace(/\s+/g, " ").trim();
 }
 
-function redactSecrets(content) {
-  let redacted = content;
-  for (const pattern of SECRET_PATTERNS) redacted = redacted.replace(pattern, "[REDACTED_SECRET]");
-  return redacted;
-}
-
-function fixtureSecret(path, content, match) {
-  const artifact = classifyArtifact(path);
-  const value = match?.[0] ?? "";
-  const start = Math.max(0, (match?.index ?? 0) - 100);
-  const context = content.slice(start, (match?.index ?? 0) + value.length + 140);
-  const knownPlaceholder = /AKIA1234567890ABCDEF|(?:sk|rk|pk)_(?:live|test)_[a-z0-9_-]*(?:dummy|example|placeholder|fake)/i.test(value);
-  return ["TEST", "FIXTURE_OR_EXAMPLE"].includes(artifact) && (knownPlaceholder || /fixture|example|dummy|fake|placeholder|should never be uploaded|test/i.test(context));
-}
-
 function assuranceForKind(kind, metadata = {}) {
   const validHuman = metadata.humanActorId && metadata.humanActorId !== "ENGINE" && HUMAN_AUTHORITIES.includes(metadata.authority);
   // FORMALLY_APPROVED is reserved for a future connector that verifies human identity,
@@ -95,7 +74,7 @@ export function buildSourceRegistry(sources, now = new Date()) {
 
   for (const source of sources) {
     const sourceHash = sha256(source.content);
-    const safeContent = redactSecrets(source.content);
+    const { text: safeContent, findings: screeningFindings } = redactText(source.content);
     const sourceId = `src-${sourceHash.slice(0, 16)}`;
     const stale = isStale(source.metadata, now);
     const sourceArtifactClass = classifyArtifact(source.path, source.metadata);
@@ -114,23 +93,21 @@ export function buildSourceRegistry(sources, now = new Date()) {
       });
     }
 
-    for (const pattern of SECRET_PATTERNS) {
-      const match = pattern.exec(source.content);
-      if (!match) continue;
-      const syntheticFixture = fixtureSecret(source.path, source.content, match);
+    const credentialFindings = screeningFindings.filter(isCredentialFinding);
+    if (credentialFindings.length) {
+      const hasShape = credentialFindings.some(({ type }) => type !== "ASSIGNED_SECRET");
+      const hasAssignment = credentialFindings.some(({ type }) => type === "ASSIGNED_SECRET");
+      const excerpt = hasAssignment
+        ? `${hasShape ? "Credential-shaped pattern and generic sensitive assignment" : "Generic sensitive assignment"} detected and redacted; credential status unverified.`
+        : "Potential secret material detected; value redacted.";
       const artifact = {
         id: stableId("evd", { sourceId, signal: "hardcoded-secret" }), sourceId, path: source.path, kind: "SCAN_RESULT", sha256: sourceHash,
-        excerpt: "Potential secret material detected; value redacted.", signal: "hardcoded-secret", domainIds: ["D"],
-        controlIds: ["CTRL-D1"], antiPatternIds: syntheticFixture ? [] : ["AP-D1"], assuranceState: "TESTED",
-        polarity: syntheticFixture ? "CANDIDATE_RISK" : "RISK", eligibleForAssurance: false,
-        evidenceClass: syntheticFixture ? "TEST_FIXTURE_INDICATOR" : "AUTOMATED_INDICATOR",
-        stale: false, capturedAt: now.toISOString(), metadata: { scanner: "built-in-secret-scan", artifactClass: sourceArtifactClass, syntheticFixture }
+        excerpt, signal: "hardcoded-secret", domainIds: ["D"], controlIds: ["CTRL-D1"], antiPatternIds: ["AP-D1"],
+        assuranceState: "DECLARED", polarity: "RISK", eligibleForAssurance: false, evidenceClass: "AUTOMATED_INDICATOR",
+        stale: false, capturedAt: now.toISOString(), metadata: { scanner: "built-in-secret-scan", artifactClass: sourceArtifactClass }
       };
       evidence.push(artifact);
-      findings.push(syntheticFixture
-        ? { code: "SECRET_TEST_FIXTURE", severity: "INFO", evidenceId: artifact.id, message: `Synthetic secret fixture detected in ${source.path}`, actionable: false }
-        : { code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: artifact.id, message: `Potential secret candidate detected in ${source.path}`, actionable: true });
-      break;
+      findings.push({ code: "SECRET_CANDIDATE", severity: "CRITICAL", evidenceId: artifact.id, message: `Potential secret candidate detected in ${source.path}`, actionable: true });
     }
 
     for (const signal of SIGNAL_PATTERNS) {
@@ -177,7 +154,8 @@ export function registeredSourceMetadataEvidence(registeredSources = [], now = n
   const items = [];
   const capturedAt = now.toISOString();
   for (const source of registeredSources) {
-    if (!source || source.path === "intended-use-dossier.json") continue;
+    if (!source || source.path === "intended-use-dossier.json" || source.evidenceRole) continue;
+    // The qualified cognitive path must not manufacture assurance from upload metadata.
     const metadata = source.metadata ?? {};
     const kind = inferredKindForRegisteredSource(source);
     const assuranceState = assuranceForKind(kind, metadata);

@@ -132,6 +132,32 @@ export function serializeProviderRequest(profile, prompt, schemaName, schema, me
   };
 }
 
+// Usage can accompany refusals, incomplete output or unsuccessful HTTP responses.
+export function readProviderUsage(provider, body) {
+  const protocol = providerAdapter(provider).protocol;
+  const raw = protocol === "GENERATE_CONTENT" ? body.usageMetadata : body.usage;
+  if (!raw || typeof raw !== "object") return null;
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  let inputTokens; let outputTokens; let totalTokens;
+  if (protocol === "GENERATE_CONTENT") {
+    inputTokens = count(raw.promptTokenCount);
+    const candidates = count(raw.candidatesTokenCount); const thoughts = count(raw.thoughtsTokenCount);
+    outputTokens = candidates === null && thoughts === null ? null : (candidates ?? 0) + (thoughts ?? 0);
+    totalTokens = count(raw.totalTokenCount);
+  } else if (protocol === "MESSAGES") {
+    const input = count(raw.input_tokens);
+    inputTokens = input === null ? null : input + (count(raw.cache_creation_input_tokens) ?? 0) + (count(raw.cache_read_input_tokens) ?? 0);
+    outputTokens = count(raw.output_tokens);
+    totalTokens = null;
+  } else {
+    inputTokens = count(protocol === "RESPONSES" ? raw.input_tokens : raw.prompt_tokens);
+    outputTokens = count(protocol === "RESPONSES" ? raw.output_tokens : raw.completion_tokens);
+    totalTokens = count(raw.total_tokens);
+  }
+  if (totalTokens === null && inputTokens !== null && outputTokens !== null) totalTokens = count(inputTokens + outputTokens);
+  return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
+}
+
 function responsesOutput(provider, body) {
   if (body.status === "incomplete") throw new Error(`${provider} returned incomplete structured output`);
   const content = (body.output ?? []).flatMap((item) => item.content ?? []);
@@ -142,11 +168,7 @@ function responsesOutput(provider, body) {
   return {
     text,
     responseModel: body.model,
-    usage: {
-      inputTokens: body.usage?.input_tokens ?? 0,
-      outputTokens: body.usage?.output_tokens ?? 0,
-      totalTokens: body.usage?.total_tokens ?? 0
-    }
+    usage: readProviderUsage(provider, body)
   };
 }
 
@@ -157,11 +179,7 @@ function chatCompletionsOutput(provider, body) {
   return {
     text: choice?.message?.content ?? "",
     responseModel: body.model,
-    usage: {
-      inputTokens: body.usage?.prompt_tokens ?? 0,
-      outputTokens: body.usage?.completion_tokens ?? 0,
-      totalTokens: body.usage?.total_tokens ?? 0
-    }
+    usage: readProviderUsage(provider, body)
   };
 }
 
@@ -172,13 +190,10 @@ function generateContentOutput(provider, body) {
     throw Object.assign(new Error(`${provider} refused the structured assessment request`), { refusal: true });
   }
   if (stopReason !== "STOP") throw new Error(`${provider} returned incomplete structured output`);
-  const usage = body.usageMetadata;
-  const inputTokens = usage?.promptTokenCount ?? 0;
-  const outputTokens = (usage?.candidatesTokenCount ?? 0) + (usage?.thoughtsTokenCount ?? 0);
   return {
     text: (candidate.content?.parts ?? []).filter((item) => !item.thought && typeof item.text === "string").map((item) => item.text).join(""),
     responseModel: typeof body.modelVersion === "string" ? body.modelVersion.replace(/^models\//, "") : null,
-    usage: { inputTokens, outputTokens, totalTokens: usage?.totalTokenCount ?? inputTokens + outputTokens }
+    usage: readProviderUsage(provider, body)
   };
 }
 
@@ -188,11 +203,9 @@ export function normalizeProviderResponse(provider, body) {
   if (adapter.protocol === "MESSAGES") {
     if (body.stop_reason === "refusal") throw Object.assign(new Error(`${provider} refused the structured assessment request`), { refusal: true });
     if (body.stop_reason !== "end_turn") throw new Error(`${provider} returned incomplete structured output`);
-    const inputTokens = (body.usage?.input_tokens ?? 0) + (body.usage?.cache_creation_input_tokens ?? 0) + (body.usage?.cache_read_input_tokens ?? 0);
-    const outputTokens = body.usage?.output_tokens ?? 0;
     return {
       text: (body.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join(""), responseModel: body.model,
-      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
+      usage: readProviderUsage(provider, body)
     };
   }
   return adapter.protocol === "RESPONSES" ? responsesOutput(provider, body) : chatCompletionsOutput(provider, body);

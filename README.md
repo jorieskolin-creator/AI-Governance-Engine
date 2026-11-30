@@ -150,6 +150,41 @@ See [docs/knowledge-base.md](docs/knowledge-base.md) for the runtime manifest an
 
 These limitations are development boundaries, not evidence that the corresponding production controls exist. See [SECURITY.md](SECURITY.md) and [docs/deployment.md](docs/deployment.md) for additional security and deployment context.
 
+## Model routes and request accounting
+
+Read the stage settings and preset slot tables together to determine the two configured routes for a stage. These are requested settings, not guarantees about provider behavior. `/api/v2/models` shows the effective configured provider/model pairs, including overrides. Credential availability, packet authorization and provider independence can make a configured route ineligible.
+
+| Stage (including related requests) | Slot | Requested effort | Output ceiling |
+| --- | --- | --- | ---: |
+| Routing (including domain gap planning) | Workhorse | low | 4,000 |
+| Intake retrieval planning | Workhorse | low | 8,000 |
+| Domain assessment and targeted rescan | Workhorse | high | 20,000 |
+| Solution understanding and Intake proposals | Reasoner | high | 16,000 |
+| Adjudication | Reasoner | high | 8,000 |
+| Synthesis | Reasoner | high | 16,000 |
+| Claim and solution-fact verification | Quality Checker | high | 6,000 |
+| Narrative fact check | Quality Checker | high | 8,000 |
+
+| Preset / slot | Primary | Fallback |
+| --- | --- | --- |
+| `LEGACY` / Workhorse | Moonshot `kimi-k3` | OpenAI `gpt-5.6` |
+| `LEGACY` / Reasoner | Moonshot `kimi-k3` | xAI `grok-4.6` |
+| `LEGACY` / Quality Checker | OpenAI `gpt-5.6` | xAI `grok-4.6` |
+| `OPENAI_ANTHROPIC_GOOGLE` / Workhorse | Anthropic `claude-sonnet-5-5` | Google `gemini-4-neon` |
+| `OPENAI_ANTHROPIC_GOOGLE` / Reasoner | OpenAI `gpt-6.2-sol` | Anthropic `claude-sonnet-5-5` |
+| `OPENAI_ANTHROPIC_GOOGLE` / Quality Checker | Google `gemini-4-neon` | OpenAI `gpt-6.1-terra` |
+
+| Adapter | Effort on the wire | Structured output request |
+| --- | --- | --- |
+| OpenAI and xAI Responses | `reasoning.effort` | Strict JSON Schema response format |
+| Moonshot Chat Completions | `reasoning_effort` | Strict JSON Schema response format |
+| Anthropic Messages | Adaptive thinking with `output_config.effort` | JSON Schema translated for the adapter; full local validation still applies |
+| Google GenerateContent | Uppercase `thinkingLevel`; thoughts not requested in response | `responseJsonSchema`; full local validation still applies |
+
+All routes are text-only. The Engine leaves temperature unset: the provider determines the default where the model supports it. Provider context and input-window limits are not inferred from output caps or verified by the offline tests. The provider attempt timeout is 120 seconds. Invalid structured output can receive one repair on a route; only eligible failures can move to an authorized fallback. Cancellation, lease loss and Engine budget exhaustion do not switch routes.
+
+The transport measures the exact UTF-8 JSON body of each attempt. It reserves a local input-token estimate based on those bytes plus the configured output ceiling, including other in-flight requests. The estimate is not a model tokenizer or a provider limit. Reported usage counts even on failed responses; if total usage is unavailable, the Engine retains the reservation as an estimated charge rather than counting zero. Trace records include counter and size metadata and stable failure categories, not raw response errors or evidence.
+
 ## Model evaluation
 
 Live benchmarking is opt-in because it sends approved packets to configured providers and incurs cost:

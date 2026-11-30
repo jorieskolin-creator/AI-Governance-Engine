@@ -6,6 +6,8 @@ const FAILURE_RULES = Object.freeze([
   { code: "COGNITIVE_BUDGET_EXHAUSTED", retryDisposition: "REQUIRES_NEW_BUDGET", test: (error) => /budget/i.test(String(error?.message ?? "")) },
   { code: "PROVIDER_REFUSAL", retryDisposition: "DO_NOT_RETRY", test: (error) => Boolean(error?.refusal) || /refused/i.test(String(error?.message ?? "")) },
   { code: "PROVIDER_RATE_LIMITED", retryDisposition: "RETRY_AFTER_PROVIDER_DELAY", test: (error) => error?.statusCode === 429 },
+  { code: "PROVIDER_INVALID_REQUEST", retryDisposition: "REQUIRES_ROUTE_REVIEW", test: (error) => [400, 422].includes(error?.statusCode) },
+  { code: "PROVIDER_OUTPUT_INCOMPLETE", retryDisposition: "REQUIRES_ROUTE_REVIEW", test: (error) => /returned incomplete structured output/i.test(String(error?.message ?? "")) },
   { code: "PROVIDER_REQUEST_FAILED", retryDisposition: "RETRY_WITH_NEW_REQUEST", test: (error) => /Provider request failed|HTTP \d+/i.test(String(error?.message ?? "")) },
   { code: "STRUCTURED_OUTPUT_INVALID", retryDisposition: "SCHEMA_REPAIR_ONCE", test: (error) => /malformed structured output/i.test(String(error?.message ?? "")) || String(error?.message ?? "").startsWith("$") },
   { code: "INDEPENDENT_VERIFICATION_INCOMPLETE", retryDisposition: "REQUIRES_ROUTE_REVIEW", test: (error) => /independent|verification|adjudication/i.test(String(error?.message ?? "")) }

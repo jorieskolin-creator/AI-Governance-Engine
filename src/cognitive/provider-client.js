@@ -1,7 +1,7 @@
 import { sha256, stableStringify } from "../core/hash.js";
 import { redactText, screenSensitiveValue } from "../core/privacy.js";
 import { classifyCognitiveFailure } from "./failure-policy.js";
-import { assertStrictSchema, normalizeProviderResponse, providerHeaders, serializeProviderRequest } from "./provider-adapters.js";
+import { assertStrictSchema, normalizeProviderResponse, providerHeaders, readProviderUsage, serializeProviderRequest } from "./provider-adapters.js";
 
 function parseJson(value, label) {
   try { return JSON.parse(value); }
@@ -30,27 +30,51 @@ function validateSchema(value, schema, path = "$") {
 
 export const assertOpenAiStrictSchema = assertStrictSchema;
 
-async function requestJson(url, init, timeoutMs, signal) {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const response = await fetch(url, { ...init, signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw Object.assign(new Error(`Provider request failed with HTTP ${response.status}`), { statusCode: response.status });
-  }
-  return body;
+export const PROVIDER_TIMEOUT_MS = 120_000;
+const SCHEMA_REPAIR = "\n\nSCHEMA_REPAIR: The previous response was malformed or violated the schema. Return one complete JSON value that exactly matches the supplied schema.";
+
+export function renderProviderAttempt({ profile, prompt, schemaName, schema, preserveEvidence = false, repair = false }) {
+  // Source units are checked by the route validator and must not be rewritten here.
+  const screenedPrompt = preserveEvidence
+    ? prompt.split(/(^SOURCE_PACKET\n[\s\S]*?\nEND_SOURCE_PACKET$)/m).map((part, index) => index % 2 ? part : redactText(part).text).join("")
+    : redactText(prompt).text;
+  const attemptPrompt = repair ? `${screenedPrompt}${SCHEMA_REPAIR}` : screenedPrompt;
+  const request = serializeProviderRequest(profile, attemptPrompt, schemaName, schema);
+  const body = JSON.stringify(request.body);
+  const serializedBytes = Buffer.byteLength(body, "utf8");
+  // An offline planning heuristic, not a tokenizer or a provider context-window claim.
+  const estimatedInputTokens = Math.ceil(serializedBytes / 3) + 64;
+  const reservedOutputTokens = profile.maxOutputTokens ?? 0;
+  return { prompt: attemptPrompt, url: request.url, body, size: { serializedBytes, estimatedInputTokens, reservedOutputTokens } };
 }
 
-function providerRequest(profile, credential, prompt, schemaName, schema, signal) {
+async function providerRequest(profile, credential, request, signal) {
   if (!credential) throw new Error(`The server credential required for ${profile.provider} is unavailable`);
-  const request = serializeProviderRequest(profile, prompt, schemaName, schema);
-  return requestJson(request.url, {
-    method: "POST",
-    headers: providerHeaders(profile.provider, credential),
-    body: JSON.stringify(request.body)
-  }, 120_000, signal).then((body) => {
-    const normalized = normalizeProviderResponse(profile.provider, body);
-    return { ...normalized, value: parseJson(normalized.text, profile.provider) };
+  const timeoutSignal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const response = await fetch(request.url, {
+    method: "POST", headers: providerHeaders(profile.provider, credential), body: request.body,
+    signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
   });
+  const body = await response.json().catch((error) => {
+    if (!(error instanceof SyntaxError)) throw error;
+    return {};
+  }) ?? {};
+  const usage = readProviderUsage(profile.provider, body);
+  if (!response.ok) throw Object.assign(new Error(`Provider request failed with HTTP ${response.status}`), { statusCode: response.status, usage });
+  let normalized;
+  try {
+    normalized = normalizeProviderResponse(profile.provider, body);
+    return { ...normalized, value: parseJson(normalized.text, profile.provider) };
+  } catch (error) {
+    throw Object.assign(error, { usage, responseModel: normalized?.responseModel });
+  }
+}
+
+function normalizedUsage(usage) {
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const inputTokens = count(usage?.inputTokens); const outputTokens = count(usage?.outputTokens);
+  const totalTokens = count(usage?.totalTokens) ?? (inputTokens !== null && outputTokens !== null ? count(inputTokens + outputTokens) : null);
+  return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
 }
 
 export class ModelBudget {
@@ -61,52 +85,74 @@ export class ModelBudget {
     this.startedAt = Date.now();
     this.calls = 0;
     this.tokens = 0;
+    this.inFlightTokens = 0;
+    this.reportedTokens = 0;
+    this.estimatedTokensCharged = 0;
+    this.unknownUsageAttempts = 0;
     this.callsByStage = new Map();
     this.tokensByStage = new Map();
+    this.inFlightTokensByStage = new Map();
     this.startedAtByStage = new Map();
     this.maxCallsByStage = options.maxCallsByStage ?? { ROUTING: 4, RETRIEVAL_PLANNING: 4, SOLUTION_UNDERSTANDING: 4, DOMAIN_ASSESSMENT: 48, VERIFICATION: 160, ADJUDICATION: 32, SYNTHESIS: 4, FACT_CHECK: 4 };
     this.maxTokensByStage = options.maxTokensByStage ?? { ROUTING: 40000, RETRIEVAL_PLANNING: 60000, SOLUTION_UNDERSTANDING: 100000, DOMAIN_ASSESSMENT: 700000, VERIFICATION: 500000, ADJUDICATION: 200000, SYNTHESIS: 150000, FACT_CHECK: 100000 };
     this.maxMsByStage = options.maxMsByStage ?? { ROUTING: 120000, RETRIEVAL_PLANNING: 240000, SOLUTION_UNDERSTANDING: 480000, DOMAIN_ASSESSMENT: 600000, VERIFICATION: 600000, ADJUDICATION: 300000, SYNTHESIS: 480000, FACT_CHECK: 480000 };
   }
 
-  reserve(stage = "UNKNOWN", expectedOutputTokens = 0) {
+  reserve(stage, { estimatedInputTokens, reservedOutputTokens }) {
+    const reserved = estimatedInputTokens + reservedOutputTokens;
+    if (!Number.isSafeInteger(reserved) || estimatedInputTokens < 0 || reservedOutputTokens < 0) throw new Error("Invalid token reservation");
     if (this.calls >= this.maxCalls) throw new Error("Model-call budget exhausted");
-    if (this.tokens + expectedOutputTokens > this.maxTokens) throw new Error("Model-token budget cannot safely reserve the requested output");
+    if (this.tokens + this.inFlightTokens + reserved > this.maxTokens) throw new Error("Model-token budget cannot safely reserve the rendered request");
     if (Date.now() - this.startedAt >= this.maxMs) throw new Error("Model-time budget exhausted");
     const stageCalls = this.callsByStage.get(stage) ?? 0;
     const stageLimit = this.maxCallsByStage[stage];
-    if (stageLimit && stageCalls >= stageLimit) throw new Error(`Model-call budget exhausted for ${stage}`);
+    if (stageLimit != null && stageCalls >= stageLimit) throw new Error(`Model-call budget exhausted for ${stage}`);
     const stageTokens = this.tokensByStage.get(stage) ?? 0;
+    const stageInFlight = this.inFlightTokensByStage.get(stage) ?? 0;
     const stageTokenLimit = this.maxTokensByStage[stage];
-    if (stageTokenLimit && stageTokens + expectedOutputTokens > stageTokenLimit) throw new Error(`Model-token budget cannot safely reserve the requested output for ${stage}`);
+    if (stageTokenLimit != null && stageTokens + stageInFlight + reserved > stageTokenLimit) throw new Error(`Model-token budget cannot safely reserve the rendered request for ${stage}`);
     const stageStartedAt = this.startedAtByStage.get(stage) ?? Date.now();
-    this.startedAtByStage.set(stage, stageStartedAt);
     const stageTimeLimit = this.maxMsByStage[stage];
-    if (stageTimeLimit && Date.now() - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
+    if (stageTimeLimit != null && Date.now() - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
+    this.startedAtByStage.set(stage, stageStartedAt);
     this.calls += 1;
     this.callsByStage.set(stage, stageCalls + 1);
-  }
-
-  record(usage, stage = "UNKNOWN") {
-    const tokens = usage.totalTokens ?? 0;
-    this.tokens += tokens;
-    this.tokensByStage.set(stage, (this.tokensByStage.get(stage) ?? 0) + tokens);
-    if (this.tokens > this.maxTokens) throw new Error("Model-token budget exhausted");
-    if (this.maxTokensByStage[stage] && this.tokensByStage.get(stage) > this.maxTokensByStage[stage]) throw new Error(`Model-token budget exhausted for ${stage}`);
+    this.inFlightTokens += reserved;
+    this.inFlightTokensByStage.set(stage, stageInFlight + reserved);
+    let settled = false;
+    return (usage) => {
+      if (settled) return;
+      settled = true;
+      this.inFlightTokens -= reserved;
+      this.inFlightTokensByStage.set(stage, this.inFlightTokensByStage.get(stage) - reserved);
+      const measured = normalizedUsage(usage);
+      const reported = measured?.totalTokens ?? null;
+      const charged = reported ?? Math.max(reserved, measured?.inputTokens ?? 0, measured?.outputTokens ?? 0);
+      this.reportedTokens += reported ?? 0;
+      this.estimatedTokensCharged += reported === null ? charged : 0;
+      this.unknownUsageAttempts += Number(reported === null);
+      this.tokens += charged;
+      this.tokensByStage.set(stage, (this.tokensByStage.get(stage) ?? 0) + charged);
+      if (this.tokens > this.maxTokens) throw new Error("Model-token budget exhausted");
+      if (stageTokenLimit != null && this.tokensByStage.get(stage) > stageTokenLimit) throw new Error(`Model-token budget exhausted for ${stage}`);
+    };
   }
   view() {
     return {
       calls: this.calls, tokens: this.tokens, elapsedMs: Date.now() - this.startedAt,
+      inFlightTokens: this.inFlightTokens, reportedTokens: this.reportedTokens,
+      estimatedTokensCharged: this.estimatedTokensCharged, unknownUsageAttempts: this.unknownUsageAttempts,
       maxCalls: this.maxCalls, maxTokens: this.maxTokens, maxMs: this.maxMs,
       callsByStage: Object.fromEntries(this.callsByStage), tokensByStage: Object.fromEntries(this.tokensByStage),
+      inFlightTokensByStage: Object.fromEntries(this.inFlightTokensByStage),
       maxCallsByStage: this.maxCallsByStage, maxTokensByStage: this.maxTokensByStage, maxMsByStage: this.maxMsByStage
     };
   }
 }
 
 function responseModelMatches(configured, returned) {
-  if (!returned) return false;
-  return returned === configured || returned.startsWith(`${configured}-`);
+  if (typeof returned !== "string") return false;
+  return returned === configured || (returned.startsWith(`${configured}-`) && /^[a-z\d._:-]{1,96}$/i.test(returned.slice(configured.length + 1)));
 }
 
 function fallbackAllowed(error) {
@@ -126,11 +172,6 @@ export class StructuredModelClient {
   async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission }) {
     if (media.length) throw new Error("Provider transmission cannot contain media; only local deterministic media summaries are allowed");
     const profiles = [...new Map([profile, ...fallbackProfiles].map((item) => [item.id, item])).values()];
-    // Screen auxiliary text but do not rewrite rendered, hash-bound evidence. validateRoute
-    // verifies the source units immediately before each attempt, including repair/fallback.
-    const screenedPrompt = validateRoute
-      ? prompt.split(/(^SOURCE_PACKET\n[\s\S]*?\nEND_SOURCE_PACKET$)/m).map((part, index) => index % 2 ? part : redactText(part).text).join("")
-      : redactText(prompt).text;
     let lastError;
     for (let routeAttempt = 0; routeAttempt < profiles.length; routeAttempt += 1) {
       const selectedProfile = profiles[routeAttempt];
@@ -138,28 +179,31 @@ export class StructuredModelClient {
         this.signal?.throwIfAborted();
         validateRoute?.(selectedProfile);
         const started = Date.now();
-        const repairPrompt = retry === 0 ? screenedPrompt : `${screenedPrompt}\n\nSCHEMA_REPAIR: The previous response was malformed or violated the schema. Return one complete JSON value that exactly matches the supplied schema.`;
-        const requestHash = sha256({ profile: selectedProfile.id, prompt: repairPrompt, schemaName, schema, packetHash, promptVersion });
+        const request = renderProviderAttempt({ profile: selectedProfile, prompt, schemaName, schema, preserveEvidence: Boolean(validateRoute), repair: retry > 0 });
+        const requestHash = sha256({ profile: selectedProfile.id, prompt: request.prompt, schemaName, schema, packetHash, promptVersion });
+        let settle; let response;
         try {
-          this.budget.reserve(selectedProfile.role, selectedProfile.maxOutputTokens ?? 0);
+          settle = this.budget.reserve(selectedProfile.role, request.size);
           onTransmission?.(selectedProfile);
-          const response = this.transport
-            ? await this.transport({ profile: selectedProfile, prompt: repairPrompt, schemaName, schema, media: [], retry, routeAttempt, signal: this.signal })
-            : await providerRequest(selectedProfile, this.policy.credentials[selectedProfile.provider], repairPrompt, schemaName, schema, this.signal);
+          response = this.transport
+            ? await this.transport({ profile: selectedProfile, prompt: request.prompt, schemaName, schema, media: [], retry, routeAttempt, signal: this.signal })
+            : await providerRequest(selectedProfile, this.policy.credentials[selectedProfile.provider], request, this.signal);
+          settle(response.usage);
           this.signal?.throwIfAborted();
-          if (!responseModelMatches(selectedProfile.model, response.responseModel)) throw new Error(`Provider returned unexpected model ${response.responseModel ?? "UNKNOWN"}; expected ${selectedProfile.model}`);
+          if (!responseModelMatches(selectedProfile.model, response.responseModel)) throw new Error("Provider returned unexpected model");
           validateSchema(response.value, schema);
           response.value = screenSensitiveValue(response.value);
           validateSchema(response.value, schema);
-          this.budget.record(response.usage ?? {}, selectedProfile.role);
-          const trace = this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, response, retry, routeAttempt, null);
+          const trace = this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, response, request.size, retry, routeAttempt, null);
           this.traces.push(trace);
           return { value: response.value, trace, profile: selectedProfile };
         } catch (error) {
+          const attemptOutcome = response ?? { usage: error?.usage, responseModel: error?.responseModel };
+          try { settle?.(attemptOutcome.usage); }
+          catch (budgetError) { error = budgetError; }
           lastError = error;
-          this.traces.push(this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, null, retry, routeAttempt, error));
-          const repairable = !error.statusCode && !error.refusal && (error.message.includes("malformed structured output") || error.message.startsWith("$"));
-          if (!repairable) break;
+          this.traces.push(this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, attemptOutcome, request.size, retry, routeAttempt, error));
+          if (classifyCognitiveFailure(error).code !== "STRUCTURED_OUTPUT_INVALID") break;
         }
       }
       if (!fallbackAllowed(lastError)) throw lastError;
@@ -167,19 +211,19 @@ export class StructuredModelClient {
     throw lastError;
   }
 
-  trace(profile, promptVersion, schemaName, packetHash, requestHash, started, response, retry, routeAttempt, error) {
+  trace(profile, promptVersion, schemaName, packetHash, requestHash, started, response, requestSize, retry, routeAttempt, error) {
     const failure = error ? classifyCognitiveFailure(error) : null;
     return {
       id: `model-event-${sha256({ requestHash, retry, started }).slice(0, 24)}`,
       requestId: `model-request-${requestHash.slice(0, 24)}`, provider: profile.provider, configuredModel: profile.model,
-      responseModel: response?.responseModel ?? null,
-      parameters: { effort: profile.effort },
-      promptVersion, schemaName, schemaVersion: "3.1.0", packetHash, requestHash,
-      usage: response?.usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, latencyMs: Date.now() - started,
-      retry, routeAttempt, routePriority: profile.routePriority, refusal: Boolean(error?.refusal), status: error ? "FAILED" : "COMPLETED", error: error ? redactText(error.message).text : null,
+      responseModel: responseModelMatches(profile.model, response?.responseModel) ? response.responseModel : null,
+      parameters: { effort: profile.effort, maxOutputTokens: profile.maxOutputTokens, timeoutMs: PROVIDER_TIMEOUT_MS },
+      promptVersion, schemaName, schemaVersion: "3.1.0", packetHash, requestHash, requestSize,
+      usage: normalizedUsage(response?.usage), latencyMs: Date.now() - started,
+      retry, routeAttempt, routePriority: profile.routePriority, refusal: Boolean(error?.refusal), status: error ? "FAILED" : "COMPLETED", error: failure?.code ?? null,
       failureCode: failure?.code ?? null,
       retryDisposition: failure?.code === "STRUCTURED_OUTPUT_INVALID" && retry > 0 ? "REVIEW_REQUIRED" : failure?.retryDisposition ?? null,
-      outputHash: response ? sha256(stableStringify(response.value)) : null
+      outputHash: !error && response ? sha256(stableStringify(response.value)) : null
     };
   }
 }

@@ -185,6 +185,8 @@ All routes are text-only. The Engine leaves temperature unset: the provider dete
 
 The transport measures the exact UTF-8 JSON body of each attempt. It reserves a local input-token estimate based on those bytes plus the configured output ceiling, including other in-flight requests. The estimate is not a model tokenizer or a provider limit. Reported usage counts even on failed responses; if total usage is unavailable, the Engine retains the reservation as an estimated charge rather than counting zero. Trace records include counter and size metadata and stable failure categories, not raw response errors or evidence.
 
+The offline domain planner uses the same renderer to measure normal and repair bodies for each eligible route. It groups related work items and their approved source units, including paired control and anti-pattern evidence, and accounts separately for work with no local evidence binding or a blocked route/request. Its output is a diagnostic, not permission to execute: it estimates domain-stage primary capacity and the all-routes stress case, but does not yet reserve time or tokens for the full run or control the execution pipeline.
+
 ## Model evaluation
 
 Live benchmarking is opt-in because it sends approved packets to configured providers and incurs cost:

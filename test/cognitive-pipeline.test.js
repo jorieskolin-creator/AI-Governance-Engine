@@ -292,6 +292,62 @@ test("a mid-domain failure preserves earlier verified results and leaves later w
   assert.match(html, /Publication quality<\/span>/);
 });
 
+test("bounded execution rejects claim overflow and keeps other independent checks available", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  let overflowCalls = 0;
+  const result = await executeCognitiveRun(run, {
+    policy: modelPolicy(ALL_CREDENTIALS), domainConcurrency: 2, knowledge: await loadKnowledgeSnapshot({ env: {} }), maxDomainClaimsPerBatch: 1,
+    budgets: { maxAdditionalAttempts: 0, protectedHeadroomByStage: { VERIFICATION: { calls: 8, tokens: 150000 }, ADJUDICATION: { calls: 1, tokens: 10000 } } },
+    transport: async (request) => {
+      const output = await mockTransport(request);
+      if (request.schemaName === "domain_b_claims") {
+        overflowCalls += 1;
+        assert.match(request.prompt, /return 2 claims to signal overflow/);
+        output.value.claims.push({ ...output.value.claims[0], statement: "Distinct second material candidate." });
+      }
+      if (request.schemaName === "domain_a_claims") output.value.claims[0].severity = "HIGH";
+      if (request.schemaName === "claim_verification" && jsonBetween(request.prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET").controlIds.includes("CTRL-A1")) {
+        output.value.status = "CONFLICTING";
+      }
+      return output;
+    }
+  });
+  assert.equal(overflowCalls, 1, "an overflow does not retry or move to a fallback");
+  assert.ok(run.domainBatchProgress.some(({ domain, failureCode, provisionalClaims }) => domain === "B" && failureCode === "PROVIDER_CLAIM_LIMIT_EXCEEDED" && !provisionalClaims.length));
+  assert.ok(result.coverageMatrix.entries.some(({ domain, status, evidenceStatus }) => domain === "B" && status === "FAILED" && evidenceStatus === "PROVIDER_CLAIM_LIMIT_EXCEEDED"));
+  assert.ok(result.cognitive.verificationRecords.some(({ status, rationale }) => status === "NOT_VERIFIABLE" && rationale.includes("COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED")));
+  assert.ok(!result.cognitive.modelExecutionTrace.some(({ schemaName }) => schemaName === "targeted_rescan"));
+  assert.equal(result.cognitive.budget.executionAllowances.additionalAttempts, 0);
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-D1")));
+  assert.ok(!result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1") || controlIds.includes("CTRL-B1")));
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+});
+
+test("a partial recheck does not lock a claim when its required adjudication cannot run", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  const result = await executeCognitiveRun(run, {
+    policy: modelPolicy(ALL_CREDENTIALS), knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    budgets: { maxCallsByStage: { ADJUDICATION: 0 }, maxAdditionalAttempts: 2 },
+    transport: async (request) => {
+      if (request.schemaName === "targeted_rescan") return { responseModel: request.profile.model, value: { claims: [] }, usage: { totalTokens: 1 } };
+      const output = await mockTransport(request);
+      if (request.schemaName === "domain_a_claims") output.value.claims[0].severity = "HIGH";
+      if (request.schemaName === "claim_verification" && jsonBetween(request.prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET").controlIds.includes("CTRL-A1")) {
+        output.value.status = "PARTIAL";
+      }
+      return output;
+    }
+  });
+  assert.ok(result.cognitive.verificationRecords.some(({ attempt, status, rationale }) => attempt === "ADJUDICATION" && status === "NOT_VERIFIABLE" && rationale.includes("COGNITIVE_BUDGET_EXHAUSTED")));
+  assert.ok(!result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-D1")));
+  assert.equal(run.stepLedger.records.find(({ step }) => step === "EVIDENCE_VERIFICATION").status, "PARTIAL");
+});
+
 test("a failed domain checkpoint prevents the next batch and independent verification", async () => {
   const run = await createPreflight(preflightInput(broadGovernanceSource()));
   run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);

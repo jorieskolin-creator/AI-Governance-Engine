@@ -10,6 +10,7 @@ export const PROMPT_VERSIONS = Object.freeze({
   domainGapPlanning: "domain-gap-planning-1.0.0",
   routing: "semantic-routing-2.0.0",
   domain: "domain-assessment-3.2.0",
+  boundedDomain: "domain-assessment-bounded-1.0.0",
   verification: "claim-verification-3.0.0",
   rescan: "targeted-rescan-3.0.0",
   adjudication: "claim-adjudication-3.0.0",
@@ -122,10 +123,11 @@ ${stableStringify(context)}
 END_SAFE_DOMAIN_GAP_CONTEXT`;
 }
 
-export function domainPrompt({ domain, dossier, solutionModel, packets, controls, requirements, antiPatterns, assessmentWorkItems = [], declaredRisks = [], comparisonSummary = null, domainStagePacket = null }) {
+export function domainPrompt({ domain, dossier, solutionModel, packets, controls, requirements, antiPatterns, assessmentWorkItems = [], declaredRisks = [], comparisonSummary = null, domainStagePacket = null, maxClaims }) {
+  const overflowInstruction = maxClaims === undefined ? "" : `\nCLAIM LIMIT: The Engine can verify up to ${maxClaims} candidate claims in this batch. If more material claims are supported, return ${maxClaims + 1} claims to signal overflow so the Engine can mark the whole batch unassessed. Do not suppress either contradictory evidence or claims to fit the limit.\n`;
   return `${TRUST_PREAMBLE}
 
-Task: assess governance domain ${domain}: ${DOMAINS[domain]}.
+Task: assess governance domain ${domain}: ${DOMAINS[domain]}.${overflowInstruction}
 Assess only the listed ASSESSMENT_WORK_ITEMS in this bounded batch. These items are the loaded A–F assessment instrument: capabilities (A1–F5 / CTRL-A1–CTRL-F5), paired anti-patterns (AP-A1–AP-F5), and their three primary questions (DEFINITION_AND_INTENT, IMPLEMENTATION_AND_OPERATION, EVIDENCE_AND_EFFECTIVENESS). Each work item's question or title is the exact wording to assess — do not rewrite, merge, skip or invent questions. Generate candidate claims, not conclusions. Control support and anti-pattern assessment are separate streams. Every listed work item has been searched in the supplied packet scope. If no relevant evidence is found, return no claim for that work item; the Engine will record an explicit assessed-but-unknown result. Never treat missing evidence as support.
 DOMAIN_CONTROLS and DOMAIN_ANTIPATTERNS include titles, definitions, indicators and the same primary questions. They are the assessment instrument, not a published Knowledge Base. Do not invent evidence rules, atomic tests, finding-definition IDs, legal conclusions, or approval decisions. When finding-definition IDs are not supplied, leave findingDefinitionIds empty and proposedFindingState null.
 Every factual claim needs at least one exact source-unit ID and an exact, short verbatim quote copied from that source unit. For a capability question or control, include the parent assessment-object ID (A1, B2, …) in assessmentObjectIds and the compiled control ID (CTRL-A1, …) in controlIds. For an anti-pattern question or anti-pattern, include the anti-pattern ID (AP-A1, …) in antiPatternIds. When assessing a question, also include that question ID (A1-Q1, AP-A1-Q2, …) in assessmentObjectIds. Map claims to exact finding-definition IDs only when those IDs exist in the supplied objects.

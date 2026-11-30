@@ -93,6 +93,45 @@ test("budget holds rendered tokens across concurrent requests and releases them 
   assert.equal(calls, 2);
 });
 
+test("repair and fallback share an additional-attempt cap without blocking a later primary", async () => {
+  const policy = candidatePolicy(credentials);
+  const [profile, ...fallbackProfiles] = policy.candidates("DOMAIN_ASSESSMENT");
+  const calls = [];
+  const budget = new ModelBudget({ maxAdditionalAttempts: 1 });
+  const client = new StructuredModelClient({ policy, budget, transport: async (request) => {
+    calls.push([request.routeAttempt, request.retry]);
+    if (calls.length === 2) throw Object.assign(new Error("Synthetic provider unavailable"), { statusCode: 503 });
+    return { responseModel: request.profile.model, value: calls.length === 1 ? {} : { ok: true }, usage: { totalTokens: 1 } };
+  } });
+  const input = { profile, fallbackProfiles, prompt: "safe packet", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+  await assert.rejects(client.generate(input), { failureCode: "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED" });
+  assert.equal(client.traces.length, 2, "locally denied fallback did not attempt transport");
+  assert.deepEqual(calls, [[0, 0], [0, 1]]);
+  assert.equal(budget.view().executionAllowances.additionalAttempts, 1);
+  assert.equal((await client.generate(input)).value.ok, true);
+});
+
+test("independent review holds survive in-flight work and cannot be spent on retries", () => {
+  const size = (tokens) => ({ estimatedInputTokens: tokens, reservedOutputTokens: 0 });
+  const budget = new ModelBudget({ maxCalls: 5, maxTokens: 300, maxCallsByStage: { VERIFICATION: 2 },
+    protectedHeadroomByStage: { VERIFICATION: { calls: 2, tokens: 120 }, ADJUDICATION: { calls: 1, tokens: 60 } } });
+  const domain = budget.reserve("DOMAIN_ASSESSMENT", size(110));
+  assert.throws(() => budget.reserve("DOMAIN_ASSESSMENT", size(11)), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+  assert.throws(() => budget.reserve("VERIFICATION", size(1), { useProtectedHeadroom: true, additionalAttempt: true }), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+  const primary = { useProtectedHeadroom: true };
+  const first = budget.reserve("VERIFICATION", size(60), primary);
+  const second = budget.reserve("VERIFICATION", size(60), primary);
+  second({ totalTokens: 65 });
+  first({ totalTokens: 55 });
+  assert.deepEqual(budget.view().executionAllowances.remainingProtectedHeadroom, { VERIFICATION: { calls: 0, tokens: 0 }, ADJUDICATION: { calls: 1, tokens: 60 } });
+  domain({ totalTokens: 110 });
+  budget.reserve("DOMAIN_ASSESSMENT", size(10))({ totalTokens: 10 });
+  assert.throws(() => budget.reserve("DOMAIN_ASSESSMENT", size(1)), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+  budget.reserve("ADJUDICATION", size(60), primary)({ totalTokens: 60 });
+  assert.equal(budget.view().tokens, 300);
+  assert.equal(budget.view().calls, 5);
+});
+
 test("unsuccessful responses retain reported usage and never treat unavailable usage as zero", async (t) => {
   const policy = candidatePolicy(credentials);
   const profile = policy.choose("VERIFICATION");

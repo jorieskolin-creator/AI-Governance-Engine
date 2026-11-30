@@ -6,7 +6,7 @@ import { DOMAIN_CLAIMS_SCHEMA, validateExecutionApproval } from "./contracts.js"
 import { assessmentWorkItems } from "./integrity.js";
 import { validateExecutionPacketManifest } from "./preflight.js";
 import { plannedDomainPrompt } from "./prompts.js";
-import { ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt } from "./provider-client.js";
+import { describeRenderedAttempt, ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt } from "./provider-client.js";
 
 export const DOMAIN_EXECUTION_PLAN_VERSION = "domain-execution-plan-1.0.0";
 const TARGET_INPUT_TOKENS = 8_000;
@@ -25,8 +25,7 @@ function routeCandidates(policy, stage, allowedProviders, excludeProviders = [])
 }
 
 function measuredAttempt(request) {
-  const rendered = renderProviderAttempt(request);
-  return { ...rendered.size, bodyHash: sha256(rendered.body) };
+  return describeRenderedAttempt(renderProviderAttempt(request));
 }
 
 function batchRoutes(policy, approval, packets) {

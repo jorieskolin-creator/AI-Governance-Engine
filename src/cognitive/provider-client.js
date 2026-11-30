@@ -48,12 +48,14 @@ export function renderProviderAttempt({ profile, prompt, schemaName, schema, pre
   return { prompt: attemptPrompt, url: request.url, body, size: { serializedBytes, estimatedInputTokens, reservedOutputTokens } };
 }
 
+export function describeRenderedAttempt({ body, size }, timeoutMs = PROVIDER_TIMEOUT_MS) {
+  return { ...size, bodyHash: sha256(body), timeoutMs };
+}
+
 async function providerRequest(profile, credential, request, signal) {
   if (!credential) throw new Error(`The server credential required for ${profile.provider} is unavailable`);
-  const timeoutSignal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
   const response = await fetch(request.url, {
-    method: "POST", headers: providerHeaders(profile.provider, credential), body: request.body,
-    signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+    method: "POST", headers: providerHeaders(profile.provider, credential), body: request.body, signal
   });
   const body = await response.json().catch((error) => {
     if (!(error instanceof SyntaxError)) throw error;
@@ -81,12 +83,39 @@ const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const limitError = (failureCode, message) => Object.assign(new Error(message), { failureCode });
 const emptyHeadroom = Object.freeze({ calls: 0, tokens: 0 });
 
+function watchAttemptDeadline({ at, reason, now }, parentSignal) {
+  const controller = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(reason), Math.max(0, Math.ceil(at - now())));
+  return {
+    signal,
+    assertActive() {
+      // Check the clock as well: transport or response parsing may complete before the timer callback runs.
+      if (!signal.aborted && now() >= at) controller.abort(reason);
+      signal.throwIfAborted();
+    },
+    close: () => clearTimeout(timer)
+  };
+}
+
+function samePlannedRoute(route, profile) {
+  // Some adapters route the model through the URL rather than the body.
+  return route?.profileId === profile.id && route.provider === profile.provider && route.model === profile.model;
+}
+
+function assertPlannedAttempt(planned, request, timeoutMs) {
+  if (!planned || Object.entries(describeRenderedAttempt(request, timeoutMs)).some(([key, value]) => planned[key] !== value)) {
+    throw limitError("EXECUTION_PLAN_ATTEMPT_MISMATCH", "The rendered model attempt does not match the execution plan");
+  }
+}
+
 export class ModelBudget {
   constructor(options = {}) {
     this.maxCalls = options.maxCalls ?? 180;
     this.maxTokens = options.maxTokens ?? 1_500_000;
     this.maxMs = options.maxMs ?? 15 * 60 * 1000;
-    this.startedAt = Date.now();
+    this.now = options.now ?? (() => performance.now());
+    this.startedAt = this.now();
     this.calls = 0;
     this.tokens = 0;
     this.inFlightTokens = 0;
@@ -117,12 +146,25 @@ export class ModelBudget {
     }
   }
 
+  attemptDeadline(stage, attemptTimeoutMs) {
+    const started = this.now();
+    const runAt = this.startedAt + this.maxMs;
+    const stageAt = (this.startedAtByStage.get(stage) ?? started) + (this.maxMsByStage[stage] ?? Infinity);
+    const at = Math.min(runAt, stageAt, started + attemptTimeoutMs);
+    const source = at === runAt ? "RUN_BUDGET" : at === stageAt ? "STAGE_BUDGET" : attemptTimeoutMs < PROVIDER_TIMEOUT_MS ? "PLANNED_ATTEMPT" : "PROVIDER";
+    const reason = source === "RUN_BUDGET" ? new Error("Model-time budget exhausted")
+      : source === "STAGE_BUDGET" ? new Error(`Model-time budget exhausted for ${stage}`)
+        : new DOMException("Model attempt timed out", "TimeoutError");
+    return { at, source, reason, now: this.now, timeoutMs: Math.max(0, Math.ceil(at - started)) };
+  }
+
   reserve(stage, { estimatedInputTokens, reservedOutputTokens }, { additionalAttempt = false, useProtectedHeadroom = false } = {}) {
+    const now = this.now();
     const reserved = estimatedInputTokens + reservedOutputTokens;
     if (!Number.isSafeInteger(reserved) || estimatedInputTokens < 0 || reservedOutputTokens < 0) throw new Error("Invalid token reservation");
     if (this.calls >= this.maxCalls) throw new Error("Model-call budget exhausted");
     if (this.tokens + this.inFlightTokens + reserved > this.maxTokens) throw new Error("Model-token budget cannot safely reserve the rendered request");
-    if (Date.now() - this.startedAt >= this.maxMs) throw new Error("Model-time budget exhausted");
+    if (now - this.startedAt >= this.maxMs) throw new Error("Model-time budget exhausted");
     const stageCalls = this.callsByStage.get(stage) ?? 0;
     const stageLimit = this.maxCallsByStage[stage];
     if (stageLimit != null && stageCalls >= stageLimit) throw new Error(`Model-call budget exhausted for ${stage}`);
@@ -147,9 +189,9 @@ export class ModelBudget {
         stageTokens + stageInFlight + reserved + ownProtectedTokens - usedTokens > (stageTokenLimit ?? Infinity)) {
       throw limitError("COGNITIVE_PROTECTED_HEADROOM", "This model attempt would spend budget protected for independent review");
     }
-    const stageStartedAt = this.startedAtByStage.get(stage) ?? Date.now();
+    const stageStartedAt = this.startedAtByStage.get(stage) ?? now;
     const stageTimeLimit = this.maxMsByStage[stage];
-    if (stageTimeLimit != null && Date.now() - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
+    if (stageTimeLimit != null && now - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
     this.startedAtByStage.set(stage, stageStartedAt);
     this.calls += 1;
     this.additionalAttempts += Number(additionalAttempt);
@@ -182,7 +224,7 @@ export class ModelBudget {
   }
   view() {
     return {
-      calls: this.calls, tokens: this.tokens, elapsedMs: Date.now() - this.startedAt,
+      calls: this.calls, tokens: this.tokens, elapsedMs: Math.floor(this.now() - this.startedAt),
       inFlightTokens: this.inFlightTokens, reportedTokens: this.reportedTokens,
       estimatedTokensCharged: this.estimatedTokensCharged, unknownUsageAttempts: this.unknownUsageAttempts,
       maxCalls: this.maxCalls, maxTokens: this.maxTokens, maxMs: this.maxMs,
@@ -217,30 +259,41 @@ export class StructuredModelClient {
   }
 
   async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission,
-    maxClaims, useProtectedHeadroom = false, discretionary = false }) {
+    maxClaims, useProtectedHeadroom = false, discretionary = false, plannedAttempts, attemptTimeoutMs = PROVIDER_TIMEOUT_MS }) {
     if (media.length) throw new Error("Provider transmission cannot contain media; only local deterministic media summaries are allowed");
     if (maxClaims !== undefined && !validCount(maxClaims)) throw new Error("Invalid model response claim bound");
+    if (!validCount(attemptTimeoutMs) || attemptTimeoutMs === 0 || attemptTimeoutMs > PROVIDER_TIMEOUT_MS) throw new Error("Invalid model attempt time cap");
     const profiles = [...new Map([profile, ...fallbackProfiles].map((item) => [item.id, item])).values()];
+    if (plannedAttempts !== undefined && (!Array.isArray(plannedAttempts) || plannedAttempts.length !== profiles.length ||
+      profiles.some((route, index) => !samePlannedRoute(plannedAttempts[index], route)))) {
+      throw limitError("EXECUTION_PLAN_ATTEMPT_MISMATCH", "The ordered model routes do not match the execution plan");
+    }
     let lastError;
     for (let routeAttempt = 0; routeAttempt < profiles.length; routeAttempt += 1) {
       const selectedProfile = profiles[routeAttempt];
       for (let retry = 0; retry <= 1; retry += 1) {
         this.signal?.throwIfAborted();
         validateRoute?.(selectedProfile);
-        const started = Date.now();
+        const started = { at: Date.now(), tick: this.budget.now() };
         const request = renderProviderAttempt({ profile: selectedProfile, prompt, schemaName, schema, preserveEvidence: Boolean(validateRoute), repair: retry > 0 });
+        if (plannedAttempts !== undefined) assertPlannedAttempt(plannedAttempts[routeAttempt][retry ? "repair" : "normal"], request, attemptTimeoutMs);
         const requestHash = sha256({ profile: selectedProfile.id, prompt: request.prompt, schemaName, schema, packetHash, promptVersion });
         const settle = this.budget.reserve(selectedProfile.role, request.size, {
           additionalAttempt: discretionary || routeAttempt > 0 || retry > 0, useProtectedHeadroom
         });
-        let response;
+        const deadline = this.budget.attemptDeadline(selectedProfile.role, attemptTimeoutMs);
+        const watch = watchAttemptDeadline(deadline, this.signal);
+        let response; let attempted = false;
         try {
+          watch.assertActive();
           onTransmission?.(selectedProfile);
+          watch.assertActive();
+          attempted = true;
           response = this.transport
-            ? await this.transport({ profile: selectedProfile, prompt: request.prompt, schemaName, schema, media: [], retry, routeAttempt, signal: this.signal })
-            : await providerRequest(selectedProfile, this.policy.credentials[selectedProfile.provider], request, this.signal);
+            ? await this.transport({ profile: selectedProfile, prompt: request.prompt, schemaName, schema, media: [], retry, routeAttempt, signal: watch.signal })
+            : await providerRequest(selectedProfile, this.policy.credentials[selectedProfile.provider], request, watch.signal);
           settle(response.usage);
-          this.signal?.throwIfAborted();
+          watch.assertActive();
           if (!responseModelMatches(selectedProfile.model, response.responseModel)) throw new Error("Provider returned unexpected model");
           if (maxClaims !== undefined && Array.isArray(response.value?.claims) && response.value.claims.length > maxClaims) {
             throw limitError("PROVIDER_CLAIM_LIMIT_EXCEEDED", "The model returned more candidate claims than the batch can independently verify");
@@ -248,32 +301,35 @@ export class StructuredModelClient {
           validateSchema(response.value, schema);
           response.value = screenSensitiveValue(response.value);
           validateSchema(response.value, schema);
-          const trace = this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, response, request.size, retry, routeAttempt, null);
+          watch.assertActive();
+          const trace = this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, response, request.size, retry, routeAttempt, deadline, null);
           this.traces.push(trace);
           return { value: response.value, trace, profile: selectedProfile };
         } catch (error) {
           const attemptOutcome = response ?? { usage: error?.usage, responseModel: error?.responseModel };
           try { settle(attemptOutcome.usage); }
           catch (budgetError) { error = budgetError; }
+          try { watch.assertActive(); }
+          catch (abortReason) { error = abortReason; }
           lastError = error;
-          this.traces.push(this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, attemptOutcome, request.size, retry, routeAttempt, error));
+          if (attempted) this.traces.push(this.trace(selectedProfile, promptVersion, schemaName, packetHash, requestHash, started, attemptOutcome, request.size, retry, routeAttempt, deadline, error));
           if (classifyCognitiveFailure(error).code !== "STRUCTURED_OUTPUT_INVALID") break;
-        }
+        } finally { watch.close(); }
       }
       if (!fallbackAllowed(lastError)) throw lastError;
     }
     throw lastError;
   }
 
-  trace(profile, promptVersion, schemaName, packetHash, requestHash, started, response, requestSize, retry, routeAttempt, error) {
+  trace(profile, promptVersion, schemaName, packetHash, requestHash, started, response, requestSize, retry, routeAttempt, deadline, error) {
     const failure = error ? classifyCognitiveFailure(error) : null;
     return {
-      id: `model-event-${sha256({ requestHash, retry, started }).slice(0, 24)}`,
+      id: `model-event-${sha256({ requestHash, retry, started: started.at }).slice(0, 24)}`,
       requestId: `model-request-${requestHash.slice(0, 24)}`, provider: profile.provider, configuredModel: profile.model,
       responseModel: responseModelMatches(profile.model, response?.responseModel) ? response.responseModel : null,
-      parameters: { effort: profile.effort, maxOutputTokens: profile.maxOutputTokens, timeoutMs: PROVIDER_TIMEOUT_MS },
+      parameters: { effort: profile.effort, maxOutputTokens: profile.maxOutputTokens, timeoutMs: deadline.timeoutMs, timeoutSource: deadline.source },
       promptVersion, schemaName, schemaVersion: "3.1.0", packetHash, requestHash, requestSize,
-      usage: normalizedUsage(response?.usage), latencyMs: Date.now() - started,
+      usage: normalizedUsage(response?.usage), latencyMs: Math.floor(this.budget.now() - started.tick),
       retry, routeAttempt, routePriority: profile.routePriority, refusal: Boolean(error?.refusal), status: error ? "FAILED" : "COMPLETED", error: failure?.code ?? null,
       failureCode: failure?.code ?? null,
       retryDisposition: failure?.code === "STRUCTURED_OUTPUT_INVALID" && retry > 0 ? "REVIEW_REQUIRED" : failure?.retryDisposition ?? null,

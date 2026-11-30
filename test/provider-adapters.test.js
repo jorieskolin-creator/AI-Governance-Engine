@@ -4,7 +4,7 @@ import { acquisitionAssistancePolicy, COGNITIVE_PROVIDERS, modelPolicy, modelPol
 import {
   normalizeProviderResponse, providerAdapter, providerHeaders, serializeProviderRequest
 } from "../src/cognitive/provider-adapters.js";
-import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import {
   DISCOVERY_RECHECK_SCHEMA, DOMAIN_CLAIMS_SCHEMA, DOMAIN_GAP_RETRIEVAL_SCHEMA, FACT_CHECK_SCHEMA,
   INTAKE_RETRIEVAL_PLANNER_SCHEMA, ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA,
@@ -130,6 +130,106 @@ test("independent review holds survive in-flight work and cannot be spent on ret
   budget.reserve("ADJUDICATION", size(60), primary)({ totalTokens: 60 });
   assert.equal(budget.view().tokens, 300);
   assert.equal(budget.view().calls, 5);
+});
+
+test("remaining run time aborts response-body readout without a fallback", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1000; let calls = 0; let readingBody;
+  const bodyStarted = new Promise((resolve) => { readingBody = resolve; });
+  const policy = candidatePolicy(credentials);
+  const [profile, ...fallbackProfiles] = policy.candidates("VERIFICATION");
+  const budget = new ModelBudget({ now: () => now, maxMs: 40, maxMsByStage: { VERIFICATION: 50 } });
+  const client = new StructuredModelClient({ policy, budget });
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    calls += 1;
+    return { ok: true, json: () => new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      readingBody();
+    }) };
+  });
+  now += 15;
+  const pending = assert.rejects(client.generate({ profile, fallbackProfiles, prompt: "safe packet", schemaName: "result", schema }), /Model-time budget exhausted/);
+  await bodyStarted;
+  now += 25; t.mock.timers.tick(25);
+  await pending;
+  assert.equal(calls, 1);
+  assert.equal(client.traces[0].failureCode, "COGNITIVE_BUDGET_EXHAUSTED");
+  assert.equal(client.traces[0].parameters.timeoutSource, "RUN_BUDGET");
+  assert.equal(client.traces[0].parameters.timeoutMs, 25);
+  assert.equal(budget.view().inFlightTokens, 0);
+  assert.equal(budget.view().unknownUsageAttempts, 1);
+});
+
+test("stage deadline rejects a late response, charges reported usage and keeps other stages available", async () => {
+  let now = 0;
+  const policy = candidatePolicy(credentials);
+  const [profile, ...fallbackProfiles] = policy.candidates("VERIFICATION");
+  const budget = new ModelBudget({ now: () => now, maxMs: 200, maxMsByStage: { VERIFICATION: 40 } });
+  const calls = [];
+  const client = new StructuredModelClient({ policy, budget, transport: async ({ profile }) => {
+    calls.push(profile.role);
+    if (calls.length === 1) now = 40; // Simulate a stale success before the timer callback is dispatched.
+    return { value: { ok: true }, responseModel: profile.model, usage: { totalTokens: 7 } };
+  } });
+  const request = { profile, fallbackProfiles, prompt: "safe packet", schemaName: "result", schema };
+  await assert.rejects(client.generate(request), /Model-time budget exhausted for VERIFICATION/);
+  await assert.rejects(client.generate(request), /Model-time budget exhausted for VERIFICATION/);
+  const success = await client.generate({ ...request, profile: policy.choose("ADJUDICATION"), fallbackProfiles: [] });
+  assert.deepEqual(calls, ["VERIFICATION", "ADJUDICATION"]);
+  assert.equal(client.traces[0].parameters.timeoutSource, "STAGE_BUDGET");
+  assert.equal(client.traces[0].usage.totalTokens, 7);
+  assert.equal(budget.view().reportedTokens, 14);
+  assert.equal(success.value.ok, true);
+});
+
+test("an attempt-specific timeout can use a planned fallback within the run budget", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  const policy = candidatePolicy(credentials);
+  const [profile, ...fallbackProfiles] = policy.candidates("VERIFICATION");
+  const budget = new ModelBudget({ now: () => now, maxMs: 200 });
+  const client = new StructuredModelClient({ policy, budget, transport: ({ profile, routeAttempt, signal }) => {
+    if (routeAttempt === 0) return new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    return { value: { ok: true }, responseModel: profile.model, usage: { totalTokens: 1 } };
+  } });
+  const pending = client.generate({ profile, fallbackProfiles, prompt: "safe packet", schemaName: "result", schema, attemptTimeoutMs: 10 });
+  now += 10; t.mock.timers.tick(10);
+  const result = await pending;
+  assert.equal(result.profile.id, fallbackProfiles[0].id);
+  assert.equal(client.traces[0].failureCode, "PROVIDER_TIMEOUT");
+  assert.ok(client.traces.every(({ parameters }) => parameters.timeoutMs === 10 && parameters.timeoutSource === "PLANNED_ATTEMPT"));
+});
+
+test("planned rendered requests reject route, model, body, size and timeout drift before the affected transport", async () => {
+  const policy = candidatePolicy({ ...credentials, COGNITIVE_PROVIDER_PROFILE: "OPENAI_ANTHROPIC_GOOGLE", ANTHROPIC_API_KEY: "[redacted]]", GEMINI_API_KEY: "[redacted]]" });
+  const profiles = policy.candidates("DOMAIN_ASSESSMENT");
+  const [profile, ...fallbackProfiles] = profiles;
+  const input = { profile, fallbackProfiles, prompt: "safe packet", schemaName: "result", schema };
+  const describe = (profile, repair) => describeRenderedAttempt(renderProviderAttempt({ ...input, profile, repair }));
+  const plannedAttempts = profiles.map((route) => ({ profileId: route.id, provider: route.provider, model: route.model, normal: describe(route, false), repair: describe(route, true) }));
+  const drift = structuredClone(plannedAttempts);
+  drift[1].normal.estimatedInputTokens -= 1;
+  const repairDrift = structuredClone(plannedAttempts);
+  repairDrift[0].repair = repairDrift[0].normal;
+  const changedFallbackModel = { ...fallbackProfiles[0], model: "different-fixture-model" };
+  assert.equal(describe(changedFallbackModel, false).bodyHash, plannedAttempts[1].normal.bodyHash, "Google selects the model outside the JSON body");
+  for (const [overrides, expectedCalls] of [
+    [{ plannedAttempts }, 3], [{ plannedAttempts, prompt: "changed packet" }, 0], [{ plannedAttempts, attemptTimeoutMs: 30000 }, 0],
+    [{ plannedAttempts: [...plannedAttempts].reverse() }, 0], [{ plannedAttempts, fallbackProfiles: [changedFallbackModel] }, 0],
+    [{ plannedAttempts: repairDrift }, 1], [{ plannedAttempts: drift }, 2]
+  ]) {
+    const calls = [];
+    const client = new StructuredModelClient({ policy, transport: ({ profile, routeAttempt, retry }) => {
+      calls.push([routeAttempt, retry]);
+      if (routeAttempt === 0 && retry > 0) throw Object.assign(new Error("Synthetic provider unavailable"), { statusCode: 503 });
+      return { value: routeAttempt === 0 ? {} : { ok: true }, responseModel: profile.model, usage: { totalTokens: 1 } };
+    } });
+    const pending = client.generate({ ...input, ...overrides });
+    if (expectedCalls === 3) assert.equal((await pending).value.ok, true);
+    else await assert.rejects(pending, { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+    assert.deepEqual(calls, [[0, 0], [0, 1], [1, 0]].slice(0, expectedCalls));
+    assert.equal(client.budget.view().calls, expectedCalls);
+  }
 });
 
 test("unsuccessful responses retain reported usage and never treat unavailable usage as zero", async (t) => {

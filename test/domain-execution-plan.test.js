@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DOMAINS } from "../src/contracts.js";
+import { validateExecutionApproval } from "../src/cognitive/contracts.js";
+import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { assessmentWorkItems } from "../src/cognitive/integrity.js";
+import { modelPolicy } from "../src/cognitive/model-policy.js";
+import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
+import { ModelBudget } from "../src/cognitive/provider-client.js";
+import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
+import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
+import { SAMPLE_REQUEST } from "../src/sample.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
+
+const policy = modelPolicy({ OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" });
+const allProviders = ["OPENAI", "XAI", "MOONSHOT"];
+
+async function landingFixture(extraSources = []) {
+  const code = (path, content) => ({ path, content, mimeType: "application/javascript" });
+  const sources = [
+    { path: "README.md", mimeType: "text/markdown", content: "# Landing Service\n\nAccountable owner: Runtime team\n\nReview the local inventory for operational follow-up." },
+    code("public/demo-loader.js", 'export const loadDemo = () => fetch("/examples/demo-inventory.json");'),
+    code("src/session-store.js", "export function save(pool, input) { return pool.query('INSERT INTO chat_sessions VALUES ($1)', [input]); }"),
+    code("src/session-cleanup.js", "export function purge(pool) { return pool.query('DELETE FROM chat_sessions WHERE expires_at <= NOW()'); }"),
+    code("src/unbounded-store.js", "export function save(pool, input) { return pool.query('INSERT INTO audit_transcripts VALUES ($1)', [input]); }"),
+    { path: "examples/demo-inventory.json", mimeType: "application/json", content: '{"environment":"DefiniteDemoOnlyProduction"}' },
+    ...extraSources
+  ];
+  const now = new Date("2026-08-05T08:00:00Z");
+  const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+  const run = await createPreflight({ sources, repositoryScope: {
+    version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot: "Landing", inventory: sources.map(({ path }) => ({ path })),
+    exclusions: [{ path: "examples/", reason: "Synthetic inventory" }]
+  } }, { now });
+  await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } }, { now });
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: allProviders })) }, run);
+  return { run, knowledge: await loadKnowledgeSnapshot({ env: {} }), policy };
+}
+
+function sourceUnitsByPath(run) {
+  const units = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+  return new Map(run.registeredSources.map(({ id, path }) => [path, units.filter(({ sourceId }) => sourceId === id)]));
+}
+
+test("Landing-style offline plan accounts for every work item and preserves linked evidence and counterevidence", async (t) => {
+  const { run, ...options } = await landingFixture();
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const expected = Object.keys(DOMAINS).flatMap((domain) => assessmentWorkItems(options.knowledge, run.dossier, domain).map(({ objectId }) => objectId));
+  assert.deepEqual(plan.batches.flatMap(({ workItemIds }) => workItemIds).sort(), expected.sort());
+  assert.equal(new Set(expected).size, expected.length);
+  const byPath = sourceUnitsByPath(run);
+  assert.equal(byPath.has("examples/demo-inventory.json"), false);
+  const linkedIds = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) => {
+    const evidence = byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+    assert.ok(evidence, `missing implementation summary for ${path}`);
+    return evidence.id;
+  });
+  const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+  assert.ok(planned.some(({ domain, workItemIds, sourceUnitIds }) => domain === "B" && workItemIds.includes("CTRL-B2") && linkedIds.every((id) => sourceUnitIds.includes(id))));
+  assert.ok(planned.some(({ workItemIds }) => workItemIds.length > 12));
+  assert.ok(planned.some(({ sourceUnitIds }) => linkedIds.every((id) => !sourceUnitIds.includes(id))));
+  assert.ok(plan.batches.some(({ status, routes }) => status === "NO_ROUTED_EVIDENCE" && routes.length === 0));
+  assert.ok(planned.every(({ routes }) => routes.length === 2 && routes.every(({ verifierRoutes, normal, repair }) => verifierRoutes.length
+    && normal.bodyHash !== repair.bodyHash && repair.estimatedInputTokens <= 12_000)));
+  assert.ok(!JSON.stringify(plan).includes("DefiniteDemoOnlyProduction"));
+  assert.ok(!JSON.stringify(plan).includes("INSERT INTO"));
+  assert.equal(plan.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
+  assert.equal(plan.feasibility.wholeRunValidated, false);
+  assert.deepEqual(buildOfflineDomainExecutionPlan(run, options), plan);
+
+  const samples = Array.from({ length: 20 }, () => {
+    const start = performance.now();
+    buildOfflineDomainExecutionPlan(run, options);
+    return performance.now() - start;
+  }).sort((a, b) => a - b);
+  t.diagnostic(`Offline planning n=${samples.length} median=${((samples[9] + samples[10]) / 2).toFixed(1)}ms p95=${samples[18].toFixed(1)}ms; ${plan.feasibility.requiredPrimaryCalls} primary domain calls; ${plan.feasibility.primaryTokens} estimated reserved tokens; p95 ${plan.feasibility.p95InputTokens} max ${plan.feasibility.maxInputTokens} estimated input tokens`);
+});
+
+test("historical 62-call shape is infeasible before transport; tighter limits also fail closed", async () => {
+  const { run, ...options } = await landingFixture();
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const batch = plan.batches.find(({ status }) => status === "PLANNED");
+  const historicalShape = Array.from({ length: 62 }, () => batch);
+  const result = evaluateDomainFeasibility(historicalShape, new ModelBudget().view());
+  assert.equal(result.requiredPrimaryCalls, 62);
+  assert.equal(result.limits.hardCalls, 48);
+  assert.ok(result.issues.includes("DOMAIN_CALL_LIMIT_EXCEEDED"));
+  assert.equal(result.status, "DOES_NOT_FIT_DOMAIN_TARGETS");
+  const tight = buildOfflineDomainExecutionPlan(run, { ...options, budget: new ModelBudget({ maxTokens: 25_000 }).view() });
+  assert.ok(tight.feasibility.issues.includes("DOMAIN_TOKEN_LIMIT_EXCEEDED"));
+  assert.equal(tight.feasibility.wholeRunValidated, false);
+});
+
+test("an oversized material evidence group is blocked, not trimmed to fit", async () => {
+  const sources = Array.from({ length: 44 }, (_, index) => ({
+    path: `src/warehouse-${index}.js`, mimeType: "application/javascript",
+    content: `export function save(pool, input) { return pool.query('INSERT INTO audit_bucket_${index} VALUES ($1)', [input]); }`
+  }));
+  const { run, ...options } = await landingFixture(sources);
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const byPath = sourceUnitsByPath(run);
+  const linked = sources.map(({ path }) => byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE").id);
+  const batch = plan.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  assert.equal(batch.status, "BLOCKED");
+  assert.equal(batch.reason, "DOMAIN_REQUEST_TOO_LARGE");
+  assert.ok(linked.every((id) => batch.sourceUnitIds.includes(id)));
+  assert.ok(plan.feasibility.maxInputTokens > 12_000);
+  assert.equal(plan.feasibility.status, "DOES_NOT_FIT_DOMAIN_TARGETS");
+});
+
+test("lack of three authorized independent providers blocks batches without hiding evidence", async () => {
+  const { run, ...options } = await landingFixture();
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ["OPENAI", "MOONSHOT"] })) }, run);
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  assert.ok(plan.feasibility.issues.includes("DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"));
+  assert.ok(plan.batches.some(({ status, sourceUnitIds }) => status === "BLOCKED" && sourceUnitIds.length));
+  assert.ok(plan.omissions.some(({ reason }) => reason === "IN_BLOCKED_BATCH"));
+  assert.throws(() => buildOfflineDomainExecutionPlan({ ...run, packets: run.packets.slice(1) }, options), /confirmed packet manifest/i);
+});

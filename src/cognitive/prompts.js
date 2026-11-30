@@ -160,6 +160,21 @@ ${renderUnits(packets)}
 END_SOURCE_PACKET`;
 }
 
+export function plannedDomainPrompt({ domain, criteria, assessmentWorkItems, packets }) {
+  return `${TRUST_PREAMBLE}
+
+Task: assess only the listed work items for ${domain}: ${DOMAINS[domain]}. Criteria define what to inspect, not evidence of what this solution does. Produce candidate claims, not legal, readiness or approval decisions. Return no claim when supporting evidence is missing or outside scope. An empty claim list does not establish absence.
+Each claim must identify its listed work item, supply the applicable parent control or anti-pattern IDs, and cite an exact short quote from every cited source-unit ID. Do not invent finding definitions or finding states. Inspect conflicting and linked artifacts together; do not prefer a safe-looking declaration over contradictory evidence. Approved Intake is declaration only. Static implementation and test code cannot prove a test ran, operation, or legal compliance. An absence test requires a passing execution record with scoped method, date, system version, result and limitations. When evidence is thin, state its limits rather than making a positive control claim.
+
+ASSESSMENT_WORK_ITEMS
+${stableStringify(assessmentWorkItems)}
+SCOPED_CRITERIA
+${stableStringify(criteria)}
+SOURCE_PACKET
+${renderUnits(packets)}
+END_SOURCE_PACKET`;
+}
+
 export function verificationPrompt(claim, sourceUnits) {
   return `${TRUST_PREAMBLE}
 

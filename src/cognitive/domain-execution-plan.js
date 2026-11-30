@@ -1,0 +1,191 @@
+import { DOMAINS, invariant } from "../contracts.js";
+import { sha256, stableId } from "../core/hash.js";
+import { bindDerivedUnitToDomains, scoreTextForDomains } from "../intake/domain-stage-packets.js";
+import { deniesProviderClaims } from "../intake/evidence-qualification.js";
+import { DOMAIN_CLAIMS_SCHEMA, validateExecutionApproval } from "./contracts.js";
+import { assessmentWorkItems } from "./integrity.js";
+import { validateExecutionPacketManifest } from "./preflight.js";
+import { plannedDomainPrompt } from "./prompts.js";
+import { ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt } from "./provider-client.js";
+
+export const DOMAIN_EXECUTION_PLAN_VERSION = "domain-execution-plan-1.0.0";
+const TARGET_INPUT_TOKENS = 8_000;
+const MAX_INPUT_TOKENS = 12_000;
+const MAX_WORK_ITEMS = 24;
+const TARGET_ATTEMPT_MS = 45_000;
+const MAX_PRIMARY_CALLS = 36;
+const MAX_PRIMARY_TOKENS = 525_000;
+const DOMAIN_STAGE = "DOMAIN_ASSESSMENT";
+const objectFamily = (id) => id?.replace(/^(?:CTRL-|AP-)/, "");
+const sorted = (values) => [...new Set(values)].sort();
+
+function routeCandidates(policy, stage, allowedProviders, excludeProviders = []) {
+  try { return policy.candidates(stage, { allowedProviders, excludeProviders }); }
+  catch { return []; }
+}
+
+function measuredAttempt(request) {
+  const rendered = renderProviderAttempt(request);
+  return { ...rendered.size, bodyHash: sha256(rendered.body) };
+}
+
+function batchRoutes(policy, approval, packets) {
+  const allowed = [...approval.get(packets[0].id)].filter((provider) => packets.every(({ id }) => approval.get(id).has(provider)));
+  const assessors = routeCandidates(policy, DOMAIN_STAGE, allowed);
+  return assessors.filter((profile, index) => assessors.findIndex((route) => route.provider === profile.provider) === index).flatMap((profile) => {
+    const verifierRoutes = routeCandidates(policy, "VERIFICATION", allowed, [profile.provider]).flatMap((verifier) => {
+      const adjudicators = routeCandidates(policy, "ADJUDICATION", allowed, [profile.provider, verifier.provider]);
+      return adjudicators.length ? [{ profileId: verifier.id, adjudicatorProfileIds: adjudicators.map(({ id }) => id) }] : [];
+    });
+    return verifierRoutes.length ? [{ profile, verifierRoutes }] : [];
+  });
+}
+
+function scopedCriteria(knowledge, domain, workItems) {
+  const ids = new Set(workItems.flatMap(({ objectId, parentId }) => [objectId, parentId]));
+  const object = ({ id, authoringObjectId, title, definition, severity, indicators, evidenceRules }) => ({
+    id, authoringObjectId, title, definition, severity, indicators, evidenceRules
+  });
+  return {
+    controls: knowledge.controls.filter((item) => item.domain === domain && (ids.has(item.id) || ids.has(item.authoringObjectId))).map(object),
+    antiPatterns: knowledge.antipatterns.filter((item) => item.domain === domain && ids.has(item.id)).map(object),
+    requirements: knowledge.requirements.filter((item) => item.domain === domain && ids.has(item.id))
+      .map(({ id, title, authority, interpretation, applicability }) => ({ id, title, authority, interpretation, applicability }))
+  };
+}
+
+function workGroups(workItems, criterionObjects) {
+  const groups = new Map();
+  for (const item of workItems) {
+    const parent = item.parentId ?? item.objectId;
+    const key = objectFamily(criterionObjects.get(parent) ?? parent);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return [...groups.values()];
+}
+
+function domainScheduleMs(batches, domainConcurrency) {
+  const lanes = Array.from({ length: domainConcurrency }, () => 0);
+  for (const domain of Object.keys(DOMAINS)) {
+    const lane = lanes.indexOf(Math.min(...lanes));
+    lanes[lane] += batches.filter((batch) => batch.domain === domain).length * TARGET_ATTEMPT_MS;
+  }
+  return Math.max(...lanes);
+}
+
+export function evaluateDomainFeasibility(batches, budget, { domainConcurrency = 3 } = {}) {
+  invariant(Number.isInteger(domainConcurrency) && domainConcurrency > 0 && domainConcurrency <= Object.keys(DOMAINS).length,
+    "Domain planning concurrency must be between 1 and 6");
+  const hardCalls = Math.min(budget.maxCalls, budget.maxCallsByStage[DOMAIN_STAGE] ?? Infinity);
+  const hardTokens = Math.min(budget.maxTokens, budget.maxTokensByStage[DOMAIN_STAGE] ?? Infinity);
+  const hardMs = Math.min(budget.maxMs, budget.maxMsByStage[DOMAIN_STAGE] ?? Infinity);
+  const callTarget = Math.min(MAX_PRIMARY_CALLS, Math.floor(hardCalls * 0.75));
+  const tokenTarget = Math.min(MAX_PRIMARY_TOKENS, Math.floor(hardTokens * 0.75));
+  const blockedBatches = batches.filter((batch) => batch.status === "BLOCKED");
+  const planned = batches.filter((batch) => batch.status === "PLANNED");
+  const inputEstimates = [...planned, ...blockedBatches].filter(({ routes }) => routes.length)
+    .map(({ routes }) => Math.max(...routes.map(({ repair }) => repair.estimatedInputTokens))).sort((a, b) => a - b);
+  const totalTokens = ({ estimatedInputTokens, reservedOutputTokens }) => estimatedInputTokens + reservedOutputTokens;
+  const primaryTokens = planned.reduce((sum, { routes: [route] }) => sum + totalTokens(route.normal), 0);
+  const allEligibleAttempts = planned.reduce((totals, { routes }) => ({
+    calls: totals.calls + routes.length * 2,
+    tokens: totals.tokens + routes.reduce((sum, route) => sum + totalTokens(route.normal) + totalTokens(route.repair), 0)
+  }), { calls: 0, tokens: 0 });
+  const p95InputTokens = inputEstimates[Math.ceil(inputEstimates.length * 0.95) - 1] ?? 0;
+  const targetDomainMs = domainScheduleMs(planned, domainConcurrency);
+  const issues = sorted([
+    ...blockedBatches.map(({ reason }) => reason),
+    ...((planned.length + blockedBatches.length) > hardCalls ? ["DOMAIN_CALL_LIMIT_EXCEEDED"] : planned.length > callTarget ? ["DOMAIN_CALL_HEADROOM_INSUFFICIENT"] : []),
+    ...(primaryTokens > hardTokens ? ["DOMAIN_TOKEN_LIMIT_EXCEEDED"] : primaryTokens > tokenTarget ? ["DOMAIN_TOKEN_HEADROOM_INSUFFICIENT"] : []),
+    ...(p95InputTokens > TARGET_INPUT_TOKENS ? ["DOMAIN_INPUT_TARGET_EXCEEDED"] : []),
+    ...(targetDomainMs > hardMs ? ["DOMAIN_TIME_TARGET_EXCEEDS_LIMIT"] : [])
+  ]);
+  return {
+    status: issues.length ? "DOES_NOT_FIT_DOMAIN_TARGETS" : "DOMAIN_TARGETS_MET_OFFLINE",
+    issues, requiredPrimaryCalls: planned.length + blockedBatches.length, primaryTokens,
+    p95InputTokens, maxInputTokens: inputEstimates.at(-1) ?? 0,
+    targetDomainMs, domainConcurrency, configuredAttemptTimeoutMs: PROVIDER_TIMEOUT_MS,
+    allEligibleAttempts: { ...allEligibleAttempts, fitsDomainHardCaps: allEligibleAttempts.calls <= hardCalls && allEligibleAttempts.tokens <= hardTokens },
+    limits: { hardCalls, hardTokens, hardMs, callTarget, tokenTarget, inputTarget: TARGET_INPUT_TOKENS, inputHardLimit: MAX_INPUT_TOKENS },
+    // These are domain-stage estimates only, not a reservation for the rest of the pipeline.
+    wholeRunValidated: false
+  };
+}
+
+export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3 } = {}) {
+  validateExecutionPacketManifest(run);
+  const approval = new Map(validateExecutionApproval(run.approval, run).approvedPackets.map(({ packetId, providers }) => [packetId, new Set(providers)]));
+  const allUnits = run.packets.flatMap((packet) => packet.sourceUnits);
+  const declaration = allUnits.find((unit) => unit.evidenceKind === "DECLARATION");
+  const evidence = allUnits.filter((unit) => unit !== declaration && !deniesProviderClaims(unit)).map((unit) => ({
+    unit, domains: bindDerivedUnitToDomains(unit) ?? scoreTextForDomains(`${unit.path}\n${unit.content.slice(0, 1200)}`)
+  }));
+  const batches = []; const workItemsByDomain = {};
+  const criterionObjects = new Map([...knowledge.controls, ...knowledge.requirements].filter(({ authoringObjectId }) => authoringObjectId)
+    .map(({ id, authoringObjectId }) => [id, authoringObjectId]));
+  const selectGroupEvidence = (domain, workItems) => {
+    const ids = new Set(workItems.flatMap(({ objectId, parentId }) => [objectId, parentId])
+      .flatMap((id) => [id, objectFamily(id), criterionObjects.get(id)]));
+    return evidence.filter(({ domains }) => {
+      const binding = domains.get(domain);
+      return binding && (!binding.targetObjectIds.length || binding.targetObjectIds.some((id) => ids.has(id) || ids.has(objectFamily(id))));
+    }).map(({ unit }) => unit.id);
+  };
+  const createBatch = (domain, workItems, selection) => {
+    const selectedIds = new Set(selection);
+    const workItemIds = workItems.map(({ objectId }) => objectId);
+    const base = { id: stableId("domain-batch", { domain, workItemIds }), domain, workItemIds };
+    if (!selectedIds.size) return { ...base, status: "NO_ROUTED_EVIDENCE", sourceUnitIds: [], routes: [] };
+    if (declaration) selectedIds.add(declaration.id);
+    const packets = run.packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => selectedIds.has(unit.id)) })).filter((packet) => packet.sourceUnits.length);
+    const schemaName = `domain_${domain.toLowerCase()}_claims`;
+    const prompt = plannedDomainPrompt({ domain, assessmentWorkItems: workItems, packets, criteria: scopedCriteria(knowledge, domain, workItems) });
+    const routes = batchRoutes(policy, approval, packets).map(({ profile, verifierRoutes }) => {
+      const request = { profile, prompt, schemaName, schema: DOMAIN_CLAIMS_SCHEMA, preserveEvidence: true };
+      return {
+        profileId: profile.id, provider: profile.provider, model: profile.model, verifierRoutes,
+        normal: measuredAttempt(request), repair: measuredAttempt({ ...request, repair: true })
+      };
+    });
+    const reason = !routes.length ? "DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"
+      : workItems.length > MAX_WORK_ITEMS ? "DOMAIN_BATCH_COMPLEXITY_LIMIT"
+        : routes.some(({ repair }) => repair.estimatedInputTokens > MAX_INPUT_TOKENS) ? "DOMAIN_REQUEST_TOO_LARGE" : null;
+    return { ...base, status: reason ? "BLOCKED" : "PLANNED", reason, sourceUnitIds: sorted(selectedIds), routes };
+  };
+  for (const domain of Object.keys(DOMAINS)) {
+    const items = assessmentWorkItems(knowledge, run.approvedIntake.effectiveDossier, domain);
+    workItemsByDomain[domain] = items;
+    let pending = []; let pendingSelection = []; let pendingBatch = null;
+    for (const group of workGroups(items, criterionObjects)) {
+      const selection = selectGroupEvidence(domain, group);
+      const canCombine = pendingBatch?.status === "PLANNED" && selection.length && pending.length + group.length <= MAX_WORK_ITEMS;
+      const combined = canCombine ? createBatch(domain, [...pending, ...group], [...pendingSelection, ...selection]) : null;
+      if (combined?.status === "PLANNED" && combined.routes.every(({ repair }) => repair.estimatedInputTokens <= TARGET_INPUT_TOKENS)) {
+        pending.push(...group);
+        pendingSelection.push(...selection);
+        pendingBatch = combined;
+      } else {
+        if (pendingBatch) batches.push(pendingBatch);
+        pending = group;
+        pendingSelection = selection;
+        pendingBatch = createBatch(domain, group, selection);
+      }
+    }
+    if (pendingBatch) batches.push(pendingBatch);
+  }
+  const usedIds = new Set(batches.filter(({ status }) => status === "PLANNED").flatMap(({ sourceUnitIds }) => sourceUnitIds));
+  const payload = {
+    version: DOMAIN_EXECUTION_PLAN_VERSION, snapshotHash: run.approvedIntake.snapshotHash,
+    executionPacketManifestHash: run.executionPacketManifest.manifestHash,
+    providerApprovalHash: sha256([...approval.entries()].map(([id, providers]) => [id, sorted(providers)])),
+    criteriaHash: sha256({ version: knowledge.version, workItemsByDomain, controls: knowledge.controls, requirements: knowledge.requirements, antiPatterns: knowledge.antipatterns }),
+    batches,
+    omissions: evidence.filter(({ unit }) => !usedIds.has(unit.id)).map(({ unit, domains }) => ({
+      sourceUnitId: unit.id, reason: batches.some(({ status, sourceUnitIds }) => status === "BLOCKED" && sourceUnitIds.includes(unit.id))
+        ? "IN_BLOCKED_BATCH" : domains.size ? "NO_APPLICABLE_WORK_ITEM_BINDING" : "NO_LOCAL_DOMAIN_BINDING"
+    })),
+    feasibility: evaluateDomainFeasibility(batches, budget, { domainConcurrency })
+  };
+  return { ...payload, manifestHash: sha256(payload) };
+}

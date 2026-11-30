@@ -4,7 +4,12 @@ import { acquisitionAssistancePolicy, COGNITIVE_PROVIDERS, modelPolicy, modelPol
 import {
   normalizeProviderResponse, providerAdapter, providerHeaders, serializeProviderRequest
 } from "../src/cognitive/provider-adapters.js";
-import { ModelBudget, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import {
+  DISCOVERY_RECHECK_SCHEMA, DOMAIN_CLAIMS_SCHEMA, DOMAIN_GAP_RETRIEVAL_SCHEMA, FACT_CHECK_SCHEMA,
+  INTAKE_RETRIEVAL_PLANNER_SCHEMA, ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA,
+  SOLUTION_MODEL_SCHEMA, SYNTHESIS_SCHEMA, VERIFICATION_SCHEMA
+} from "../src/cognitive/contracts.js";
 
 const schema = {
   type: "object",
@@ -36,6 +41,79 @@ test("outbound prompts and trace hashes are screened separately for each attempt
   assert.equal(sent.length, 3);
   assert.ok(sent.every((item) => item.includes("[REDACTED_EMAIL]") && !item.includes("example.invalid")));
   assert.equal(new Set(client.traces.map((item) => item.requestHash)).size, 3);
+});
+
+test("offline route sizing matches the exact screened UTF-8 body used by transport, including repair", async (t) => {
+  const policy = candidatePolicy(credentials);
+  const profile = policy.choose("VERIFICATION");
+  const input = { profile, prompt: "Review résumé for fiction@example.invalid", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    sent.push(options.body);
+    return Response.json({ model: profile.model, output_text: sent.length === 1 ? "{" : '{"ok":true}', usage: { total_tokens: 12 } });
+  });
+  const client = new StructuredModelClient({ policy });
+  await client.generate(input);
+  assert.equal(sent.length, 2);
+  for (const [index, body] of sent.entries()) {
+    const planned = renderProviderAttempt({ ...input, repair: index > 0 });
+    assert.equal(planned.body, body);
+    assert.equal(client.traces[index].requestSize.serializedBytes, Buffer.byteLength(body));
+    assert.match(body, /REDACTED_EMAIL/);
+  }
+  assert.ok(client.traces[1].requestSize.estimatedInputTokens > client.traces[0].requestSize.estimatedInputTokens);
+  assert.equal(client.traces[0].failureCode, "STRUCTURED_OUTPUT_INVALID");
+  assert.equal(client.budget.view().reportedTokens, 24);
+});
+
+test("budget holds rendered tokens across concurrent requests and releases them when usage settles", async () => {
+  const policy = candidatePolicy(credentials);
+  const profile = policy.choose("VERIFICATION");
+  const input = { profile, prompt: "safe packet", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+  const { estimatedInputTokens, reservedOutputTokens } = renderProviderAttempt(input).size;
+  const fullReservation = estimatedInputTokens + reservedOutputTokens;
+  const budget = new ModelBudget({ maxTokens: fullReservation * 2 - 1, maxTokensByStage: { VERIFICATION: fullReservation * 2 - 1 } });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let calls = 0;
+  const client = new StructuredModelClient({ policy, budget, transport: async () => {
+    calls += 1;
+    await gate;
+    return { responseModel: profile.model, value: { ok: true }, usage: { totalTokens: 1 } };
+  } });
+  const pending = client.generate(input);
+  try {
+    assert.equal(budget.view().inFlightTokens, fullReservation);
+    await assert.rejects(client.generate(input), /budget cannot safely reserve the rendered request/);
+    assert.equal(calls, 1);
+  } finally { release(); await pending; }
+  assert.equal(budget.view().inFlightTokens, 0);
+  await client.generate(input);
+  assert.equal(budget.view().tokens, 2);
+  assert.equal(calls, 2);
+});
+
+test("unsuccessful responses retain reported usage and never treat unavailable usage as zero", async (t) => {
+  const policy = candidatePolicy(credentials);
+  const profile = policy.choose("VERIFICATION");
+  const input = { profile, prompt: "safe packet", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+  const outcomes = [
+    () => Response.json({ error: { message: "opaque-provider-detail" }, usage: { total_tokens: 0 } }, { status: 400 }),
+    () => Response.json({ status: "incomplete", usage: { total_tokens: 12 } }),
+    () => { throw new DOMException("opaque-timeout-detail", "TimeoutError"); }
+  ];
+  const client = new StructuredModelClient({ policy });
+  t.mock.method(globalThis, "fetch", async () => outcomes.shift()());
+  for (let index = 0; index < 3; index += 1) await assert.rejects(client.generate(input));
+  assert.deepEqual(client.traces.map((trace) => [trace.failureCode, trace.usage?.totalTokens ?? null]), [
+    ["PROVIDER_INVALID_REQUEST", 0], ["PROVIDER_OUTPUT_INCOMPLETE", 12], ["PROVIDER_TIMEOUT", null]
+  ]);
+  assert.ok(!JSON.stringify(client.traces).includes("opaque-"));
+  assert.equal(client.budget.view().reportedTokens, 12);
+  assert.equal(client.budget.view().unknownUsageAttempts, 1);
+  const { estimatedInputTokens, reservedOutputTokens } = client.traces[2].requestSize;
+  assert.equal(client.budget.view().estimatedTokensCharged, estimatedInputTokens + reservedOutputTokens);
+  assert.equal(client.budget.view().inFlightTokens, 0);
 });
 
 test("the canonical provider catalog contains the registered text-only adapters", () => {
@@ -191,6 +269,28 @@ test("role topology requires independent verification and a third-provider adjud
   });
   assert.throws(() => validateGovernanceRouteTopology(twoProviderPolicy), /independent route for ADJUDICATION/i);
   assert.throws(() => requiredGovernanceProviders(twoProviderPolicy), /independent route for ADJUDICATION/i);
+});
+
+test("both presets serialize the real schemas on every configured primary and fallback slot", () => {
+  const stageSchemas = {
+    ROUTING: [ROUTING_SCHEMA, DOMAIN_GAP_RETRIEVAL_SCHEMA], RETRIEVAL_PLANNING: [INTAKE_RETRIEVAL_PLANNER_SCHEMA],
+    SOLUTION_UNDERSTANDING: [SOLUTION_MODEL_SCHEMA, DISCOVERY_RECHECK_SCHEMA], DOMAIN_ASSESSMENT: [DOMAIN_CLAIMS_SCHEMA],
+    VERIFICATION: [VERIFICATION_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA], ADJUDICATION: [VERIFICATION_SCHEMA],
+    SYNTHESIS: [SYNTHESIS_SCHEMA], FACT_CHECK: [FACT_CHECK_SCHEMA]
+  };
+  for (const preset of ["LEGACY", "OPENAI_ANTHROPIC_GOOGLE"]) {
+    const { profiles } = modelPolicy({ COGNITIVE_PROVIDER_PROFILE: preset });
+    assert.equal(profiles.length, Object.keys(stageSchemas).length * 2);
+    for (const profile of profiles) for (const canonical of stageSchemas[profile.stage]) {
+      const request = renderProviderAttempt({ profile, prompt: "Safe synthetic packet", schemaName: "result", schema: canonical });
+      const body = JSON.parse(request.body);
+      assert.equal(body.model ?? profile.model, profile.model);
+      assert.equal(body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens ?? body.generationConfig?.maxOutputTokens, profile.maxOutputTokens);
+      assert.ok(!request.body.includes('"temperature":'));
+      assert.equal(request.size.serializedBytes, Buffer.byteLength(request.body));
+      assert.equal(request.size.reservedOutputTokens, profile.maxOutputTokens);
+    }
+  }
 });
 
 test("provider adapters translate one canonical schema without changing it", () => {

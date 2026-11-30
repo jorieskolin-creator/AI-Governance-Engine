@@ -10,11 +10,13 @@ import { recheckDiscovery } from "../src/cognitive/discovery-recheck.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
-import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
+import { prepareInterruptedRunRestart, releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
+import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "../src/cognitive/domain-gap-planner.js";
 import { validateDomainGapAnalysis, validateDomainStagePacketManifest } from "../src/intake/domain-stage-packets.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
+import { standaloneReportHtml } from "../public/report.js";
 
 const ALL_PROVIDERS = ["OPENAI", "XAI", "MOONSHOT"];
 const ALL_CREDENTIALS = { OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" };
@@ -207,8 +209,14 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   run.approval = validateExecutionApproval({ approvedPackets: run.packets.map((packet) => ({ packetId: packet.id, providers })) }, run);
   const policy = modelPolicy(ALL_CREDENTIALS);
   const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 120 }), transport: mockTransport });
-  const checkpoints = [];
-  const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }), onCheckpoint: async (checkpoint) => checkpoints.push(checkpoint) });
+  const checkpoints = []; let writing = false;
+  const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }), onCheckpoint: async (checkpoint) => {
+    assert.equal(writing, false, "domain checkpoints must never write concurrently");
+    writing = true;
+    await new Promise((resolve) => setImmediate(resolve));
+    checkpoints.push(checkpoint);
+    writing = false;
+  } });
   assert.strictEqual(validateReadinessPackage(result), result);
   assert.equal(result.schemaVersion, "2.6.0");
   const integrationSchema = readinessPackageJsonSchema(result.schemaVersion);
@@ -226,8 +234,76 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   assert.ok(result.cognitive.verificationRecords.every((item) => item.status === "SUPPORTED"));
   assert.ok(result.evidence.filter((item) => item.signal === "verified-control-evidence").every((item) => item.assuranceState === "DECLARED"));
   assert.ok(result.cognitive.modelExecutionTrace.every((item) => !JSON.stringify(item).includes("test")));
-  assert.equal(checkpoints.length, 13);
+  assert.equal(checkpoints.filter(({ kind }) => kind !== "DOMAIN_BATCH").length, 13);
+  assert.equal(checkpoints.filter(({ kind }) => kind === "DOMAIN_BATCH").length, run.domainBatchProgress.length);
+  assert.ok(run.domainBatchProgress.length > 6);
   assert.ok(run.stepLedger.records.every((item) => ["COMPLETED", "PARTIAL", "FAILED", "SKIPPED"].includes(item.status)));
+});
+
+test("a mid-domain failure preserves earlier verified results and leaves later work unassessed", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const dCalls = []; let firstCheckpoint;
+  const result = await executeCognitiveRun(run, {
+    policy, domainConcurrency: 2, knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    transport: async (request) => {
+      if (request.schemaName === "domain_d_claims") {
+        const ids = jsonBetween(request.prompt, "ASSESSMENT_WORK_ITEMS", "SOLUTION_MODEL").map(({ objectId }) => objectId);
+        dCalls.push({ ids, routeAttempt: request.routeAttempt });
+        if (!ids.includes("CTRL-D1")) throw Object.assign(new Error("Synthetic provider unavailable"), { statusCode: 503, usage: { totalTokens: 30 } });
+      }
+      if (request.schemaName === "claim_verification" && jsonBetween(request.prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET").controlIds.includes("CTRL-A1")) {
+        throw Object.assign(new Error("Synthetic verifier unavailable"), { statusCode: 503, usage: { totalTokens: 30 } });
+      }
+      return mockTransport(request);
+    },
+    onCheckpoint: async ({ kind }) => {
+      if (kind === "DOMAIN_BATCH" && !firstCheckpoint && run.domainBatchProgress.some(({ domain, status }) => domain === "D" && status === "COMPLETED")) {
+        firstCheckpoint = serializeDurableRun(run);
+      }
+    }
+  });
+  const interrupted = deserializeDurableRun(firstCheckpoint);
+  assert.equal(interrupted.status, "INTERRUPTED");
+  assert.equal(interrupted.stage, "RECOVERY_REQUIRES_USER_RESTART");
+  assert.equal(interrupted.localSourceUnits.length, 0);
+  assert.throws(() => prepareInterruptedRunRestart(interrupted, { confirmed: false }), /explicit acknowledgement/i);
+  const first = interrupted.domainBatchProgress.find(({ domain }) => domain === "D");
+  assert.ok(first.provisionalClaims.some(({ controlIds }) => controlIds.includes("CTRL-D1")));
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-D1")));
+  assert.ok(result.cognitive.unresolvedClaims.some(({ domains, status }) => domains.includes("A") && status === "NOT_VERIFIABLE"));
+  assert.ok(!result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
+  assert.equal(dCalls.filter(({ ids }) => ids.includes("CTRL-D1")).length, 1, "validated first batch is not replayed");
+  assert.equal(new Set(dCalls.slice(1).map(({ ids }) => ids.join(","))).size, 1, "only the failed second batch may use a fallback");
+  assert.deepEqual(dCalls.map(({ routeAttempt }) => routeAttempt), [0, 0, 1]);
+  assert.equal(result.coverageMatrix.domainStatus.D, "PARTIAL");
+  const coverage = result.coverageMatrix.entries.filter(({ domain }) => domain === "D");
+  assert.equal(coverage.find(({ objectId }) => objectId === "CTRL-D1").status, "ASSESSED");
+  assert.ok(coverage.some(({ status, evidenceStatus }) => status === "FAILED" && evidenceStatus === "PROVIDER_REQUEST_FAILED"));
+  assert.ok(coverage.some(({ status, evidenceStatus }) => status === "UNKNOWN" && evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE"));
+  assert.equal(run.stepLedger.records.find(({ step }) => step === "DOMAIN_ASSESSMENT").status, "PARTIAL");
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.ok(["HUMAN_REVIEW_REQUIRED", "REMEDIATE_BEFORE_NEXT_STAGE", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
+  const html = standaloneReportHtml(result);
+  assert.match(html, /Cognitive assessment<\/span><strong>Incomplete/);
+  assert.match(html, /Publication quality<\/span>/);
+});
+
+test("a failed domain checkpoint prevents the next batch and independent verification", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  const calls = [];
+  await assert.rejects(executeCognitiveRun(run, {
+    policy: modelPolicy(ALL_CREDENTIALS), domainConcurrency: 1, knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    transport: async (request) => { calls.push(request.schemaName); return mockTransport(request); },
+    onCheckpoint: async ({ kind }) => { if (kind === "DOMAIN_BATCH") throw new Error("Synthetic durable write refused"); }
+  }), { failureCode: "ORCHESTRATION_CHECKPOINT_FAILED" });
+  assert.equal(calls.filter((name) => domainFromSchema(name)).length, 1);
+  assert.ok(!calls.includes("claim_verification"));
+  assert.equal(run.stepLedger.records.find(({ step }) => step === "DOMAIN_ASSESSMENT").status, "RUNNING");
 });
 
 test("a durable checkpoint failure stops execution before the next provider call", async () => {

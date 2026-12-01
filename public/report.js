@@ -24,12 +24,14 @@ function publicationLabel(pkg) {
   const gate = pkg.publicationGate ?? pkg.cognitive?.publicationGate ?? pkg.assuranceSummary?.publicationQuality;
   const limits = array(gate?.limitations);
   if (!gate || limits.includes("COGNITIVE_PUBLICATION_GATE_NOT_RUN")) return "Publication check not run.";
+  const skipped = pkg.cognitive?.factCheck?.limitation === "NO_ELIGIBLE_NARRATIVE_ITEMS";
   const text = {
-    REPORT_READY: "Passed narrative publication checks.",
+    REPORT_READY: skipped ? "Deterministic report available." : "Passed narrative publication checks.",
     REPORT_WITH_LIMITATIONS: "Report returned with publication limitations.",
     REPORT_WITHHELD: "Generated narrative withheld."
   }[gate.status] ?? "Publication status not recorded.";
-  return limits.includes("NARRATIVE_ITEMS_QUARANTINED") ? `${text} Quarantined narrative items are not shown.` : text;
+  return [text, skipped && "Final fact check not run: no generated narrative was eligible for independent checking.",
+    limits.includes("NARRATIVE_ITEMS_QUARANTINED") && "Quarantined narrative items are not shown."].filter(Boolean).join(" ");
 }
 
 function solutionFactStatus(cognitive) {

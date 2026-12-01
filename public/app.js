@@ -1556,7 +1556,8 @@ function progressText(run) {
     DOMAIN_ASSESSMENT: "Assessing A–F governance evidence.",
     EVIDENCE_VERIFICATION: "Independently verifying candidate claims.",
     CONTROLLED_SYNTHESIS: "Writing a summary from locked findings only.",
-    FINAL_FACT_CHECK: "Fact-checking the decision-ready narrative.",
+    FINAL_FACT_CHECK: run.stepLedger?.records?.some(({ step, status }) => step === "FINAL_FACT_CHECK" && status === "SKIPPED")
+      ? "No generated narrative was eligible for fact-checking." : "Fact-checking the decision-ready narrative.",
     COMPLETED: "Assessment result available. See the report for coverage and verification status."
   }[run.stage] ?? "Processing the evidence-gated assessment.";
 }

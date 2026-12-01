@@ -171,6 +171,12 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(nestedPreflight.body.approvedIntake, null);
     assert.equal(nestedPreflight.body.sourceIngestion.repositoryScope.assessedRoot, "Outer folder");
     assert.deepEqual(nestedPreflight.body.sourceIngestion, nestedDiscover.body.sourceIngestion);
+    for (const view of [nestedDiscover.body, nestedPreflight.body]) {
+      assert.equal(view.acquisitionDiagnostics.counts.PARSED, 2);
+      assert.equal(view.acquisitionDiagnostics.counts.CONTENT_EXTRACTED, 2);
+      assert.equal(view.acquisitionDiagnostics.counts.INTAKE_USEFUL, 1);
+      assert.equal(view.solutionProfile.sourceCount, 1); // Profile units are not the number of parsed files.
+    }
     assert.deepEqual(nestedPreflight.body.sourceManifest.map(({ path }) => path), nestedSources.map(({ path }) => path));
     const readme = nestedPreflight.body.sourceManifest[0];
     assert.equal(readme.evidenceRole, "CONTEXT_ONLY");

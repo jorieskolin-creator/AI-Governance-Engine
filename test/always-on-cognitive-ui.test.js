@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "../public/intake-controls.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
+import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
 
 const app = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 const index = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
@@ -27,31 +30,68 @@ test("GenAI Intake proposals are optional and require an explicit safe-summary r
   assert.match(app, /acquiredFactPackageHash: latestDiscoveryContext\.acquiredFacts\.packageHash/);
   assert.match(app, /selectedAcquiredFactIds/);
   assert.match(app, /Free text, unknowns, conflicts and unsupported values cannot be selected/);
-  assert.match(app, /Review safe package available for optional GenAI proposals/);
-  assert.match(app, /GenAI proposal route unavailable/);
-  assert.match(app, /no configured Solution Understanding model route has an available credential/);
+  assert.match(app, /renderProposalPreview\(el, \{/);
   assert.match(app, /proposalProviders\.length === 0/);
   assert.match(app, /profile\.stage === "SOLUTION_UNDERSTANDING" && profile\.credentialAvailable/);
   assert.match(app, /profile\.stage === "RETRIEVAL_PLANNING" && profile\.credentialAvailable/);
   assert.match(server, /acquisitionAssistancePolicy\(\)/);
   assert.match(server, /automaticApproval\(run, assistancePolicy, "SOLUTION_UNDERSTANDING"\)/);
-  assert.match(app, /Raw documents, code, table values and image pixels remain local/);
   assert.doesNotMatch(app, /Deterministic Intake complete\. Running cited AI verification/);
   assert.match(server, /Explicit confirmation is required before requesting GenAI Intake proposals/);
   assert.match(server, /status: "NOT_REQUESTED"/);
   assert.match(server, /stage: "INTAKE_AI_PROPOSAL_CONSENT", status: "CONFIRMED"/);
 });
 
-test("acquisition diagnostics distinguish technical loss from source silence", () => {
-  assert.match(app, /Evidence acquisition diagnostics/);
-  assert.match(app, /content-extracted/);
-  assert.match(app, /Intake-useful/);
-  assert.match(app, /Technical loss:/);
-  assert.match(app, /partially extracted/);
-  assert.match(app, /unavailable/);
-  assert.match(app, /Genuine source silence:/);
-  assert.match(app, /Review .* source ingestion exception/);
-  assert.match(app, /source-level limitations do not automatically apply to every Intake field/);
+const node = (tagName, className, text = "") => ({ tagName, className, children: [], append(...children) { this.children.push(...children); },
+  get textContent() { return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join("\n"); } });
+
+test("Intake presentation renders real file diagnostics, local provenance and the clipped proposal preview separately", async () => {
+  const sources = [
+    { path: "apps/robin/README.md", mimeType: "text/markdown", content: "# Robin Workspace\n\nIntended purpose: Sort synthetic notebooks." },
+    { path: "apps/robin/package.json", mimeType: "application/json", content: '{"name":"robin-workspace"}' },
+    { path: "test/fixtures/copied-purpose.md", mimeType: "text/markdown", content: "Purpose: Example only" },
+    { path: "docs/raw-note.md", mimeType: "text/markdown", content: "This note is only supplemental with a synthetic local marker." }
+  ];
+  const view = publicPreflightView(await createPreflight({ sources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true,
+    assessedRoot: "Outer folder", inventory: [...sources.map(({ path }) => ({ path })), { path: ".DS_Store" },
+      { path: "src/omitted.js" }, { path: "src/unavailable.js" }], exclusions: [{ path: "src/omitted.js", reason: "Deliberate comparison" }] } }));
+  assert.notEqual(view.solutionProfile.sourceCount, view.acquisitionDiagnostics.counts.PARSED);
+  const root = node("section");
+  renderIntakeAcquisitionSummary(root, node, { ingestion: view.sourceIngestion, diagnostics: view.acquisitionDiagnostics, screeningCount: 0 });
+  assert.match(root.textContent, /4 files parsed/);
+  assert.match(root.textContent, /7 files inventoried · 4 with extracted text · 1 contributed local Intake evidence/);
+  assert.match(root.textContent, /total number of files qualified for local Intake search is not reported/);
+  assert.match(root.textContent, /3 files had extracted text but contributed no local Intake evidence/);
+  assert.match(root.textContent, /1 excluded by the user · 1 skipped by acquisition policy/);
+  assert.match(root.textContent, /Technical loss: 0 partially extracted · 1 unavailable/);
+  assert.doesNotMatch(root.textContent, /genuine source silence/i);
+
+  const provenance = { citations: new Map(view.citationIndex.map((item) => [item.sourceUnitId, item])),
+    sources: new Map(view.sourceManifest.map((item) => [item.id, item])),
+    candidate: view.intakeCandidates.candidates.find(({ fieldId }) => fieldId === "intendedPurpose") };
+  assert.equal(intakeSourceReferences(view.solutionProfile.fields.intendedPurpose, "intendedPurpose", provenance), "apps/robin/README.md (local Intake)");
+  assert.equal(intakeSourceReferences(view.solutionProfile.fields.currentStage, "currentStage", provenance), "No submitted source established current lifecycle stage.");
+
+  const excerpts = view.packets.flatMap(({ preview }) => preview);
+  assert.ok(excerpts.some(({ excerpt }) => excerpt.length === 280));
+  const preview = renderProposalPreview(node, { packets: view.packets, proposalRouteAvailable: false, eligibleFactCount: 0 });
+  assert.equal(preview.children[0].textContent, `Optional GenAI Intake proposal preview · ${excerpts.length} summary excerpts`);
+  assert.match(preview.textContent, /up to 280 characters per summary/);
+  assert.match(preview.textContent, /not the approved assessment scope, a record of what was sent, or evidence that a criterion was assessed/);
+  assert.match(preview.textContent, /can use a subset of the safe summaries/);
+  assert.match(preview.textContent, /0 controlled Intake facts eligible to select for optional proposal consent/);
+  assert.match(preview.textContent, /GenAI proposal route unavailable/);
+  assert.match(preview.textContent, /Raw documents, code, table values and image pixels remain local/);
+  assert.doesNotMatch(preview.textContent, /synthetic local marker/);
+});
+
+test("missing file counts are not rendered as zero and screening blocks proposal availability", () => {
+  const root = node("section");
+  renderIntakeAcquisitionSummary(root, node, { screeningCount: 0 });
+  assert.match(root.textContent, /Parsed file count unavailable/);
+  const preview = renderProposalPreview(node, { packets: [], proposalRouteAvailable: true, privacyBlocked: true });
+  assert.match(preview.textContent, /Privacy screening blocked optional GenAI proposals for this run/);
+  assert.doesNotMatch(preview.textContent, /0 controlled Intake facts/);
 });
 
 test("retrieval suggestions and local candidates have separate explicit UI authority boundaries", () => {

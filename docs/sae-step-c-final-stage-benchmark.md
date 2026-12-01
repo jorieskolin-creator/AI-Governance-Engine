@@ -4,7 +4,7 @@
 
 ## Reproduce
 
-- `node --test --test-reporter=tap test/sae-final-stage-benchmark.test.js`
+- Run `node --test --test-reporter=tap test/sae-final-stage-benchmark.test.js` at benchmark commit `b664abd` (PR #53) to reproduce the pre-policy measurements below. On newer revisions, the same command checks current behavior.
 - Repository gate after staging intended files: `pnpm run check`.
 
 The benchmark runs real preflight, approval, evidence release, adaptive execution, publication and standalone report rendering with the bundled `ai-governance-instrument-1.0.0-kb-unpublished` snapshot and injected LEGACY transports; a fetch trap verifies isolation. The fixture holds the approved Intake, submitted synthetic material, routes and budgets constant. Its one parsed stylesheet supplies no eligible domain material; one source-like file is unavailable. No domain requests, candidate solution facts, locked findings or Playbook actions are produced in any case. No protected data or live services were used. The TAP diagnostics include only aggregate counts, timing, token metadata and safe scenario/status names, not prompt, evidence, response or error content.

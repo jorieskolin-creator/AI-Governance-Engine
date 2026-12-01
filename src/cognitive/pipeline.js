@@ -1272,48 +1272,57 @@ export async function executeCognitiveRun(run, options = {}) {
   } catch (error) { rethrowFatal(error); failedStages.push("CONTROLLED_SYNTHESIS"); stage(run, "CONTROLLED_SYNTHESIS", "FAILED", { error: error.message }); synthesisStepStatus = "FAILED"; }
   await finishOrchestrationStep(run, "CONTROLLED_SYNTHESIS", synthesisStepStatus, null, onCheckpoint);
 
-  stage(run, "FINAL_FACT_CHECK", "RUNNING");
-  await beginOrchestrationStep(run, "FINAL_FACT_CHECK", onCheckpoint);
-  let factCheckStepStatus;
-  try {
-    const checked = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: synthesisProvider ? [synthesisProvider] : [] }); factCheck = checked.value;
-    let applied = applyFactCheck(synthesis, factCheck, true); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
-    const groundingTriggers = applied.triggers.filter((item) => item.issueType === "REFERENCE_OR_GROUNDING_ERROR" && item.affectedFindingIds.length);
-    if (groundingTriggers.length) {
-      const affected = new Set(groundingTriggers.flatMap((item) => item.affectedFindingIds));
-      for (const findingId of affected) {
-        const existing = lockedFindings.find((item) => item.id === findingId); const claim = existing ? claimRecords.get(existing.claimId) : null;
-        let replacement = null; let outcome = "UNLOCKED_NOT_VERIFIABLE"; let rationale = "The challenged finding could not be reopened because its claim record was unavailable.";
-        if (existing && claim) {
-          const claimPackets = selectPacketUnits(run.packets, claim.sourceUnitIds);
-          const citedUnits = allUnits(claimPackets);
-          const previous = verificationRecords.filter((item) => item.claimId === claim.id);
-          const challenge = { id: stableId("verification-challenge", { findingId, triggers: groundingTriggers }), claimId: claim.id, verifierProvider: checked.profile.provider, verifierModel: checked.profile.model, status: "CONFLICTING", rationale: groundingTriggers.filter((item) => item.affectedFindingIds.includes(findingId)).map((item) => item.rationale).join(" "), checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], attempt: "FACT_CHECK_GROUNDING_CHALLENGE" };
-          try {
-            const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
-            const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication, discretionary: true });
-            const record = verificationRecord(claim, rechecked.profile, rechecked.value, "FACT_CHECK_REANALYSIS"); verificationRecords.push(challenge, record);
-            const adjudicated = createAdjudicatedClaim(claim, [...previous, challenge, record], sourceUnits, knowledge); adjudicatedClaims.push(adjudicated);
-            const locked = lockAdjudicatedClaim(claim, adjudicated, sourceUnits); findingLockRecords.push(locked.lockRecord); replacement = locked.finding;
-            outcome = replacement ? "RESOLVED" : "UNLOCKED_AFTER_REANALYSIS"; rationale = record.rationale;
-          } catch (error) { rethrowFatal(error); verificationRecords.push(challenge); rationale = error.message; }
+  if (synthesisStepStatus === "COMPLETED" && synthesis.items.every(({ supportStatus }) => supportStatus === "DETERMINISTIC")) {
+    const reason = "NO_ELIGIBLE_NARRATIVE_ITEMS";
+    factCheck = { supported: false, itemResults: [], limitation: reason };
+    // Validate the empty scope locally for the publication gate; no provider attested to any text.
+    factCheckIntegrity = validateFactCheckCompleteness(synthesis, { supported: true, itemResults: [] });
+    stage(run, "FINAL_FACT_CHECK", "SKIPPED", { reason });
+    await finishOrchestrationStep(run, "FINAL_FACT_CHECK", "SKIPPED", { reason }, onCheckpoint);
+  } else {
+    stage(run, "FINAL_FACT_CHECK", "RUNNING");
+    await beginOrchestrationStep(run, "FINAL_FACT_CHECK", onCheckpoint);
+    let factCheckStepStatus;
+    try {
+      const checked = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: synthesisProvider ? [synthesisProvider] : [] }); factCheck = checked.value;
+      let applied = applyFactCheck(synthesis, factCheck, true); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
+      const groundingTriggers = applied.triggers.filter((item) => item.issueType === "REFERENCE_OR_GROUNDING_ERROR" && item.affectedFindingIds.length);
+      if (groundingTriggers.length) {
+        const affected = new Set(groundingTriggers.flatMap((item) => item.affectedFindingIds));
+        for (const findingId of affected) {
+          const existing = lockedFindings.find((item) => item.id === findingId); const claim = existing ? claimRecords.get(existing.claimId) : null;
+          let replacement = null; let outcome = "UNLOCKED_NOT_VERIFIABLE"; let rationale = "The challenged finding could not be reopened because its claim record was unavailable.";
+          if (existing && claim) {
+            const claimPackets = selectPacketUnits(run.packets, claim.sourceUnitIds);
+            const citedUnits = allUnits(claimPackets);
+            const previous = verificationRecords.filter((item) => item.claimId === claim.id);
+            const challenge = { id: stableId("verification-challenge", { findingId, triggers: groundingTriggers }), claimId: claim.id, verifierProvider: checked.profile.provider, verifierModel: checked.profile.model, status: "CONFLICTING", rationale: groundingTriggers.filter((item) => item.affectedFindingIds.includes(findingId)).map((item) => item.rationale).join(" "), checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], attempt: "FACT_CHECK_GROUNDING_CHALLENGE" };
+            try {
+              const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
+              const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication, discretionary: true });
+              const record = verificationRecord(claim, rechecked.profile, rechecked.value, "FACT_CHECK_REANALYSIS"); verificationRecords.push(challenge, record);
+              const adjudicated = createAdjudicatedClaim(claim, [...previous, challenge, record], sourceUnits, knowledge); adjudicatedClaims.push(adjudicated);
+              const locked = lockAdjudicatedClaim(claim, adjudicated, sourceUnits); findingLockRecords.push(locked.lockRecord); replacement = locked.finding;
+              outcome = replacement ? "RESOLVED" : "UNLOCKED_AFTER_REANALYSIS"; rationale = record.rationale;
+            } catch (error) { rethrowFatal(error); verificationRecords.push(challenge); rationale = error.message; }
+          }
+          lockedFindings = lockedFindings.filter((item) => item.id !== findingId); if (replacement) lockedFindings.push(replacement);
+          reanalysisTrace.push({ id: stableId("reanalysis", { findingId, outcome, rationale }), trigger: "FACT_CHECK_GROUNDING_CHALLENGE", findingId, replacementFindingId: replacement?.id ?? null, status: outcome, rationale, consequence: "The deterministic package was recomputed from the re-adjudicated finding set." });
         }
-        lockedFindings = lockedFindings.filter((item) => item.id !== findingId); if (replacement) lockedFindings.push(replacement);
-        reanalysisTrace.push({ id: stableId("reanalysis", { findingId, outcome, rationale }), trigger: "FACT_CHECK_GROUNDING_CHALLENGE", findingId, replacementFindingId: replacement?.id ?? null, status: outcome, rationale, consequence: "The deterministic package was recomputed from the re-adjudicated finding set." });
+        provisional = await buildProvisional();
       }
-      provisional = await buildProvisional();
+      if (applied.repairsPending) {
+        const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: [checked.profile.provider], discretionary: true });
+        factCheck = repairedCheck.value; applied = applyFactCheck(synthesis, factCheck, false); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
+        for (const trigger of applied.triggers) reanalysisTrace.push({ id: stableId("reanalysis", trigger), trigger: trigger.issueType, itemId: trigger.itemId, status: trigger.issueType === "NARRATIVE_WORDING_ERROR" && factCheckIntegrity.valid ? "RESOLVED" : "QUARANTINED", rationale: trigger.rationale });
+      }
+      stage(run, "FINAL_FACT_CHECK", "COMPLETED", { supported: factCheck.supported, integrityValid: factCheckIntegrity.valid }); factCheckStepStatus = "COMPLETED";
+    } catch (error) {
+      rethrowFatal(error);
+      failedStages.push("FINAL_FACT_CHECK"); synthesis = { ...deterministicNarrative(provisional, lockedFindings), quarantine: { status: "QUARANTINED", items: [{ text: "Generated prose was discarded because the fact-check stage failed.", reason: error.message }] } }; factCheckIntegrity = { valid: false, error: error.message }; stage(run, "FINAL_FACT_CHECK", "FAILED", { error: error.message }); factCheckStepStatus = "FAILED";
     }
-    if (applied.repairsPending) {
-      const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: [checked.profile.provider], discretionary: true });
-      factCheck = repairedCheck.value; applied = applyFactCheck(synthesis, factCheck, false); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
-      for (const trigger of applied.triggers) reanalysisTrace.push({ id: stableId("reanalysis", trigger), trigger: trigger.issueType, itemId: trigger.itemId, status: trigger.issueType === "NARRATIVE_WORDING_ERROR" && factCheckIntegrity.valid ? "RESOLVED" : "QUARANTINED", rationale: trigger.rationale });
-    }
-    stage(run, "FINAL_FACT_CHECK", "COMPLETED", { supported: factCheck.supported, integrityValid: factCheckIntegrity.valid }); factCheckStepStatus = "COMPLETED";
-  } catch (error) {
-    rethrowFatal(error);
-    failedStages.push("FINAL_FACT_CHECK"); synthesis = { ...deterministicNarrative(provisional, lockedFindings), quarantine: { status: "QUARANTINED", items: [{ text: "Generated prose was discarded because the fact-check stage failed.", reason: error.message }] } }; factCheckIntegrity = { valid: false, error: error.message }; stage(run, "FINAL_FACT_CHECK", "FAILED", { error: error.message }); factCheckStepStatus = "FAILED";
+    await finishOrchestrationStep(run, "FINAL_FACT_CHECK", factCheckStepStatus, { supported: factCheck.supported, integrityValid: factCheckIntegrity.valid }, onCheckpoint);
   }
-  await finishOrchestrationStep(run, "FINAL_FACT_CHECK", factCheckStepStatus, { supported: factCheck.supported, integrityValid: factCheckIntegrity.valid }, onCheckpoint);
 
   const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount: domainResults.filter((item) => item.status === "COMPLETED").length, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
   const publicationGate = evaluatePublicationGate({ coverageMatrix, findingLockRecords, unresolvedClaims, factCheckIntegrity, narrative: synthesis, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents, reanalysisTrace });

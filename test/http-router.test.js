@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
+import { SAMPLE_REQUEST } from "../src/sample.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -291,6 +292,60 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
   assert.ok(logs.some((record) => record.event === "http_request_completed" && record.route === "/api/v2/runs/:runId/confirm"));
   assert.ok(logs.every((record) => record.timestamp && record.level && record.buildRevision));
   assert.doesNotMatch(stdout, /Router Integration Case|current-architecture\.html|fallback provider routing/);
+});
+
+test("configured HTTP execution rejects a known budget shortfall before queueing or fetching", async () => {
+  const port = await availablePort();
+  const baseUrl = new URL(`http://127.0.0.1:${port}`);
+  const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
+  const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
+    cwd: repositoryRoot,
+    env: {
+      PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+      COGNITIVE_MAX_CALLS_PER_RUN: "3", COGNITIVE_QUEUE_POLL_MS: "10",
+      OPENAI_API_KEY: "[redacted]]", XAI_API_KEY: "[redacted]]", MOONSHOT_API_KEY: "[redacted]]"
+    },
+    stdio: ["ignore", "pipe", "ignore"]
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+  const exited = once(child, "exit");
+  const sourceMarker = "FixtureOnlyStorageTitle";
+  try {
+    const health = await waitUntilHealthy(baseUrl, child);
+    assert.equal(health.body.cognitiveReadiness.status, "READY");
+    const preflight = await request(baseUrl, "/api/v2/runs/preflight", { method: "POST", body: JSON.stringify({
+      sources: [{ path: `src/${sourceMarker}.js`, mimeType: "application/javascript", content: "export function purge(pool) { return pool.query('DELETE FROM chat_sessions WHERE expires_at <= NOW()'); }" }]
+    }) });
+    assert.equal(preflight.status, 201);
+    const runPath = `/api/v2/runs/${preflight.body.runId}`;
+    const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+    const confirmed = await request(baseUrl, `${runPath}/confirm`, { method: "POST", body: JSON.stringify({ dossier,
+      resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true, actorRef: "HTTP_TEST_USER" }
+    }) });
+    assert.equal(confirmed.status, 200);
+    const execute = await request(baseUrl, `${runPath}/execute`, { method: "POST", body: JSON.stringify({
+      expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash, maxCalls: 1000
+    }) });
+    assert.equal(execute.status, 409);
+    assert.equal(execute.body.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
+    const { status, minimumCalls, violations } = execute.body.feasibility;
+    assert.equal(status, "DOES_NOT_FIT");
+    assert.ok(minimumCalls.DOMAIN_ASSESSMENT > 0);
+    assert.equal(minimumCalls.RUN, 3 + minimumCalls.DOMAIN_ASSESSMENT);
+    assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: minimumCalls.RUN, limit: 3 }]);
+    assert.match(execute.body.error, /narrower assessment scope/);
+    assert.doesNotMatch(JSON.stringify(execute.body), new RegExp(`${sourceMarker}|SOURCE_PACKET|chat_sessions`));
+    const unchanged = await request(baseUrl, runPath);
+    assert.equal(unchanged.body.stage, "INTAKE_CONFIRMED");
+    assert.equal(unchanged.body.queueAttempt, 0);
+    assert.equal(unchanged.body.approvedIntake.snapshotHash, confirmed.body.approvedIntake.snapshotHash);
+    assert.ok(unchanged.body.packets.every(({ transmissionState }) => transmissionState === "PENDING_APPROVAL"));
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
+  assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|cognitive_execution_(?:queued|started)/);
 });
 
 test("production HTTP process starts on local unpublished knowledge when the manifest URL is unset", async () => {

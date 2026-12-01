@@ -4,7 +4,7 @@ import {
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
-import { applyQuestionCheckboxChoice } from "/intake-controls.js";
+import { applyQuestionCheckboxChoice, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
@@ -886,7 +886,7 @@ function renderAcquisitionStages(root) {
   gapDetails.append(el("summary", "", `Deterministic acquisition status · ${gap.summary.presentFieldCount} present · ${gap.summary.conflictingFieldCount} conflicting · ${gap.summary.missingFieldCount} unknown`));
   gapDetails.append(el("p", "field-hint", "These are deterministic search-coverage states, not governance conclusions. Unknown does not mean absent, and a retrieval opportunity does not establish a value."));
   const gapList = el("ul", "discovery-candidates");
-  for (const field of gap.fields.filter((item) => item.state !== "PRESENT")) gapList.append(el("li", "", `${label(field.fieldId)} · ${label(field.state)} · ${label(field.retrievalDisposition)}`));
+  for (const field of gap.fields.filter((item) => item.state !== "PRESENT")) gapList.append(el("li", "", `${intakeFieldLabel(field.fieldId)} · ${label(field.state)} · ${field.retrievalDisposition === "UNKNOWN_SOURCE_SILENCE" ? "No local candidate found" : label(field.retrievalDisposition)}`));
   gapDetails.append(gapList); root.append(gapDetails);
 
   const retrieval = context.retrievalPlan;
@@ -896,7 +896,7 @@ function renderAcquisitionStages(root) {
     details.append(el("summary", "", `GenAI retrieval suggestions · ${label(retrieval.status)}`));
     details.append(el("p", "field-hint", "Retrieval suggestions are not evidence, field values, classifications, findings, or approvals. They can only guide one separately confirmed local re-read."));
     const list = el("ul", "discovery-candidates");
-    for (const suggestion of retrieval.plan?.suggestions ?? []) list.append(el("li", "", `${label(suggestion.fieldId)} · concepts: ${suggestion.searchConcepts.join(", ") || "none"} · aliases: ${suggestion.labelAliases.join(", ") || "none"} · local strategies: ${suggestion.extractionStrategies.map(label).join(", ") || "none"}`));
+    for (const suggestion of retrieval.plan?.suggestions ?? []) list.append(el("li", "", `${intakeFieldLabel(suggestion.fieldId)} · concepts: ${suggestion.searchConcepts.join(", ") || "none"} · aliases: ${suggestion.labelAliases.join(", ") || "none"} · local strategies: ${suggestion.extractionStrategies.map(label).join(", ") || "none"}`));
     if (retrieval.failureCode) list.append(el("li", "", `Unavailable: ${label(retrieval.failureCode)}. No suggestion was executed and deterministic gaps remain unchanged.`));
     details.append(list); root.append(details);
   }
@@ -911,7 +911,7 @@ function renderAcquisitionStages(root) {
   for (const fieldId of reread.recoveredFieldIds) {
     const candidate = candidateByField.get(fieldId);
     if (!candidate) continue;
-    const item = el("li", "", `${label(fieldId)} · Recovered deterministic candidate · ${displayIntakeValue(candidate.sanitizedCandidate)} · ${label(candidate.confidence)} confidence · ${candidate.sourceRefs.length} local source reference(s).`);
+    const item = el("li", "", `${intakeFieldLabel(fieldId)} · Recovered deterministic candidate · ${displayIntakeValue(candidate.sanitizedCandidate)} · ${label(candidate.confidence)} confidence · ${candidate.sourceRefs.length} local source reference(s).`);
     const apply = el("button", "candidate-apply-button", acceptedAcquiredCandidateByField.has(fieldId) ? "Candidate selected" : "Use candidate"); apply.type = "button";
     apply.disabled = acceptedAcquiredCandidateByField.has(fieldId);
     apply.addEventListener("click", () => { applyAcquiredCandidate(candidate); renderDiscovery(context.profile, context.dlpFindings, context.recheck, context.citationIndex, context.acquisitionDiagnostics); });
@@ -928,7 +928,7 @@ function renderAcquisitionStages(root) {
   for (const fieldId of reread.conflictingFieldIds) {
     const candidate = candidateByField.get(fieldId);
     const field = intakeFieldRegistry.fields.find((entry) => entry.id === fieldId);
-    const item = el("li", "", `${label(fieldId)} · Conflict · ${candidate?.conflicts.length ?? 0} source-derived options require user resolution. No option is preselected.`);
+    const item = el("li", "", `${intakeFieldLabel(fieldId)} · Conflict · ${candidate?.conflicts.length ?? 0} source-derived options require user resolution. No option is preselected.`);
     for (const value of candidate?.conflicts ?? []) {
       const use = el("button", "candidate-decline-button", `Use ${displayIntakeValue(value)}`); use.type = "button";
       use.addEventListener("click", () => {
@@ -939,7 +939,7 @@ function renderAcquisitionStages(root) {
     }
     list.append(item);
   }
-  if (reread.remainingUnknownFieldIds.length) list.append(el("li", "", `${reread.remainingUnknownFieldIds.map(label).join(", ")} · remain Unknown; the bounded pass did not establish values.`));
+  if (reread.remainingUnknownFieldIds.length) list.append(el("li", "", `${reread.remainingUnknownFieldIds.map(intakeFieldLabel).join(", ")} · remain Unknown; the bounded pass did not establish values.`));
   details.append(list); root.append(details);
 }
 
@@ -958,7 +958,7 @@ function updateAcquisitionActions() {
   $("execute-local-reread").disabled = false;
 }
 
-function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContext?.sourceIngestion) {
+function renderSourceIngestionExceptions(root, ingestion, diagnostics) {
   const scope = ingestion?.repositoryScope;
   const exclusions = new Map(scope?.exclusions.map(({ path, reason }) => [path, reason]));
   if (scope) {
@@ -981,7 +981,10 @@ function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContex
   if (items.some(({ disposition, path, format }) => disposition === "PARSED" && (format === "DOCX" || /\/readme(?:\.[^/]+)?$/i.test(path)))) {
     root.append(el("p", "field-hint", "Context Only describes the assessment evidence role, not local Intake extraction. If a nested README or Word brief did not contribute the project name or purpose, review the declaration and the selected project. For multiple projects, select the intended project folder, include relevant standalone documents, and review the new scope. You can also enter the missing details yourself."));
   }
-  const exceptions = items.filter((item) => item.reasonCode !== MACOS_METADATA_REASON && (item.disposition !== "PARSED" || item.limitedEvidenceRole));
+  const diagnosticsByPath = new Map((diagnostics?.items ?? []).map((item) => [item.path, item]));
+  const needsDetail = (item) => item && (item.technicalLossScope !== "NONE" || item.states.includes("PRIVACY_BLOCKED"));
+  const exceptions = items.filter((item) => item.reasonCode !== MACOS_METADATA_REASON
+    && (item.disposition !== "PARSED" || item.limitedEvidenceRole || needsDetail(diagnosticsByPath.get(item.path))));
   if (!exceptions.length) return;
   const details = el("details", "discovery-candidate-details");
   details.append(el("summary", "", `Review ${exceptions.length} source ingestion exception(s)`));
@@ -991,7 +994,14 @@ function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContex
     const reason = item.scopeRulePath ? `${exclusions.get(item.scopeRulePath)} (rule: ${item.scopeRulePath}; potentially material)`
       : item.reasonCode === HANDOFF_REVIEW_ONLY ? HANDOFF_REVIEW_INSTRUCTION : label(item.reasonCode);
     const decision = item.limitedEvidenceRole ? `Limited evidence role: ${label(item.limitedEvidenceRole)}` : label(item.disposition);
-    list.append(el("li", "", `${item.path} · ${decision}${item.disposition === "PARSED" || item.limitedEvidenceRole === "DECLARATION_ONLY_HANDOFF" ? "" : ` · ${reason}`}`));
+    const diagnostic = diagnosticsByPath.get(item.path);
+    const notes = [];
+    if (item.disposition !== "PARSED" && item.limitedEvidenceRole !== "DECLARATION_ONLY_HANDOFF") notes.push(reason);
+    if (diagnostics && item.limitedEvidenceRole === "CONTEXT_ONLY") notes.push("Context is not eligible to support an assessment claim; local Intake contribution is separate.");
+    if (diagnostics && item.limitedEvidenceRole === "REFERENCE_ONLY") notes.push("Reference or example material does not supply Intake facts or assessment claims.");
+    if (diagnostic?.technicalLossReasonCodes.length) notes.push(diagnostic.technicalLossReasonCodes.map(label).join(", "));
+    if (diagnostic?.states.includes("PRIVACY_BLOCKED")) notes.push("Privacy screening blocked model use for this run.");
+    list.append(el("li", "", [item.path, decision, ...new Set(notes)].join(" · ")));
   }
   details.append(list); root.append(details);
 }
@@ -999,56 +1009,48 @@ function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContex
 function renderDiscovery(profile, dlpFindings = [], recheck = null, citationIndex = [], acquisitionDiagnostics = null) {
   latestSolutionProfile = profile;
   const citations = new Map(citationIndex.map((item) => [item.sourceUnitId, item]));
+  const sources = new Map((latestDiscoveryContext?.sourceManifest ?? []).map((item) => [item.id, item]));
+  const candidates = new Map((latestDiscoveryContext?.intakeCandidates?.candidates ?? []).map((item) => [item.fieldId, item]));
+  const ingestion = latestDiscoveryContext?.sourceIngestion;
   const root = $("discovery-results"); root.replaceChildren();
-  const heading = el("div", "discovery-heading");
-  heading.append(el("strong", "", "Detected Assessment Intake draft"), el("span", "", `${profile.sourceCount} parsed source(s) · ${dlpFindings.length} local screening indicator(s)`));
-  root.append(heading);
-  if (acquisitionDiagnostics) {
-    const counts = acquisitionDiagnostics.counts;
-    const diagnostics = el("div", "discovery-fact");
-    diagnostics.append(
-      el("strong", "", "Evidence acquisition diagnostics"),
-      el("span", "", `${counts.SELECTED} selected · ${counts.ACCEPTED} accepted · ${counts.PARSED} parsed · ${counts.CONTENT_EXTRACTED} content-extracted · ${counts.INTAKE_USEFUL} Intake-useful · ${latestDiscoveryContext?.sourceIngestion?.excludedCount ?? counts.EXCLUDED} excluded · ${counts.FAILED} failed · ${counts.PRIVACY_BLOCKED} privacy-blocked`),
-      el("small", "", `Technical loss: ${acquisitionDiagnostics.technicalLoss.count} source(s) (${acquisitionDiagnostics.technicalLoss.partialSourceCount} partially extracted, ${acquisitionDiagnostics.technicalLoss.unavailableSourceCount} unavailable). Genuine source silence: ${acquisitionDiagnostics.sourceSilence.count} source(s). GenAI: ${label(acquisitionDiagnostics.genAi.status)}.`)
-    );
-    root.append(diagnostics);
-  }
-  renderSourceIngestionExceptions(root);
+  renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics: acquisitionDiagnostics, screeningCount: dlpFindings.length });
+  renderSourceIngestionExceptions(root, ingestion, acquisitionDiagnostics);
   const credentialShapes = dlpFindings.filter((item) => ["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY"].includes(item.type)).length;
   const ambiguousAssignments = dlpFindings.filter((item) => item.type === "ASSIGNED_SECRET").length;
   if (credentialShapes || ambiguousAssignments) {
     root.append(el("p", "field-hint", `Local screening: ${credentialShapes} credential-shaped candidate(s); ${ambiguousAssignments} ambiguous sensitive assignment(s). Values were screened. These indicators require review and are not confirmed credentials.`));
   }
-  const fields = ["name", "accountableOwner", "intendedPurpose", "expectedValue", "jurisdictions", "roles", "users"];
+  const fields = ["name", "accountableOwner", "intendedPurpose", "currentStage", "targetStage", "expectedValue", "jurisdictions", "roles", "users"];
   const grid = el("div", "discovery-grid");
   for (const field of fields) {
     const fact = profile.fields[field]; const card = el("article", "discovery-fact");
-    card.append(el("span", "", label(field)), el("strong", "", fact?.value === null ? "Unknown" : Array.isArray(fact?.value) ? fact.value.join(", ") || "Unknown" : String(fact?.value ?? "Unknown")));
-    const sourceText = fact?.sourceUnitIds?.length ? fact.sourceUnitIds.map((id) => citations.get(id)).filter(Boolean).map((item) => `${item.path} · ${item.locator}`).join("; ") || `${fact.sourceUnitIds.length} cited source unit(s)` : "No documentary source located";
-    card.append(badge(fact?.status ?? "UNKNOWN"), el("small", "", sourceText));
+    const value = fact?.status === "UNKNOWN" ? "Unknown" : ["currentStage", "targetStage"].includes(field) && fact?.value ? label(fact.value) : displayIntakeValue(fact?.value);
+    card.append(el("span", "", intakeFieldLabel(field)), el("strong", "", value), badge(fact?.status ?? "UNKNOWN"),
+      el("small", "", intakeSourceReferences(fact, field, { citations, candidate: candidates.get(field), sources })));
     grid.append(card);
   }
   root.append(grid);
+  if (["intendedPurpose", "currentStage", "targetStage"].some((field) => profile.fields[field]?.status === "UNKNOWN")) {
+    root.append(el("p", "field-hint", "Review any unknown purpose or lifecycle stage before Intake approval. Analysis can document these gaps; it does not establish permitted use or permission to progress."));
+  }
   renderAcquisitionStages(root);
   if (latestDiscoveryContext?.packets?.length) {
-    const safePackage = el("details", "discovery-candidate-details");
-    const modelRouteAvailable = proposalProviders.length > 0;
-    safePackage.append(el("summary", "", modelRouteAvailable ? "Review safe package available for optional GenAI proposals" : "Review safe package · GenAI proposal route unavailable"));
-    const description = el("p", "field-hint", modelRouteAvailable
-      ? "Only these deterministic summaries can be sent by the optional proposal action. Raw documents, code, table values and image pixels remain local."
-      : `The privacy-safe package is ready, but no configured Solution Understanding model route has an available credential (${(modelReadiness.issueCodes ?? [modelReadiness.status]).map(label).join(", ")}). No provider call can be made. Raw documents, code, table values and image pixels remain local.`);
-    const units = el("ul", "discovery-candidates");
-    for (const packet of latestDiscoveryContext.packets) for (const unit of packet.preview ?? []) units.append(el("li", "", `${unit.path} · ${unit.locator}: ${unit.excerpt}`));
-    safePackage.append(description, units);
-    const eligibleFacts = latestDiscoveryContext.acquiredFacts?.facts?.filter((fact) => fact.genAiEligibility === "ELIGIBLE_CONTROLLED_VALUE") ?? [];
-    if (eligibleFacts.length) {
+    const eligibleFacts = latestDiscoveryContext.acquiredFacts?.facts?.filter((fact) => fact.genAiEligibility === "ELIGIBLE_CONTROLLED_VALUE");
+    const safePackage = renderProposalPreview(el, {
+      packets: latestDiscoveryContext.packets,
+      proposalRouteAvailable: proposalProviders.length > 0,
+      routeIssues: (modelReadiness.issueCodes ?? [modelReadiness.status]).map(label),
+      privacyBlocked: dlpFindings.some((item) => item.blocking),
+      eligibleFactCount: eligibleFacts?.length
+    });
+    if (eligibleFacts?.length) {
       safePackage.append(el("p", "field-hint", "Optional controlled facts are excluded unless you select them below. Free text, unknowns, conflicts and unsupported values cannot be selected."));
       const selections = el("div", "acquired-fact-selections");
       for (const fact of eligibleFacts) {
         const input = document.createElement("input"); input.type = "checkbox"; input.value = fact.id; input.dataset.acquiredFactId = fact.id;
         input.checked = latestDiscoveryContext.selectedAcquiredFactIds?.includes(fact.id) ?? false;
         const value = Array.isArray(fact.value) ? fact.value.map(label).join(", ") : typeof fact.value === "boolean" ? (fact.value ? "Yes" : "No") : label(fact.value);
-        const option = el("label", "check"); option.append(input, el("span", "", `${label(fact.fieldId)}: ${value}`)); selections.append(option);
+        const option = el("label", "check"); option.append(input, el("span", "", `${intakeFieldLabel(fact.fieldId)}: ${value}`)); selections.append(option);
       }
       safePackage.append(selections);
     }
@@ -1070,7 +1072,7 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
       const candidates = el("ul", "discovery-candidates");
       for (const candidate of actionCandidates) {
         const displayedValue = candidate.value || (candidate.status === "NOT_FOUND" ? "No information offered" : "No usable proposal");
-        const item = el("li", "", `${label(candidate.field)} · ${label(candidate.recommendation)}: ${displayedValue}. ${candidate.rationale}`);
+        const item = el("li", "", `${intakeFieldLabel(candidate.field)} · ${label(candidate.recommendation)}: ${displayedValue}. ${candidate.rationale}`);
         const field = intakeFieldRegistry.fields.find((entry) => entry.id === candidate.field);
         const proposedValue = field ? proposalFieldValue(field, candidate.value) : null;
         const actionable = field?.genAiProposalAllowed === true && candidate.status === "CANDIDATE" && ["REVIEW_REWRITE", "REVIEW_CANDIDATE"].includes(candidate.recommendation) && proposedValue !== null;
@@ -1132,6 +1134,7 @@ async function discoverCaseInformation() {
       intakeCandidates: preflight.intakeCandidates,
       acquiredFacts: preflight.acquiredFacts,
       sourceIngestion: preflight.sourceIngestion,
+      sourceManifest: preflight.sourceManifest,
       acquisitionDiagnostics: preflight.acquisitionDiagnostics,
       intakeGapAnalysis: preflight.intakeGapAnalysis,
       retrievalPlan: preflight.retrievalPlan,
@@ -1195,6 +1198,7 @@ async function refreshDiscoveryContext(runId) {
     citationIndex: view.citationIndex,
     intakeCandidates: view.intakeCandidates,
     acquiredFacts: view.acquiredFacts,
+    sourceManifest: view.sourceManifest,
     acquisitionDiagnostics: view.acquisitionDiagnostics,
     intakeGapAnalysis: view.intakeGapAnalysis,
     retrievalPlan: view.retrievalPlan,
@@ -1290,7 +1294,7 @@ async function requestAiProposals() {
   $("request-ai-proposals").disabled = true;
   $("skip-ai-proposals").disabled = true;
   setIntakeFlow("AI_VERIFICATION");
-  $("discovery-status").textContent = "Stage 3 of 5 · Sending only the reviewable safe summaries for optional GenAI proposals…";
+  $("discovery-status").textContent = "Stage 3 of 5 · Requesting optional GenAI proposals from eligible safe inputs…";
   let recheck;
   try {
     const selectedAcquiredFactIds = [...document.querySelectorAll("[data-acquired-fact-id]:checked")].map((input) => input.value);
@@ -1322,7 +1326,7 @@ async function requestAiProposals() {
   $("intake-enrichment-choice").classList.add("hidden");
   $("discovery-status").textContent = completed
     ? "Stage 4 of 5 · Supported proposals were prefilled into empty Intake fields and remaining empty topics were marked No information offered. Review and edit before selecting Approve content."
-    : recheck.status === "NO_GAPS" ? "No additional source-supported gaps were found; remaining empty topics were marked No information offered. Continue reviewing Intake."
+    : recheck.status === "NO_GAPS" ? "No fields were eligible for a proposal in this step. Remaining empty topics were marked No information offered; review them before approving Intake."
       : `Stage 4 of 5 · GenAI proposals were ${label(recheck.status).toLowerCase()}. Continue resolving the deterministic Intake manually.`;
   if (requestWording) await requestIntakeWording(runId, attempt);
 }

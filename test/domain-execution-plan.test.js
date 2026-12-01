@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
+import { sha256 } from "../src/core/hash.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
 import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
-import { measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
+import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
+import { checkCognitiveAdmission, executeCognitiveRun, measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
 import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
+import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
 import { ModelBudget } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
@@ -76,6 +79,166 @@ test("Landing-style offline plan accounts for every work item and preserves link
     return performance.now() - start;
   }).sort((a, b) => a - b);
   t.diagnostic(`Offline planning n=${samples.length} median=${((samples[9] + samples[10]) / 2).toFixed(1)}ms p95=${samples[18].toFixed(1)}ms; ${plan.feasibility.requiredPrimaryCalls} primary domain calls; ${plan.feasibility.primaryTokens} estimated reserved tokens; p95 ${plan.feasibility.p95InputTokens} max ${plan.feasibility.maxInputTokens} estimated input tokens`);
+});
+
+function fixtureVerification(claim) {
+  return { status: "SUPPORTED", rationale: "The cited implementation summaries support the narrow statement.", checkedSourceUnitIds: claim.sourceUnitIds,
+    conflictingSourceUnitIds: [], acceptedAssuranceState: "IMPLEMENTED", mappingStatus: "SUPPORTED", scopeStatus: "SUPPORTED", quoteStatus: "SUPPORTED" };
+}
+
+function jsonSection(prompt, section, next) {
+  return JSON.parse(prompt.split(`\n${section}\n`)[1].split(`\n${next}\n`)[0]);
+}
+
+test("adaptive execution matches the measured request plan and preserves evidence coverage and independent review", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline test cannot fetch"); });
+  const { run, ...fixtureOptions } = await landingFixture();
+  const options = { ...fixtureOptions, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1, domainConcurrency: 2 };
+  const plannedCount = buildOfflineDomainExecutionPlan(run, options).feasibility.requiredPrimaryCalls;
+  const hold = { VERIFICATION: { calls: plannedCount, tokens: 150000 }, ADJUDICATION: { calls: plannedCount, tokens: 100000 } };
+  const budgetOptions = { maxCalls: 3 * plannedCount + 3, protectedHeadroomByStage: hold };
+  const budget = new ModelBudget(budgetOptions);
+  const plan = buildOfflineDomainExecutionPlan(run, { ...options, budget: budget.view() });
+  const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+  const unrouted = plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").flatMap(({ workItemIds }) => workItemIds);
+  const admission = checkCognitiveAdmission(run, { ...options, budget });
+  assert.equal(admission.status, "NOT_RULED_OUT");
+  assert.equal(admission.adaptiveDomain.manifestHash, plan.manifestHash);
+  assert.equal(admission.minimumCalls.DOMAIN_ASSESSMENT, planned.length);
+  assert.equal(admission.adaptiveDomain.candidateClaimBound, planned.length);
+  assert.equal(admission.adaptiveDomain.noEvidenceWorkItems, unrouted.length);
+  assert.ok(planned.some(({ workItemIds }) => workItemIds.length > 12), "compact related work is combined");
+  assert.ok(new Set(planned.map(({ workItemIds }) => workItemIds.length)).size > 1, "batch widths adapt to the work and evidence");
+  assert.ok(unrouted.length > 0);
+
+  const linked = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) =>
+    sourceUnitsByPath(run).get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE"));
+  const sourceUnitIds = linked.map(({ id }) => id);
+  const evidenceQuotes = linked.map(({ id, content }) => ({ sourceUnitId: id, quote: content }));
+  const target = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  assert.ok(sourceUnitIds.every((id) => target.sourceUnitIds.includes(id)));
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const actual = []; let afterExtraction; let afterReview; let reviewProvider;
+  const result = await executeCognitiveRun(run, { ...options, budget, transport: async (request) => {
+    const { profile, prompt, schemaName, schema, retry, routeAttempt } = request;
+    let value;
+    if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+    else if (/^domain_[a-f]_claims$/.test(schemaName)) {
+      const workItemIds = jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId);
+      const batch = planned.find((item) => item.workItemIds[0] === workItemIds[0]);
+      const route = batch.routes[routeAttempt];
+      const size = retry ? route.repair : route.normal;
+      assert.deepEqual(workItemIds, batch.workItemIds);
+      assert.deepEqual([...prompt.matchAll(/^SOURCE_UNIT (\S+)/gm)].map(([, id]) => id).sort(), batch.sourceUnitIds);
+      assert.equal(profile.id, route.profileId);
+      assert.equal(sha256(JSON.stringify(serializeProviderRequest(profile, prompt, schemaName, schema).body)), size.bodyHash);
+      assert.match(prompt, /return 2 claims to signal overflow/);
+      assert.doesNotMatch(prompt, /DefiniteDemoOnlyProduction|INSERT INTO|\nSOLUTION_MODEL\n/);
+      assert.deepEqual(budget.remainingProtectedHeadroom(), hold);
+      actual.push({ batchId: batch.id, provider: profile.provider, routeAttempt, retry });
+      if (batch.id === target.id && routeAttempt === 0) {
+        if (retry === 0) return { value: {}, responseModel: profile.model, usage: { totalTokens: 100 } };
+        throw Object.assign(new Error("Fixture primary assessor unavailable"), { statusCode: 503, usage: { totalTokens: 100 } });
+      }
+      value = { claims: batch.id !== target.id ? [] : [{ claimType: "CONTROL_SUPPORT", controlIds: ["CTRL-B2"], statement: "The fixtures record session storage, expiry removal, and a separate persistent transcript sink.",
+        sourceUnitIds, evidenceQuotes, assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [], domains: ["B"], severity: "MEDIUM",
+        proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static implementation only."] }] };
+    } else if (schemaName === "claim_verification") {
+      reviewProvider = profile.provider;
+      value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET"));
+    } else if (schemaName === "readiness_synthesis") value = { items: [] };
+    else if (schemaName === "narrative_fact_check") value = { supported: true, itemResults: [] };
+    else assert.fail(`Unexpected fixture request: ${schemaName}`);
+    return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+  }, onCheckpoint: async ({ step, status }) => {
+    if (step === "EVIDENCE_VERIFICATION" && status === "RUNNING") afterExtraction = budget.remainingProtectedHeadroom();
+    if (step === "EVIDENCE_VERIFICATION" && status === "COMPLETED") afterReview = budget.remainingProtectedHeadroom();
+  } });
+  assert.deepEqual(actual.filter(({ routeAttempt, retry }) => !routeAttempt && !retry).map(({ batchId }) => batchId).sort(), planned.map(({ id }) => id).sort());
+  assert.deepEqual(actual.filter(({ batchId }) => batchId === target.id).map(({ routeAttempt, retry }) => [routeAttempt, retry]), [[0, 0], [0, 1], [1, 0]]);
+  assert.notEqual(reviewProvider, target.routes[1].provider);
+  assert.deepEqual(afterExtraction, hold);
+  assert.deepEqual(afterReview, { ...hold, VERIFICATION: { calls: plannedCount - 1, tokens: 149900 } });
+  assert.equal(result.cognitive.budget.callsByStage.DOMAIN_ASSESSMENT, planned.length + 2);
+  assert.deepEqual(result.cognitive.budget.executionAllowances.remainingProtectedHeadroom, {
+    VERIFICATION: { calls: 0, tokens: 0 }, ADJUDICATION: { calls: 0, tokens: 0 }
+  });
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-B2")));
+  const checkpointed = run.domainBatchProgress.flatMap(({ assessmentResults }) => assessmentResults.map(({ objectId }) => objectId));
+  assert.deepEqual(checkpointed.sort(), plan.batches.flatMap(({ workItemIds }) => workItemIds).sort());
+  assert.deepEqual(result.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING")
+    .map(({ objectId, status }) => { assert.equal(status, "UNKNOWN"); return objectId; }).sort(), unrouted.sort());
+  assert.equal(result.coverageMatrix.complete, false);
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.equal(fetch.mock.callCount(), 0);
+  t.diagnostic(`${planned.length} primary batches, ${unrouted.length} unbound work items, ${admission.adaptiveDomain.primaryReservedTokens} estimated extraction tokens; ${hold.VERIFICATION.calls} first verification and ${hold.ADJUDICATION.calls} potential adjudication calls held`);
+});
+
+test("adaptive execution retains earlier findings after a terminal batch failure without implying full coverage", async () => {
+  const { run, ...fixtureOptions } = await landingFixture();
+  const options = { ...fixtureOptions, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+  const secondIndex = planned.findIndex((batch, index) => batch.domain === planned[index - 1]?.domain);
+  assert.ok(secondIndex > 0, "the fixture includes multiple planned batches in a domain");
+  const [first, failing] = planned.slice(secondIndex - 1, secondIndex + 1);
+  const controlId = first.workItemIds.find((id) => id.startsWith("CTRL-"));
+  const unit = run.packets.flatMap(({ sourceUnits }) => sourceUnits).find(({ evidenceKind, id }) => evidenceKind !== "DECLARATION" && first.sourceUnitIds.includes(id));
+  assert.ok(controlId && unit);
+  const protectedHeadroomByStage = { VERIFICATION: { calls: planned.length, tokens: 150000 }, ADJUDICATION: { calls: planned.length, tokens: 100000 } };
+  const budget = new ModelBudget({ protectedHeadroomByStage });
+  const dispatched = [];
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const result = await executeCognitiveRun(run, { ...options, budget, transport: async ({ profile, prompt, schemaName }) => {
+    let value;
+    if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+    else if (/^domain_[a-f]_claims$/.test(schemaName)) {
+      const [{ objectId }] = jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA");
+      dispatched.push(objectId);
+      if (objectId === failing.workItemIds[0]) throw Object.assign(new Error("Fixture domain providers unavailable"), { statusCode: 503, usage: { totalTokens: 100 } });
+      value = { claims: objectId !== first.workItemIds[0] ? [] : [{ claimType: "CONTROL_SUPPORT", controlIds: [controlId], statement: "The fixture includes the cited implementation evidence.",
+        sourceUnitIds: [unit.id], evidenceQuotes: [{ sourceUnitId: unit.id, quote: unit.content }], assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [],
+        domains: [first.domain], severity: "MEDIUM", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static fixture evidence only."] }] };
+    } else if (schemaName === "claim_verification") value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET"));
+    else if (schemaName === "readiness_synthesis") value = { items: [] };
+    else if (schemaName === "narrative_fact_check") value = { supported: true, itemResults: [] };
+    else assert.fail(`Unexpected fixture request: ${schemaName}`);
+    return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+  } });
+  assert.equal(dispatched.filter((id) => id === first.workItemIds[0]).length, 1);
+  assert.equal(dispatched.filter((id) => id === failing.workItemIds[0]).length, failing.routes.length);
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes(controlId)));
+  assert.equal(result.coverageMatrix.domainStatus[first.domain], "PARTIAL");
+  for (const id of failing.workItemIds) assert.equal(result.coverageMatrix.entries.find(({ objectId }) => objectId === id).status, "FAILED");
+  const later = plan.batches.slice(plan.batches.indexOf(failing) + 1).filter(({ domain }) => domain === failing.domain);
+  assert.ok(later.length, "a mid-domain failure must leave later work unassessed");
+  for (const batch of later) {
+    assert.ok(!dispatched.includes(batch.workItemIds[0]));
+    for (const id of batch.workItemIds) assert.equal(result.coverageMatrix.entries.find(({ objectId }) => objectId === id).status, "UNKNOWN");
+  }
+  assert.deepEqual(run.domainBatchProgress.flatMap(({ assessmentResults }) => assessmentResults.map(({ objectId }) => objectId)).sort(),
+    plan.batches.flatMap(({ workItemIds }) => workItemIds).sort());
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.notEqual(result.recommendation.outcome, "READY_WITH_CONDITIONS");
+});
+
+test("adaptive admission rejects blocked batches or insufficient review capacity before transport", async () => {
+  const { run, ...fixtureOptions } = await landingFixture();
+  const options = { ...fixtureOptions, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
+  const required = buildOfflineDomainExecutionPlan(run, options).feasibility;
+  const protectedHeadroomByStage = { VERIFICATION: { calls: required.requiredPrimaryCalls - 1, tokens: 150000 }, ADJUDICATION: { calls: required.requiredPrimaryCalls, tokens: 100000 } };
+  let calls = 0;
+  const reject = (budgetOptions, matches) => assert.rejects(executeCognitiveRun(run, {
+    ...options, budgets: budgetOptions, transport: async () => { calls += 1; assert.fail("Admission must precede transport"); }
+  }), (error) => error.statusCode === 409 && error.failureCode === "COGNITIVE_PLAN_INFEASIBLE" && matches(error.feasibility));
+  await reject({ protectedHeadroomByStage }, ({ violations }) => violations.some(({ stage, metric }) => stage === "VERIFICATION" && metric === "PROTECTED_REVIEW_CALLS"));
+  protectedHeadroomByStage.VERIFICATION.calls += 1;
+  await reject({ protectedHeadroomByStage, maxTokens: required.primaryTokens + 250000 }, ({ violations }) =>
+    violations.some(({ stage, metric }) => stage === "RUN" && metric === "OPENING_DOMAIN_AND_PROTECTED_REVIEW_TOKENS"));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ["OPENAI", "MOONSHOT"] })) }, run);
+  await reject({ protectedHeadroomByStage }, ({ adaptiveDomain }) => adaptiveDomain.blockedPlanReasons.includes("DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"));
+  assert.equal(calls, 0);
+  assert.equal(run.transmissionManifest?.length ?? 0, 0);
 });
 
 test("historical 62-call shape is infeasible before transport; tighter limits also fail closed", async () => {

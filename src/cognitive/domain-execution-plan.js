@@ -5,10 +5,10 @@ import { deniesProviderClaims } from "../intake/evidence-qualification.js";
 import { DOMAIN_CLAIMS_SCHEMA, validateExecutionApproval } from "./contracts.js";
 import { assessmentWorkItems } from "./integrity.js";
 import { validateExecutionPacketManifest } from "./preflight.js";
-import { plannedDomainPrompt } from "./prompts.js";
+import { packetHash, plannedDomainPrompt, PROMPT_VERSIONS } from "./prompts.js";
 import { describeRenderedAttempt, ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt } from "./provider-client.js";
 
-export const DOMAIN_EXECUTION_PLAN_VERSION = "domain-execution-plan-1.0.0";
+export const DOMAIN_EXECUTION_PLAN_VERSION = "domain-execution-plan-1.1.0";
 const TARGET_INPUT_TOKENS = 8_000;
 const MAX_INPUT_TOKENS = 12_000;
 const MAX_WORK_ITEMS = 24;
@@ -51,6 +51,30 @@ function scopedCriteria(knowledge, domain, workItems) {
     requirements: knowledge.requirements.filter((item) => item.domain === domain && ids.has(item.id))
       .map(({ id, title, authority, interpretation, applicability }) => ({ id, title, authority, interpretation, applicability }))
   };
+}
+
+function selectedPackets(run, sourceUnitIds) {
+  const selected = new Set(sourceUnitIds);
+  return run.packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => selected.has(unit.id)) }))
+    .filter((packet) => packet.sourceUnits.length);
+}
+
+function batchRequest(domain, workItems, packets, knowledge, maxClaims) {
+  return {
+    prompt: plannedDomainPrompt({ domain, assessmentWorkItems: workItems, packets, criteria: scopedCriteria(knowledge, domain, workItems), maxClaims }),
+    schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA, maxClaims,
+    packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.adaptiveDomain
+  };
+}
+
+export function adaptiveDomainBatchRequest(run, batch, workItems, { knowledge, policy, maxDomainClaimsPerBatch }) {
+  const packets = selectedPackets(run, batch.sourceUnitIds);
+  const allowed = new Set(batch.routes.map(({ profileId }) => profileId));
+  const candidates = policy.candidates(DOMAIN_STAGE, { allowedProviders: sorted(batch.routes.map(({ provider }) => provider)) });
+  const profiles = batch.routes.map(({ profileId }) => candidates.find(({ id }) => id === profileId));
+  invariant(profiles.length && profiles.every(Boolean) && allowed.size === profiles.length, "Adaptive domain batch routes changed");
+  const [profile, ...fallbackProfiles] = profiles;
+  return { packets, request: { ...batchRequest(batch.domain, workItems, packets, knowledge, maxDomainClaimsPerBatch), profile, fallbackProfiles, plannedAttempts: batch.routes } };
 }
 
 function workGroups(workItems, criterionObjects) {
@@ -112,7 +136,9 @@ export function evaluateDomainFeasibility(batches, budget, { domainConcurrency =
   };
 }
 
-export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3 } = {}) {
+export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3, maxDomainClaimsPerBatch } = {}) {
+  invariant(maxDomainClaimsPerBatch === undefined || (Number.isSafeInteger(maxDomainClaimsPerBatch) && maxDomainClaimsPerBatch > 0
+    && maxDomainClaimsPerBatch < Number.MAX_SAFE_INTEGER), "Invalid domain batch claim bound");
   validateExecutionPacketManifest(run);
   const approval = new Map(validateExecutionApproval(run.approval, run).approvedPackets.map(({ packetId, providers }) => [packetId, new Set(providers)]));
   const allUnits = run.packets.flatMap((packet) => packet.sourceUnits);
@@ -137,11 +163,10 @@ export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget
     const base = { id: stableId("domain-batch", { domain, workItemIds }), domain, workItemIds };
     if (!selectedIds.size) return { ...base, status: "NO_ROUTED_EVIDENCE", sourceUnitIds: [], routes: [] };
     if (declaration) selectedIds.add(declaration.id);
-    const packets = run.packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => selectedIds.has(unit.id)) })).filter((packet) => packet.sourceUnits.length);
-    const schemaName = `domain_${domain.toLowerCase()}_claims`;
-    const prompt = plannedDomainPrompt({ domain, assessmentWorkItems: workItems, packets, criteria: scopedCriteria(knowledge, domain, workItems) });
+    const packets = selectedPackets(run, selectedIds);
+    const baseRequest = batchRequest(domain, workItems, packets, knowledge, maxDomainClaimsPerBatch);
     const routes = batchRoutes(policy, approval, packets).map(({ profile, verifierRoutes }) => {
-      const request = { profile, prompt, schemaName, schema: DOMAIN_CLAIMS_SCHEMA, preserveEvidence: true };
+      const request = { ...baseRequest, profile, preserveEvidence: true };
       return {
         profileId: profile.id, provider: profile.provider, model: profile.model, verifierRoutes,
         normal: measuredAttempt(request), repair: measuredAttempt({ ...request, repair: true })
@@ -176,6 +201,7 @@ export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget
   const usedIds = new Set(batches.filter(({ status }) => status === "PLANNED").flatMap(({ sourceUnitIds }) => sourceUnitIds));
   const payload = {
     version: DOMAIN_EXECUTION_PLAN_VERSION, snapshotHash: run.approvedIntake.snapshotHash,
+    ...(maxDomainClaimsPerBatch === undefined ? {} : { maxDomainClaimsPerBatch }),
     executionPacketManifestHash: run.executionPacketManifest.manifestHash,
     providerApprovalHash: sha256([...approval.entries()].map(([id, providers]) => [id, sorted(providers)])),
     criteriaHash: sha256({ version: knowledge.version, workItemsByDomain, controls: knowledge.controls, requirements: knowledge.requirements, antiPatterns: knowledge.antipatterns }),

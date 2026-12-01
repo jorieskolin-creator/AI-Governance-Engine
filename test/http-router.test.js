@@ -294,16 +294,17 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
   assert.doesNotMatch(stdout, /Router Integration Case|current-architecture\.html|fallback provider routing/);
 });
 
-test("HTTP execution rejects a shortfall with protected review capacity before queueing or fetching", async () => {
+async function assertHttpReviewShortfall(adaptive) {
   const port = await availablePort();
   const baseUrl = new URL(`http://127.0.0.1:${port}`);
   const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
-  const headroom = { VERIFICATION: { calls: 47, tokens: 100000 }, ADJUDICATION: { calls: 1, tokens: 10000 } };
+  const headroom = { VERIFICATION: { calls: adaptive ? 24 : 47, tokens: 100000 }, ADJUDICATION: { calls: adaptive ? 24 : 1, tokens: 10000 } };
   const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
     cwd: repositoryRoot,
     env: {
       PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
       COGNITIVE_MAX_CALLS_PER_RUN: "48", COGNITIVE_PROTECTED_REVIEW_HEADROOM: JSON.stringify(headroom), COGNITIVE_QUEUE_POLL_MS: "10",
+      ...(adaptive ? { COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1" } : {}),
       OPENAI_API_KEY: "[redacted]]", XAI_API_KEY: "[redacted]]", MOONSHOT_API_KEY: "[redacted]]"
     },
     stdio: ["ignore", "pipe", "ignore"]
@@ -330,11 +331,17 @@ test("HTTP execution rejects a shortfall with protected review capacity before q
     }) });
     assert.equal(execute.status, 409);
     assert.equal(execute.body.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
-    const { status, minimumCalls, protectedHeadroomByStage, violations } = execute.body.feasibility;
+    const { status, minimumCalls, protectedHeadroomByStage, adaptiveDomain, violations } = execute.body.feasibility;
     assert.equal(status, "DOES_NOT_FIT");
     assert.ok(minimumCalls.DOMAIN_ASSESSMENT > 0);
     assert.equal(minimumCalls.RUN, 3 + minimumCalls.DOMAIN_ASSESSMENT);
-    assert.ok(minimumCalls.RUN <= 48, "the fixed work would not be rejected without the hold");
+    assert.ok(minimumCalls.RUN <= 48, "the primary work alone is below the run cap");
+    if (adaptive) {
+      assert.equal(adaptiveDomain.candidateClaimBound, minimumCalls.DOMAIN_ASSESSMENT);
+      assert.ok(adaptiveDomain.primaryReservedTokens > 0);
+      assert.ok(adaptiveDomain.noEvidenceWorkItems > 0);
+      assert.deepEqual(adaptiveDomain.blockedPlanReasons, []);
+    } else assert.equal(adaptiveDomain, undefined);
     assert.deepEqual(protectedHeadroomByStage, headroom);
     assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: minimumCalls.SOLUTION_UNDERSTANDING + minimumCalls.DOMAIN_ASSESSMENT + 48, limit: 48 }]);
     assert.match(execute.body.error, /narrower assessment scope/);
@@ -349,7 +356,10 @@ test("HTTP execution rejects a shortfall with protected review capacity before q
     await exited;
   }
   assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|cognitive_execution_(?:queued|started)/);
-});
+}
+
+test("HTTP fixed execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(false));
+test("HTTP adaptive execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(true));
 
 test("production HTTP process starts on local unpublished knowledge when the manifest URL is unset", async () => {
   const port = await availablePort();

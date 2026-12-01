@@ -164,7 +164,7 @@ export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudge
     "Optional pre-domain calls require a Boolean workload assumption");
   invariant(claimVerificationSamples == null || workload.estimates?.claimVerification == null,
     "Specify either claim verification samples or a supplied claimVerification estimate");
-  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
+  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget, maxDomainClaimsPerBatch: maxDomainClaimsPerBatch ?? undefined });
   if (maxDomainClaimsPerBatch != null) {
     candidateClaims = domainPlan.batches.filter(({ status }) => status === "PLANNED").length * maxDomainClaimsPerBatch;
     invariant(countIsValid(candidateClaims), "Invalid modeled candidate claim count");

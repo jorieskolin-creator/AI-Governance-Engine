@@ -11,6 +11,7 @@ export const PROMPT_VERSIONS = Object.freeze({
   routing: "semantic-routing-2.0.0",
   domain: "domain-assessment-3.2.0",
   boundedDomain: "domain-assessment-bounded-1.0.0",
+  adaptiveDomain: "domain-assessment-adaptive-1.0.0",
   verification: "claim-verification-3.0.0",
   rescan: "targeted-rescan-3.0.0",
   adjudication: "claim-adjudication-3.0.0",
@@ -123,8 +124,12 @@ ${stableStringify(context)}
 END_SAFE_DOMAIN_GAP_CONTEXT`;
 }
 
+function claimLimitInstruction(maxClaims) {
+  return maxClaims === undefined ? "" : `\nCLAIM LIMIT: The Engine can verify up to ${maxClaims} candidate claims in this batch. If more material claims are supported, return ${maxClaims + 1} claims to signal overflow so the Engine can mark the whole batch unassessed. Do not suppress either contradictory evidence or claims to fit the limit.\n`;
+}
+
 export function domainPrompt({ domain, dossier, solutionModel, packets, controls, requirements, antiPatterns, assessmentWorkItems = [], declaredRisks = [], comparisonSummary = null, domainStagePacket = null, maxClaims }) {
-  const overflowInstruction = maxClaims === undefined ? "" : `\nCLAIM LIMIT: The Engine can verify up to ${maxClaims} candidate claims in this batch. If more material claims are supported, return ${maxClaims + 1} claims to signal overflow so the Engine can mark the whole batch unassessed. Do not suppress either contradictory evidence or claims to fit the limit.\n`;
+  const overflowInstruction = claimLimitInstruction(maxClaims);
   return `${TRUST_PREAMBLE}
 
 Task: assess governance domain ${domain}: ${DOMAINS[domain]}.${overflowInstruction}
@@ -162,11 +167,13 @@ ${renderUnits(packets)}
 END_SOURCE_PACKET`;
 }
 
-export function plannedDomainPrompt({ domain, criteria, assessmentWorkItems, packets }) {
+export function plannedDomainPrompt({ domain, criteria, assessmentWorkItems, packets, maxClaims }) {
   return `${TRUST_PREAMBLE}
 
-Task: assess only the listed work items for ${domain}: ${DOMAINS[domain]}. Criteria define what to inspect, not evidence of what this solution does. Produce candidate claims, not legal, readiness or approval decisions. Return no claim when supporting evidence is missing or outside scope. An empty claim list does not establish absence.
-Each claim must identify its listed work item, supply the applicable parent control or anti-pattern IDs, and cite an exact short quote from every cited source-unit ID. Do not invent finding definitions or finding states. Inspect conflicting and linked artifacts together; do not prefer a safe-looking declaration over contradictory evidence. Approved Intake is declaration only. Static implementation and test code cannot prove a test ran, operation, or legal compliance. An absence test requires a passing execution record with scoped method, date, system version, result and limitations. When evidence is thin, state its limits rather than making a positive control claim.
+Task: assess only the listed work items for ${domain}: ${DOMAINS[domain]}.${claimLimitInstruction(maxClaims)}
+Criteria define what to inspect, not evidence of what this solution does. Inspect every listed item without rewriting or merging its question. Produce candidate claims, not legal, readiness or approval decisions. Return no claim when supporting evidence is missing or outside scope. An empty claim list does not establish absence.
+Each claim must identify its listed work item, supply applicable parent IDs in controlIds or antiPatternIds, and cite an exact short quote from every cited source-unit ID. For capability questions also supply the capability and question IDs in assessmentObjectIds. Supply all schema fields; use empty arrays for no mappings and null for an inapplicable finding state or absence test. Do not invent finding definitions or states.
+Inspect conflicting and linked artifacts together; do not prefer a safe-looking declaration over contradictory evidence. Consider the scope and precise behavior recorded in sanitized implementation summaries, including data writes, retention and deletion, provider and autonomy boundaries, and human checks. Keyword overlap, fixture values, target designs and approved Intake are not implementation evidence. Static implementation and test code cannot prove a test ran, operation, or legal compliance. An absence test requires a passing execution record with scoped method, date, system version, result and limitations. When evidence is thin, state its limits rather than making a positive control claim.
 
 ASSESSMENT_WORK_ITEMS
 ${stableStringify(assessmentWorkItems)}

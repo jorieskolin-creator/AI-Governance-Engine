@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
-import { validateExecutionApproval } from "../src/cognitive/contracts.js";
+import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
 import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
+import { measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
 import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
 import { ModelBudget } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
@@ -189,6 +190,50 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   assert.notEqual(plan.manifestHash, constrained.manifestHash);
   const repeat = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
   assert.deepEqual(repeat, plan);
+});
+
+test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline scenario cannot fetch"); });
+  const { run, ...options } = await landingFixture();
+  const byPath = sourceUnitsByPath(run);
+  const units = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"]
+    .map((path) => byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE"));
+  const [extractor, fallbackExtractor] = options.policy.candidates("DOMAIN_ASSESSMENT");
+  const candidate = (profile, cited) => createGovernanceClaim({ claimType: "CONTROL_SUPPORT", statement: "Synthetic sizing candidate for session records.",
+    sourceUnitIds: cited.map(({ id }) => id), evidenceQuotes: cited.map(({ id, content }) => ({ sourceUnitId: id, quote: content })),
+    controlIds: ["CTRL-B2"], antiPatternIds: [], requirementIds: [], domains: ["B"]
+  }, { provider: profile.provider, model: profile.model, profileId: profile.id, domain: "B" });
+  const claims = [candidate(extractor, units.slice(0, 1)), candidate(fallbackExtractor, units)];
+  const [twoRoutes, oneRoute] = claims.map((claim) => measureOfflineClaimVerification(run, claim, options).routes);
+  assert.equal(twoRoutes.length, 2);
+  assert.equal(oneRoute.length, 1);
+  assert.equal(oneRoute[0].provider, twoRoutes[1].provider, "a fallback can occupy the first position for a different extractor");
+  assert.ok(oneRoute[0].normal.estimatedInputTokens > twoRoutes[0].normal.estimatedInputTokens);
+  const { claimVerification: supplied, ...estimates } = testWorkload.estimates;
+  const claimVerificationSamples = { claims, primaryElapsedMs: 1250, contingencyAttemptElapsedMs: 4000 };
+  const workload = { ...testWorkload, candidateClaims: 3, solutionFactVerification: false, estimates, claimVerificationSamples };
+  const build = (scenario) => buildOfflineWholeRunExecutionPlan(run, { ...options, budget: new ModelBudget(modeledLimits).view(), workload: scenario });
+  const plan = build(workload);
+  const envelope = (index, kind) => {
+    const sizes = [twoRoutes[index]?.[kind], oneRoute[index]?.[kind]].filter(Boolean);
+    return { estimatedInputTokens: Math.max(...sizes.map((size) => size.estimatedInputTokens)),
+      reservedOutputTokens: Math.max(...sizes.map((size) => size.reservedOutputTokens)), elapsedMs: 4000 };
+  };
+  const allEligibleAttempts = [0, 1].flatMap((index) => [envelope(index, "normal"), envelope(index, "repair")]);
+  const primary = { ...allEligibleAttempts[0], elapsedMs: 1250 };
+  assert.deepEqual(plan.sampledClaimVerification, { sampleCount: 2, primary, allEligibleAttempts });
+  assert.equal(plan.volumeAssumptions.candidateClaims, 3);
+  assert.equal(plan.status, "MODELED_ENVELOPE_FITS_OFFLINE");
+  assert.equal(plan.authorizesExecution, false);
+  const tokens = ({ estimatedInputTokens, reservedOutputTokens }) => estimatedInputTokens + reservedOutputTokens;
+  assert.deepEqual(plan.primary.stages.VERIFICATION, { calls: 3, tokens: 3 * tokens(primary), elapsedMs: 3750 });
+  assert.deepEqual(plan.independentReviewHeadroom.requiredByStage.VERIFICATION, { calls: 3, tokens: 3 * tokens(primary) });
+  assert.equal(plan.contingency.stages.VERIFICATION.calls, 3 * (allEligibleAttempts.length + 2));
+  assert.equal(plan.contingency.stages.VERIFICATION.tokens, 3 * (allEligibleAttempts.reduce((total, item) => total + tokens(item), 0) + 3000));
+  assert.doesNotMatch(JSON.stringify(plan), /Synthetic sizing candidate|SOURCE_PACKET|INSERT INTO/);
+  assert.throws(() => build({ ...workload, claimVerificationSamples: { ...claimVerificationSamples, primaryElapsedMs: undefined } }), /require explicit primary and contingency attempt times/);
+  assert.throws(() => build({ ...workload, estimates: { ...estimates, claimVerification: supplied } }), /Specify either claim verification samples/);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("extraction and review holds can exceed the run cap even when the primary work and holds each fit", async () => {

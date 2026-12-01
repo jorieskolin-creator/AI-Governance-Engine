@@ -4,7 +4,7 @@ import {
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
-import { applyQuestionCheckboxChoice, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "/intake-controls.js";
+import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
@@ -1572,11 +1572,13 @@ async function postJson(path, body = undefined, retried = false) {
   if (!retried && response.status === 401 && value.failureCode === "WRITE_ACCESS_REQUIRED" && await ensureWriteAccess()) {
     return postJson(path, body, true);
   }
-  if (!response.ok) throw new Error(requestFailureMessage(value));
+  if (!response.ok) throw new Error(requestFailureMessage(value, response.status));
   return value;
 }
 
-function requestFailureMessage(value) {
+function requestFailureMessage(value, httpStatus) {
+  const admissionRejection = describeAnalysisAdmissionRejection(value, httpStatus);
+  if (admissionRejection) return admissionRejection;
   const message = value.detail || value.error || "Cognitive assessment failed";
   const code = value.failureCode ? ` (${label(value.failureCode)})` : "";
   const readiness = value.readiness ?? (value.failureCode === "MODEL_ROUTE_UNAVAILABLE" ? modelReadiness : null);
@@ -1657,7 +1659,7 @@ async function runAssessment() {
   $("error").classList.add("hidden");
   $("start-analysis-button").disabled = true;
   $("progress").classList.remove("hidden");
-  setProgress("Preparing AI analysis", "Checking the approved Intake revision and evidence.");
+  setProgress("Checking whether analysis can start", "Checking the approved Intake revision and evidence.");
   try {
     const currentRunResponse = await fetch(`/api/v2/runs/${encodeURIComponent(runId)}`);
     const currentRun = await currentRunResponse.json();
@@ -1667,11 +1669,12 @@ async function runAssessment() {
       throw new Error(currentRun.error || "Raw evidence is unavailable after recovery. Re-upload source material to create a new Intake draft.");
     }
     if (approvedIntakeRevision?.snapshotHash !== snapshotHash || currentRun.approvedIntake?.snapshotHash !== snapshotHash) throw new Error("The approved Intake revision is no longer current.");
-    setIntakeFlow("ASSESSMENT");
-    if (["QUEUED", "RUNNING"].includes(currentRun.status)) {
-      await waitForRun(runId);
-    } else if (currentRun.status !== "COMPLETED") {
-      await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash });
+    if (currentRun.status !== "COMPLETED") {
+      if (!["QUEUED", "RUNNING"].includes(currentRun.status)) {
+        await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash });
+        if (runId !== activeRunId) return;
+      }
+      setIntakeFlow("ASSESSMENT");
       await waitForRun(runId);
     }
     if (runId !== activeRunId) return;

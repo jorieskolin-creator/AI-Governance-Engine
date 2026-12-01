@@ -67,6 +67,58 @@ export function renderProposalPreview(el, { packets, proposalRouteAvailable, rou
   return details;
 }
 
+const admissionStages = {
+  RUN: "Whole run", SOLUTION_UNDERSTANDING: "Solution understanding", DOMAIN_ASSESSMENT: "Domain assessment",
+  VERIFICATION: "Independent verification", ADJUDICATION: "Adjudication", SYNTHESIS: "Synthesis", FACT_CHECK: "Final fact check"
+};
+const admissionMetrics = {
+  CALLS: "calls", PROTECTED_REVIEW_CALLS: "calls reserved for independent review",
+  SINGLE_REQUEST_RESERVED_TOKENS: "reserved tokens for the opening request",
+  PRIMARY_DOMAIN_RESERVED_TOKENS: "reserved tokens for primary domain batches",
+  OPENING_AND_PROTECTED_REVIEW_TOKENS: "reserved tokens for the opening request and independent review",
+  OPENING_DOMAIN_AND_PROTECTED_REVIEW_TOKENS: "reserved tokens for the opening request, primary domain batches, and independent review"
+};
+const blockedBatchReasons = {
+  DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE: "At least one batch has no approved route with independent verification.",
+  DOMAIN_BATCH_COMPLEXITY_LIMIT: "At least one batch exceeds the work-item complexity limit.",
+  DOMAIN_REQUEST_TOO_LARGE: "At least one batch exceeds the request-size limit."
+};
+
+export function describeAnalysisAdmissionRejection(value, httpStatus) {
+  if (httpStatus !== 409 || value?.failureCode !== "COGNITIVE_PLAN_INFEASIBLE") return null;
+  const details = new Set();
+  const feasibility = value.feasibility;
+  if (feasibility?.status === "DOES_NOT_FIT") {
+    for (const violation of Array.isArray(feasibility.violations) ? feasibility.violations : []) {
+      const { stage, metric, required, limit } = violation ?? {};
+      if (typeof stage !== "string" || !Object.hasOwn(admissionStages, stage) ||
+        !Number.isSafeInteger(required) || !Number.isSafeInteger(limit) || limit < 0 || required <= limit) continue;
+      const label = admissionStages[stage];
+      if (metric === "PROTECTED_REVIEW_TOKENS" && limit === 0) {
+        // This is a presence check, not a one-token estimate of verification work.
+        details.add(`${label}: no tokens are reserved for independent review.`);
+      } else if (typeof metric === "string" && Object.hasOwn(admissionMetrics, metric)) {
+        details.add(`${label}: the admission check requires capacity for at least ${required} ${admissionMetrics[metric]}; limit ${limit}.`);
+        if (stage === "RUN" && metric === "CALLS") {
+          const primary = feasibility.minimumCalls?.RUN;
+          if (Number.isSafeInteger(primary) && primary > 0 && primary < required) {
+            details.add(`The modeled primary plan lists ${primary} calls on its own. The admission requirement also protects capacity for independent review.`);
+          }
+        }
+      }
+    }
+    const reasons = feasibility.adaptiveDomain?.blockedPlanReasons;
+    for (const reason of Array.isArray(reasons) ? reasons : []) {
+      if (typeof reason === "string" && Object.hasOwn(blockedBatchReasons, reason)) details.add(blockedBatchReasons[reason]);
+    }
+  }
+  return [
+    "Analysis was not queued. This request did not send assessment evidence to providers or produce a readiness recommendation.",
+    ...(details.size ? details : ["The current assessment plan did not pass the admission check."]),
+    "Your approved Intake and reviewed evidence scope are unchanged. Keep relevant evidence in scope and ask the assessment owner to review the plan before retrying."
+  ].join(" ");
+}
+
 export function applyQuestionCheckboxChoice(changed, choices) {
   if (!changed.checked) return;
   for (const choice of choices) {

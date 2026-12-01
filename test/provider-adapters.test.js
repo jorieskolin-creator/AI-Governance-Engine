@@ -4,7 +4,7 @@ import { acquisitionAssistancePolicy, COGNITIVE_PROVIDERS, modelPolicy, modelPol
 import {
   normalizeProviderResponse, providerAdapter, providerHeaders, serializeProviderRequest
 } from "../src/cognitive/provider-adapters.js";
-import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import { describeRenderedAttempt, ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import {
   DISCOVERY_RECHECK_SCHEMA, DOMAIN_CLAIMS_SCHEMA, DOMAIN_GAP_RETRIEVAL_SCHEMA, FACT_CHECK_SCHEMA,
   INTAKE_RETRIEVAL_PLANNER_SCHEMA, ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA,
@@ -232,27 +232,55 @@ test("planned rendered requests reject route, model, body, size and timeout drif
   }
 });
 
-test("unsuccessful responses retain reported usage and never treat unavailable usage as zero", async (t) => {
-  const policy = candidatePolicy(credentials);
-  const profile = policy.choose("VERIFICATION");
-  const input = { profile, prompt: "safe packet", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
-  const outcomes = [
-    () => Response.json({ error: { message: "opaque-provider-detail" }, usage: { total_tokens: 0 } }, { status: 400 }),
-    () => Response.json({ status: "incomplete", usage: { total_tokens: 12 } }),
-    () => { throw new DOMException("opaque-timeout-detail", "TimeoutError"); }
-  ];
-  const client = new StructuredModelClient({ policy });
-  t.mock.method(globalThis, "fetch", async () => outcomes.shift()());
-  for (let index = 0; index < 3; index += 1) await assert.rejects(client.generate(input));
-  assert.deepEqual(client.traces.map((trace) => [trace.failureCode, trace.usage?.totalTokens ?? null]), [
-    ["PROVIDER_INVALID_REQUEST", 0], ["PROVIDER_OUTPUT_INCOMPLETE", 12], ["PROVIDER_TIMEOUT", null]
-  ]);
-  assert.ok(!JSON.stringify(client.traces).includes("opaque-"));
-  assert.equal(client.budget.view().reportedTokens, 12);
-  assert.equal(client.budget.view().unknownUsageAttempts, 1);
-  const { estimatedInputTokens, reservedOutputTokens } = client.traces[2].requestSize;
-  assert.equal(client.budget.view().estimatedTokensCharged, estimatedInputTokens + reservedOutputTokens);
-  assert.equal(client.budget.view().inFlightTokens, 0);
+test("every adapter distinguishes invalid requests, incomplete output and timeout in safe traces", async (t) => {
+  const env = { ...credentials, ANTHROPIC_API_KEY: "synthetic-adapter-only", GOOGLE_API_KEY: "synthetic-adapter-only" };
+  const policies = [candidatePolicy(env), candidatePolicy({ ...env, COGNITIVE_PROVIDER_PROFILE: "OPENAI_ANTHROPIC_GOOGLE" })];
+  const incomplete = {
+    RESPONSES: (model) => ({ model, status: "incomplete", usage: { total_tokens: 12 } }),
+    CHAT_COMPLETIONS: (model) => ({ model, choices: [{ finish_reason: "length" }], usage: { total_tokens: 12 } }),
+    MESSAGES: (model) => ({ model, stop_reason: "max_tokens", usage: { input_tokens: 4, output_tokens: 8 } }),
+    GENERATE_CONTENT: (model) => ({ modelVersion: `models/${model}`, candidates: [{ finishReason: "MAX_TOKENS" }], usageMetadata: { totalTokenCount: 12 } })
+  };
+  let outcomes;
+  const fetch = t.mock.method(globalThis, "fetch", async () => outcomes.shift()());
+  for (const provider of COGNITIVE_PROVIDERS) {
+    const policy = policies.find(({ profiles }) => profiles.some((profile) => profile.provider === provider));
+    const profile = policy.profiles.find((route) => route.provider === provider);
+    const protocol = providerAdapter(provider).protocol;
+    const responseModel = `${profile.model}-fixture-revision`;
+    const zeroUsage = protocol === "GENERATE_CONTENT" ? { usageMetadata: { totalTokenCount: 0 } }
+      : protocol === "MESSAGES" ? { usage: { input_tokens: 0, output_tokens: 0 } } : { usage: { total_tokens: 0 } };
+    outcomes = [
+      () => Response.json({ ...zeroUsage, error: { message: "opaque-provider-detail" } }, { status: 400 }),
+      () => Response.json(incomplete[protocol](responseModel)),
+      () => { throw new DOMException("opaque-timeout-detail", "TimeoutError"); },
+      () => Response.json(incomplete[protocol]("opaque-unexpected-model"))
+    ];
+    const input = { profile, prompt: "opaque-fixture-prompt", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+    const client = new StructuredModelClient({ policy });
+    for (let index = 0; index < 3; index += 1) await assert.rejects(client.generate(input));
+    await assert.rejects(client.generate(input), (error) => error.responseModel === null);
+    assert.deepEqual(client.traces.map((trace) => [trace.failureCode, trace.responseModel, trace.usage?.totalTokens ?? null]), [
+      ["PROVIDER_INVALID_REQUEST", null, 0], ["PROVIDER_OUTPUT_INCOMPLETE", responseModel, 12], ["PROVIDER_TIMEOUT", null, null],
+      ["PROVIDER_OUTPUT_INCOMPLETE", null, 12]
+    ], provider);
+    for (const trace of client.traces) {
+      assert.equal(trace.status, "FAILED");
+      assert.equal(trace.configuredModel, profile.model);
+      assert.equal(trace.parameters.effort, profile.effort);
+      assert.equal(trace.parameters.maxOutputTokens, profile.maxOutputTokens);
+      assert.ok(trace.parameters.timeoutMs > 0 && trace.parameters.timeoutMs <= PROVIDER_TIMEOUT_MS);
+      assert.ok(trace.latencyMs >= 0);
+      assert.equal(trace.outputHash, null);
+    }
+    assert.doesNotMatch(JSON.stringify(client.traces), /opaque-|synthetic-adapter-only/);
+    assert.equal(client.budget.view().reportedTokens, 24);
+    assert.equal(client.budget.view().unknownUsageAttempts, 1);
+    const { estimatedInputTokens, reservedOutputTokens } = client.traces[2].requestSize;
+    assert.equal(client.budget.view().estimatedTokensCharged, estimatedInputTokens + reservedOutputTokens);
+    assert.equal(client.budget.view().inFlightTokens, 0);
+  }
+  assert.equal(fetch.mock.callCount(), COGNITIVE_PROVIDERS.length * 4);
 });
 
 test("the canonical provider catalog contains the registered text-only adapters", () => {
@@ -423,7 +451,26 @@ test("both presets serialize the real schemas on every configured primary and fa
     for (const profile of profiles) for (const canonical of stageSchemas[profile.stage]) {
       const request = renderProviderAttempt({ profile, prompt: "Safe synthetic packet", schemaName: "result", schema: canonical });
       const body = JSON.parse(request.body);
-      assert.equal(body.model ?? profile.model, profile.model);
+      const protocol = providerAdapter(profile.provider).protocol;
+      if (protocol === "GENERATE_CONTENT") {
+        assert.ok(request.url.endsWith(`/${encodeURIComponent(profile.model)}:generateContent`));
+        assert.deepEqual(body.generationConfig.thinkingConfig, { thinkingLevel: profile.effort.toUpperCase(), includeThoughts: false });
+        assert.equal(body.generationConfig.responseMimeType, "application/json");
+        assert.deepEqual(body.generationConfig.responseJsonSchema, canonical);
+      } else {
+        assert.equal(body.model, profile.model);
+        if (protocol === "MESSAGES") {
+          assert.deepEqual(body.thinking, { type: "adaptive" });
+          assert.equal(body.output_config.effort, profile.effort);
+          assert.equal(body.output_config.format.type, "json_schema");
+          assert.deepEqual(body.output_config.format.schema.required, canonical.required);
+        } else {
+          const format = protocol === "RESPONSES" ? body.text.format : body.response_format.json_schema;
+          assert.equal(protocol === "RESPONSES" ? body.reasoning.effort : body.reasoning_effort, profile.effort);
+          assert.equal(format.strict, true);
+          assert.deepEqual(format.schema, canonical);
+        }
+      }
       assert.equal(body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens ?? body.generationConfig?.maxOutputTokens, profile.maxOutputTokens);
       assert.ok(!request.body.includes('"temperature":'));
       assert.equal(request.size.serializedBytes, Buffer.byteLength(request.body));

@@ -140,7 +140,7 @@ export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudge
   invariant(candidateClaims == null || maxDomainClaimsPerBatch == null, "Specify either a candidate claim count or a domain batch claim bound");
   invariant([ambiguousRouting, solutionFactVerification].every((value) => value == null || typeof value === "boolean"),
     "Optional pre-domain calls require a Boolean workload assumption");
-  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
+  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget, maxDomainClaimsPerBatch: maxDomainClaimsPerBatch ?? undefined });
   if (maxDomainClaimsPerBatch != null) {
     candidateClaims = domainPlan.batches.filter(({ status }) => status === "PLANNED").length * maxDomainClaimsPerBatch;
     invariant(countIsValid(candidateClaims), "Invalid modeled candidate claim count");

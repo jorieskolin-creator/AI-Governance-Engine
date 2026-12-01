@@ -1,4 +1,4 @@
-import { DOMAINS } from "../contracts.js";
+import { DOMAINS, invariant } from "../contracts.js";
 import { assessVerifiedSolution } from "../engine.js";
 import { sha256, stableId } from "../core/hash.js";
 import {
@@ -6,6 +6,7 @@ import {
   ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA, SOLUTION_MODEL_SCHEMA,
   SYNTHESIS_SCHEMA, validateExecutionApproval, VERIFICATION_SCHEMA
 } from "./contracts.js";
+import { adaptiveDomainBatchRequest, buildOfflineDomainExecutionPlan } from "./domain-execution-plan.js";
 import { COGNITIVE_PROVIDERS } from "./provider-adapters.js";
 import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
 import { modelPolicy } from "./model-policy.js";
@@ -869,18 +870,27 @@ function assessmentStagePackets(run) {
     : buildDomainStagePackets({ packets: run.packets, dlpFindings: run.dlpFindings, sourceIngestion: run.sourceIngestion });
 }
 
-// Check necessary conditions for the fixed-batch pipeline that will actually run. A passing check
-// is not a reservation or a proof: verification, adjudication and final prompts depend on responses.
-export function checkCognitiveAdmission(run, { knowledge, policy, budget }) {
-  validateExecutionPacketManifest(run);
-  const sourceUnits = allUnits(run.packets);
+function fixedDomainCallCount(run, knowledge, sourceUnits) {
   const { routes } = localRouting(sourceUnits);
   const { domains } = assessmentStagePackets(run);
-  const domainBatches = Object.keys(DOMAINS).reduce((total, domain) => {
+  return Object.keys(DOMAINS).reduce((total, domain) => {
     if (!rawPacketsForDomain(run, routes, domain, domains[domain]).length) return total;
     return total + batches(assessmentWorkItems(knowledge, run.dossier, domain)).length;
   }, 0);
-  // Semantic routing can degrade to local routing, so it is not counted as mandatory.
+}
+
+// Check the applicable primary plan before transport. Contingencies, review request sizes, and
+// elapsed time may depend on responses; admission is not a runtime reservation or a guarantee.
+function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDomainBatching = false, domainConcurrency, maxDomainClaimsPerBatch }) {
+  validateExecutionPacketManifest(run);
+  const sourceUnits = allUnits(run.packets);
+  if (adaptiveDomainBatching) invariant(maxDomainClaimsPerBatch !== undefined, "Adaptive domain batching requires a domain batch claim bound");
+  const adaptivePlan = adaptiveDomainBatching ? buildOfflineDomainExecutionPlan(run, {
+    knowledge, policy, budget: budget.view(), domainConcurrency, maxDomainClaimsPerBatch
+  }) : null;
+  const domainBatches = adaptivePlan ? adaptivePlan.feasibility.requiredPrimaryCalls : fixedDomainCallCount(run, knowledge, sourceUnits);
+  const blockedPlanReasons = adaptivePlan ? unique(adaptivePlan.batches.filter(({ status }) => status === "BLOCKED").map(({ reason }) => reason)) : [];
+  // The adaptive plan uses local bindings only; fixed-mode semantic routing can degrade to local routing.
   const minimumCalls = { SOLUTION_UNDERSTANDING: 1, DOMAIN_ASSESSMENT: domainBatches, SYNTHESIS: 1, FACT_CHECK: 1 };
   const violations = [];
   const check = (stage, metric, required, limit) => {
@@ -895,19 +905,63 @@ export function checkCognitiveAdmission(run, { knowledge, policy, budget }) {
   const beforeReviewRelease = minimumCalls.SOLUTION_UNDERSTANDING + minimumCalls.DOMAIN_ASSESSMENT;
   check("RUN", "CALLS", Math.max(total, beforeReviewRelease + protectedReview.calls), budget.maxCalls);
   for (const [stage, count] of Object.entries(minimumCalls)) check(stage, "CALLS", count, budget.maxCallsByStage[stage]);
-  if (!violations.length) {
+  const candidateClaimBound = adaptivePlan ? adaptivePlan.batches.filter(({ status }) => status === "PLANNED").length * maxDomainClaimsPerBatch : 0;
+  invariant(Number.isSafeInteger(candidateClaimBound), "Invalid modeled candidate claim count");
+  if (adaptivePlan) {
+    check("DOMAIN_ASSESSMENT", "PRIMARY_DOMAIN_RESERVED_TOKENS", adaptivePlan.feasibility.primaryTokens,
+      Math.min(budget.maxTokens, budget.maxTokensByStage.DOMAIN_ASSESSMENT ?? Infinity));
+    for (const stage of ["VERIFICATION", "ADJUDICATION"]) {
+      check(stage, "PROTECTED_REVIEW_CALLS", candidateClaimBound, protectedHeadroomByStage[stage]?.calls ?? 0);
+      if (candidateClaimBound) check(stage, "PROTECTED_REVIEW_TOKENS", 1, protectedHeadroomByStage[stage]?.tokens ?? 0);
+    }
+  }
+  if (!violations.length && !blockedPlanReasons.length) {
     const { request } = openingSolutionRequest(run, policy, assessmentPromptContext(run, sourceUnits));
     const { estimatedInputTokens, reservedOutputTokens } = renderProviderAttempt({ ...request, preserveEvidence: true }).size;
     const openingTokens = estimatedInputTokens + reservedOutputTokens;
     check(request.profile.role, "SINGLE_REQUEST_RESERVED_TOKENS", openingTokens,
       Math.min(budget.maxTokens, budget.maxTokensByStage[request.profile.role] ?? Infinity));
-    // The opening attempt cannot draw from an independent review hold.
-    if (!violations.length && protectedReview.tokens) {
+    // Neither the opening attempt nor domain extraction can draw from the independent review holds.
+    if (!violations.length && adaptivePlan) {
+      check("RUN", "OPENING_DOMAIN_AND_PROTECTED_REVIEW_TOKENS", openingTokens + adaptivePlan.feasibility.primaryTokens + protectedReview.tokens, budget.maxTokens);
+    } else if (!violations.length && protectedReview.tokens) {
       check("RUN", "OPENING_AND_PROTECTED_REVIEW_TOKENS", openingTokens + protectedReview.tokens, budget.maxTokens);
     }
   }
-  return { status: violations.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT", minimumCalls: { RUN: total, ...minimumCalls },
-    ...(Object.keys(protectedHeadroomByStage).length ? { protectedHeadroomByStage } : {}), violations };
+  const adaptiveDomain = adaptivePlan ? {
+    manifestHash: adaptivePlan.manifestHash, candidateClaimBound, blockedPlanReasons,
+    noEvidenceWorkItems: adaptivePlan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE")
+      .reduce((count, { workItemIds }) => count + workItemIds.length, 0),
+    primaryReservedTokens: adaptivePlan.feasibility.primaryTokens, allEligibleAttempts: adaptivePlan.feasibility.allEligibleAttempts
+  } : null;
+  const feasibility = { status: violations.length || blockedPlanReasons.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT",
+    minimumCalls: { RUN: total, ...minimumCalls },
+    ...(Object.keys(protectedHeadroomByStage).length ? { protectedHeadroomByStage } : {}),
+    ...(adaptiveDomain ? { adaptiveDomain } : {}), violations };
+  return { feasibility, adaptivePlan };
+}
+
+export function checkCognitiveAdmission(run, options) {
+  return prepareCognitiveAdmission(run, options).feasibility;
+}
+
+export function assertCognitiveFeasibility(feasibility) {
+  if (feasibility.status === "NOT_RULED_OUT") return;
+  const violation = feasibility.violations[0];
+  let detail = "A required batch cannot be rendered with its evidence and independent provider routes.";
+  if (violation) {
+    const { stage, metric, required, limit } = violation;
+    const scope = stage === "RUN" ? "Whole run" : stage.replaceAll("_", " ").toLowerCase();
+    const resource = {
+      CALLS: "calls", PROTECTED_REVIEW_CALLS: "protected review calls", PROTECTED_REVIEW_TOKENS: "configured protected review tokens",
+      OPENING_AND_PROTECTED_REVIEW_TOKENS: "tokens for the opening request and independent review",
+      OPENING_DOMAIN_AND_PROTECTED_REVIEW_TOKENS: "tokens for the opening request, primary domain batches, and independent review"
+    }[metric] ?? "reserved request tokens";
+    detail = `${scope}: requires at least ${required} ${resource}; limit ${limit}.`;
+  }
+  throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${detail} Review a narrower assessment scope or request a separately approved allowance.`), {
+    statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE", feasibility
+  });
 }
 
 export async function executeCognitiveRun(run, options = {}) {
@@ -917,6 +971,13 @@ export async function executeCognitiveRun(run, options = {}) {
   }
   const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
   const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
+  let adaptivePlan = null;
+  if (options.adaptiveDomainBatching) {
+    invariant(client.budget === budget, "Adaptive domain batching requires the admitted execution budget");
+    const admission = prepareCognitiveAdmission(run, { ...options, knowledge, policy, budget });
+    assertCognitiveFeasibility(admission.feasibility);
+    adaptivePlan = admission.adaptivePlan;
+  }
   const failedStages = []; const verificationRecords = []; const findingLockRecords = []; const adjudicatedClaims = []; const unresolvedClaims = []; const reanalysisTrace = []; const integrityIncidents = [];
   const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
   if (run.approvedIntake) validateExecutionPacketManifest(run);
@@ -972,7 +1033,7 @@ export async function executeCognitiveRun(run, options = {}) {
   const stagePacketManifest = assessmentStagePackets(run);
   run.domainStagePackets = stagePacketManifest;
   await beginOrchestrationStep(run, "PACKET_ROUTING", onCheckpoint);
-  if (routing.ambiguous.length) {
+  if (!adaptivePlan && routing.ambiguous.length) {
     try {
       const ambiguousPackets = run.packets.map((packet) => ({ ...packet, sourceUnits: packet.sourceUnits.filter((unit) => routing.ambiguous.includes(unit)) })).filter((packet) => packet.sourceUnits.length);
       const profiles = profilesForPackets(policy, "ROUTING", run, ambiguousPackets, { requireAll: false });
@@ -983,8 +1044,10 @@ export async function executeCognitiveRun(run, options = {}) {
     } catch (error) { rethrowFatal(error); run.trace.push({ stage: "PACKET_ROUTING", status: "SEMANTIC_FALLBACK", at: new Date().toISOString(), error: error.message }); }
     for (const unit of routing.ambiguous) if (!routing.routes.has(unit.id)) routing.routes.set(unit.id, Object.keys(DOMAINS));
   }
-  stage(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash });
-  await finishOrchestrationStep(run, "PACKET_ROUTING", "COMPLETED", { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash }, onCheckpoint);
+  const routingDetail = { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash,
+    ...(adaptivePlan ? { adaptivePlanHash: adaptivePlan.manifestHash, reason: "DETERMINISTIC_WORK_ITEM_ROUTING" } : {}) };
+  stage(run, "PACKET_ROUTING", "COMPLETED", routingDetail);
+  await finishOrchestrationStep(run, "PACKET_ROUTING", "COMPLETED", routingDetail, onCheckpoint);
 
   stage(run, "DOMAIN_ASSESSMENT", "RUNNING");
   await beginOrchestrationStep(run, "DOMAIN_ASSESSMENT", onCheckpoint);
@@ -1007,51 +1070,82 @@ export async function executeCognitiveRun(run, options = {}) {
     stage(run, `DOMAIN_${domain}`, "RUNNING");
     const workItems = assessmentWorkItems(knowledge, run.dossier, domain);
     const domainStagePacket = stagePacketManifest.domains[domain];
-    const rawPackets = rawPacketsForDomain(run, routing.routes, domain, domainStagePacket);
-    if (!rawPackets.length) {
-      const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: "NO_EVIDENCE_FOUND", scope: "NO_RELEVANT_EVIDENCE_PACKET" }));
-      stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: domainStagePacket?.signalState ?? "NO_RELEVANT_PACKET", assessedObjectCount: assessmentResults.length });
-      return { domain, status: "COMPLETED", claims: [], assessmentResults };
+    let fixedProfiles = []; let fixedPackets = [];
+    if (!adaptivePlan) {
+      const rawPackets = rawPacketsForDomain(run, routing.routes, domain, domainStagePacket);
+      if (!rawPackets.length) {
+        const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: "NO_EVIDENCE_FOUND", scope: "NO_RELEVANT_EVIDENCE_PACKET" }));
+        stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: domainStagePacket?.signalState ?? "NO_RELEVANT_PACKET", assessedObjectCount: assessmentResults.length });
+        return { domain, status: "COMPLETED", claims: [], assessmentResults };
+      }
+      fixedProfiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, rawPackets, { requireAll: false });
+      fixedPackets = packetsForDomain(run, fixedProfiles[0].provider, routing.routes, domain, domainStagePacket);
+      if (!fixedPackets.length) throw new Error(`No approved evidence packet is available to the selected ${domain} assessor`);
     }
-    const profiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, rawPackets, { requireAll: false });
-    const packets = packetsForDomain(run, profiles[0].provider, routing.routes, domain, domainStagePacket);
-    if (!packets.length) throw new Error(`No approved evidence packet is available to the selected ${domain} assessor`);
-    const created = []; const assessmentResults = []; let lastProfile = profiles[0];
-    const sentUnits = allUnits(packets);
-    const workBatches = batches(workItems);
-    for (const [index, batch] of workBatches.entries()) {
+    const workItemById = new Map(workItems.map((item) => [item.objectId, item]));
+    const workBatches = adaptivePlan ? adaptivePlan.batches.filter((batch) => batch.domain === domain)
+      .map((plan) => ({ plan, items: plan.workItemIds.map((id) => workItemById.get(id)) }))
+      : batches(workItems).map((items) => ({ items }));
+    const notAttempted = ({ plan, items }) => items.map(({ objectId }) => ({ objectId, status: "NOT_ATTEMPTED",
+      scope: plan?.status === "NO_ROUTED_EVIDENCE" ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NOT_ATTEMPTED_AFTER_BATCH_FAILURE" }));
+    const created = []; const assessmentResults = []; let lastProfile = fixedProfiles[0];
+    for (const [index, workBatch] of workBatches.entries()) {
       checkActive();
       await checkpointTail;
       checkActive();
-      const batchId = stableId("domain-result-batch", { domain, workItemIds: batch.map(({ objectId }) => objectId) });
-      const scopedKnowledge = knowledgeForWorkItems(knowledge, domain, batch);
+      const { plan, items: batch } = workBatch;
+      const batchId = plan?.id ?? stableId("domain-result-batch", { domain, workItemIds: batch.map(({ objectId }) => objectId) });
+      if (plan?.status === "NO_ROUTED_EVIDENCE") {
+        const outcomes = notAttempted(workBatch);
+        await checkpointBatch({ batchId, domain, status: "COMPLETED", assessmentResults: outcomes, provisionalClaims: [] });
+        assessmentResults.push(...outcomes);
+        continue;
+      }
+      let packets = fixedPackets;
       let output;
       try {
-        output = await generateWithEvidence(client, run, `DOMAIN_${domain}`, packets, {
-          profile: profiles[0], fallbackProfiles: profiles.slice(1),
-          prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
-            declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
-            comparisonSummary,
-            domainStagePacket, maxClaims: maxDomainClaimsPerBatch }),
-          schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA, maxClaims: maxDomainClaimsPerBatch,
-          packetHash: packetHash(packets), promptVersion: maxDomainClaimsPerBatch === undefined ? PROMPT_VERSIONS.domain : PROMPT_VERSIONS.boundedDomain
-        });
+        let request;
+        if (plan) {
+          ({ packets, request } = adaptiveDomainBatchRequest(run, plan, batch, { knowledge, policy, maxDomainClaimsPerBatch }));
+        } else {
+          const scopedKnowledge = knowledgeForWorkItems(knowledge, domain, batch);
+          request = {
+            profile: fixedProfiles[0], fallbackProfiles: fixedProfiles.slice(1),
+            prompt: domainPrompt({ domain, dossier: run.dossier, solutionModel, packets, ...scopedKnowledge, assessmentWorkItems: batch,
+              declaredRisks: declaredRisks.filter((row) => row.mappedObjects.some((id) => id.replace(/^AP-/, "").startsWith(domain))),
+              comparisonSummary, domainStagePacket, maxClaims: maxDomainClaimsPerBatch }),
+            schemaName: `domain_${domain.toLowerCase()}_claims`, schema: DOMAIN_CLAIMS_SCHEMA, maxClaims: maxDomainClaimsPerBatch,
+            packetHash: packetHash(packets), promptVersion: maxDomainClaimsPerBatch === undefined ? PROMPT_VERSIONS.domain : PROMPT_VERSIONS.boundedDomain
+          };
+        }
+        output = await generateWithEvidence(client, run, `DOMAIN_${domain}`, packets, request);
       } catch (error) {
         rethrowFatal(error);
         const failureCode = classifyCognitiveFailure(error).code;
         const failed = batch.map(({ objectId }) => ({ objectId, status: "FAILED", scope: failureCode }));
-        const notAttempted = workBatches.slice(index + 1).flat().map(({ objectId }) => ({ objectId, status: "NOT_ATTEMPTED", scope: "NOT_ATTEMPTED_AFTER_BATCH_FAILURE" }));
-        await checkpointBatch({ batchId, domain, status: "FAILED", failureCode, assessmentResults: [...failed, ...notAttempted], provisionalClaims: [] });
-        return { domain, status: index > 0 ? "PARTIAL" : "FAILED", error: failureCode, claims: created, assessmentResults: [...assessmentResults, ...failed, ...notAttempted] };
+        const later = workBatches.slice(index + 1).flatMap(notAttempted);
+        await checkpointBatch({ batchId, domain, status: "FAILED", failureCode, assessmentResults: [...failed, ...later], provisionalClaims: [] });
+        return { domain, status: assessmentResults.some(({ status }) => status !== "NOT_ATTEMPTED") ? "PARTIAL" : "FAILED",
+          error: failureCode, claims: created, assessmentResults: [...assessmentResults, ...failed, ...later] };
       }
       checkActive();
       lastProfile = output.profile;
+      const sentUnits = allUnits(packets);
+      const batchScope = plan ? new Set(batch.flatMap(({ objectId, parentId }) => [objectId, parentId])) : null;
+      if (batchScope) for (const { id, authoringObjectId } of knowledge.controls) {
+        if (batchScope.has(id) && authoringObjectId) batchScope.add(authoringObjectId);
+      }
       const provisionalClaims = [];
       for (const candidate of output.value.claims) {
         try {
           const claim = createGovernanceClaim(candidate, { provider: output.profile.provider, model: output.profile.model, profileId: output.profile.id, domain });
           stampCanonicalObjectIds(claim, knowledge);
           const mapping = validateClaimMappings(claim, knowledge); if (!mapping.valid) throw new Error(mapping.issues.join("; "));
+          if (batchScope && (claim.domains.length !== 1 || claim.domains[0] !== domain ||
+            [...claim.requirementIds, ...claim.controlIds, ...claim.antiPatternIds, ...claim.assessmentObjectIds, ...claim.findingDefinitionIds].some((id) => !batchScope.has(id)))) {
+            run.trace.push({ stage: `DOMAIN_${domain}`, status: "CLAIM_REJECTED", at: new Date().toISOString(), failureCode: "CLAIM_OUTSIDE_BATCH_WORK_ITEMS" });
+            continue;
+          }
           const invalid = localInvalidVerification(claim, sentUnits);
           if (invalid) {
             verificationRecords.push(verificationRecord(claim, null, invalid, "LOCAL_BATCH_EVIDENCE_INTEGRITY"));
@@ -1066,8 +1160,10 @@ export async function executeCognitiveRun(run, options = {}) {
       created.push(...provisionalClaims);
       assessmentResults.push(...outcomes);
     }
-    stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: created.length, assessedObjectCount: assessmentResults.length });
-    return { domain, status: "COMPLETED", profile: lastProfile, claims: created, assessmentResults };
+    const assessedObjectCount = assessmentResults.filter(({ status }) => status !== "NOT_ATTEMPTED").length;
+    const status = assessedObjectCount < assessmentResults.length ? "PARTIAL" : "COMPLETED";
+    if (status === "COMPLETED") stage(run, `DOMAIN_${domain}`, status, { claimCount: created.length, assessedObjectCount });
+    return { domain, status, profile: lastProfile, claims: created, assessmentResults };
   });
   for (const result of domainResults.filter((item) => item.status !== "COMPLETED")) {
     failedStages.push(`DOMAIN_ASSESSMENT:${result.domain}`);

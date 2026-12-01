@@ -7,7 +7,7 @@ import { loadKnowledgeSnapshot, knowledgeManifestView } from "./knowledge/provid
 import { SAMPLE_REQUEST } from "./sample.js";
 import { validateExecutionApproval } from "./cognitive/contracts.js";
 import { confirmPreflightDossier, createPreflight, publicDiscoveryView, publicPreflightView, validateExecutionPacketManifest } from "./cognitive/preflight.js";
-import { checkCognitiveAdmission, executeCognitiveRun } from "./cognitive/pipeline.js";
+import { assertCognitiveFeasibility, checkCognitiveAdmission, executeCognitiveRun } from "./cognitive/pipeline.js";
 import { ModelBudget } from "./cognitive/provider-client.js";
 import { acquisitionAssistancePolicy, MODEL_POLICY_VIEW_VERSION, modelPolicy, modelPolicyReadiness, publicModelPolicy, publicModelRoleSlots, requiredGovernanceProviders } from "./cognitive/model-policy.js";
 import { createRunStore } from "./cognitive/run-persistence.js";
@@ -46,6 +46,7 @@ const cognitiveQueuePollMs = positiveEnvNumber("COGNITIVE_QUEUE_POLL_MS", 1000);
 const contentTypes = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml" };
 
 const executionBudgetOptions = configuredExecutionBudgetOptions();
+const domainExecutionOptions = configuredDomainExecutionOptions();
 const knowledge = await loadKnowledgeSnapshot();
 validateQuestionnaireAgainstRegistry(knowledge.intakeQuestionnaire);
 const runStore = await createRunStore();
@@ -185,25 +186,28 @@ function configuredExecutionBudgetOptions() {
   }
 }
 
+function configuredDomainExecutionOptions() {
+  const domainConcurrency = positiveEnvNumber("COGNITIVE_MAX_CONCURRENCY", 3);
+  const configured = process.env.COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH?.trim();
+  if (!configured) return { domainConcurrency };
+  const maxDomainClaimsPerBatch = Number(configured);
+  if (!Number.isSafeInteger(maxDomainClaimsPerBatch) || maxDomainClaimsPerBatch < 1 || maxDomainClaimsPerBatch === Number.MAX_SAFE_INTEGER) {
+    throw new Error("Invalid COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: use a positive integer claim bound");
+  }
+  if (!Number.isInteger(domainConcurrency) || domainConcurrency > 6) throw new Error("Adaptive COGNITIVE_MAX_CONCURRENCY must be between 1 and 6");
+  return { adaptiveDomainBatching: true, domainConcurrency, maxDomainClaimsPerBatch };
+}
+
 function newExecutionBudget() {
   return new ModelBudget(executionBudgetOptions);
 }
 
 function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
-  let feasibility;
-  try { feasibility = checkCognitiveAdmission(run, { knowledge, policy, budget }); }
+  try { assertCognitiveFeasibility(checkCognitiveAdmission(run, { knowledge, policy, budget, ...domainExecutionOptions })); }
   catch (error) {
     if (safeFailureCode(error) === "MODEL_ROUTE_UNAVAILABLE") error.statusCode ??= 503;
     throw error;
   }
-  if (feasibility.status === "NOT_RULED_OUT") return;
-  const { stage, metric, required, limit } = feasibility.violations[0];
-  const scope = stage === "RUN" ? "Whole run" : stage.replaceAll("_", " ").toLowerCase();
-  const resource = metric === "CALLS" ? "calls"
-    : metric === "OPENING_AND_PROTECTED_REVIEW_TOKENS" ? "tokens for the opening request and independent review" : "reserved request tokens";
-  throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${scope}: requires at least ${required} ${resource}; limit ${limit}. Review a narrower assessment scope or request a separately approved allowance.`), {
-    statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE", feasibility
-  });
 }
 
 async function enqueueCognitiveRun(run, request, expectedSnapshotHash) {
@@ -272,21 +276,21 @@ async function startClaimedCognitiveRun(run) {
   void (async () => {
     let cancelled = false;
     try {
-      // Recheck against this worker's actual limits, including jobs queued before admission checks existed.
+      // Recheck against the actual worker budget. Adaptive execution rechecks when it builds its bound plan.
       const budget = newExecutionBudget();
-      assertCognitiveAdmission(run, policy, budget);
+      if (!domainExecutionOptions.adaptiveDomainBatching) assertCognitiveAdmission(run, policy, budget);
       await executeCognitiveRun(run, {
         knowledge,
         policy,
         budget,
+        ...domainExecutionOptions,
         signal: controller.signal,
         onCheckpoint: async ({ step, status, kind }) => {
           if (!await runStore.renewLease(run.id)) throw Object.assign(new Error("Cognitive execution lease could not be renewed"), { failureCode: "ORCHESTRATION_LEASE_LOST", fatal: true });
           await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
           const event = kind === "DOMAIN_BATCH" ? "cognitive_batch_checkpoint" : "cognitive_step_checkpoint";
           logOperational(status === "FAILED" ? "ERROR" : status === "PARTIAL" ? "WARN" : "INFO", event, { runId: run.id, runStatus: run.status, runStage: run.stage, step, stepStatus: status });
-        },
-        domainConcurrency: positiveEnvNumber("COGNITIVE_MAX_CONCURRENCY", 3)
+        }
       });
     } catch (error) {
       const failure = classifyCognitiveFailure(error);

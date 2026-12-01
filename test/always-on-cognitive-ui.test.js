@@ -75,17 +75,19 @@ test("retrieval suggestions and local candidates have separate explicit UI autho
 test("ZIP source containers require explicit local extraction", () => {
   assert.match(index, /ZIP archives are not opened: extract them locally and select the extracted folder/);
   assert.match(app, /ZIP archive\(s\) must be extracted locally and selected as a folder/);
-  assert.match(app, /Review all omissions before submission/);
+  assert.match(app, /\$\{entries.length - included - excluded - skipped\} need review/);
   assert.match(app, /previewSelectedSources\(\)/);
 });
 
 test("repository inventory review precedes file acquisition and scope edits reset Intake approval", () => {
   assert.match(index, /id="repository-scope-exclusions"/);
   assert.match(index, /id="repository-scope-inventory"/);
-  assert.match(index, /id="repository-scope-reviewed"/);
-  assert.match(app, /repository-scope-exclusions"\)\.addEventListener\("input", invalidateRepositoryReview\)/);
+  assert.match(index, /class="check"><input id="repository-scope-reviewed" type="checkbox"/);
+  assert.match(index, /Uncheck a file to exclude it and give a reason/);
+  assert.match(app, /repository-scope-exclusions"\)\.addEventListener\("input", \(\) => invalidateRepositoryReview\(\)/);
   assert.match(app, /if \(!\$\("repository-scope-reviewed"\)\.checked\) throw[^\n]+\n[^\n]+\n[^\n]+\n[^\n]+readReviewedRepositoryFiles/);
-  assert.match(app, /function invalidateRepositoryReview\(\) \{\s+discoveryAttempt\+\+;\s+clearIntakeApproval\(\{ resetHistory: true \}\)/);
+  assert.match(app, /function invalidateRepositoryReview\(previewOptions\) \{\s+discoveryAttempt\+\+;\s+clearIntakeApproval\(\{ resetHistory: true \}\)/);
+  assert.match(app, /scopeExclusionDrafts\.set\(file, ""\);\s+invalidateRepositoryReview\(\{ focusFile: file \}\)/);
   assert.match(app, /expectedAcquisitionManifestHash: sourceHash/);
   assert.match(app, /This is not a full repository or secret scan/);
 });

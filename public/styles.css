@@ -56,22 +56,22 @@ main { width: min(1440px, 92vw); margin: 0 auto; padding: 44px 0 80px; }
 .section-heading { display: flex; justify-content: space-between; gap: 18px; align-items: center; margin-bottom: 24px; }
 .section-heading h2 { margin: 5px 0 0; font-size: 1.5rem; }
 label { display: flex; flex-direction: column; gap: 7px; color: var(--ink); font-size: .78rem; font-weight: 700; }
-input, textarea, select { width: 100%; border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 10px; padding: 12px 13px; font: inherit; outline: none; }
+input:not([type="checkbox"]), textarea, select { width: 100%; border: 1px solid var(--line); background: white; color: var(--ink); border-radius: 10px; padding: 12px 13px; font: inherit; outline: none; }
 textarea { resize: vertical; }
-input:focus, textarea:focus, select:focus { border-color: var(--forest-2); box-shadow: 0 0 0 3px rgba(31, 81, 69, .12); }
+input:not([type="checkbox"]):focus, textarea:focus, select:focus { border-color: var(--forest-2); box-shadow: 0 0 0 3px rgba(31, 81, 69, .12); }
 .form-grid { display: grid; gap: 16px; margin-bottom: 16px; }
 .form-grid.two { grid-template-columns: repeat(2, 1fr); }
 .form-grid.four { grid-template-columns: repeat(4, 1fr); margin-top: 16px; }
 .flag-groups { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-top: 22px; }
 .field-hint { margin: 0 0 10px; color: var(--muted); font-size: .78rem; }
 .category-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
-.category-options label { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; font-size: .82rem; font-weight: 600; }
-.category-options input { width: auto; margin-top: 2px; }
+.category-options label { font-size: .82rem; font-weight: 600; }
 fieldset { min-width: 0; border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: #fafbf7; }
 fieldset.operating-boundary { margin-top: 22px; background: #f1f6f1; }
 legend { color: var(--forest-2); font-size: .75rem; font-weight: 850; padding: 0 7px; }
-.check { flex-direction: row; align-items: center; font-weight: 500; margin: 10px 0; }
-.check input { width: 16px; height: 16px; accent-color: var(--forest-2); }
+.check { flex-direction: row; align-items: flex-start; min-height: 24px; padding: 3px 0; cursor: pointer; overflow-wrap: anywhere; }
+.check input { flex: 0 0 16px; width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--forest-2); cursor: inherit; }
+.check input:focus-visible { outline: 2px solid var(--forest-2); outline-offset: 2px; }
 .upload-box { border: 1px dashed #8ca89d; padding: 10px 12px; border-radius: 10px; background: #f5f8f4; cursor: pointer; }
 .upload-box input { padding: 0; border: 0; background: transparent; font-size: .75rem; }
 .upload-box span { color: var(--muted); font-weight: 500; }
@@ -122,6 +122,12 @@ legend { color: var(--forest-2); font-size: .75rem; font-weight: 850; padding: 0
 .field-provenance { display: block; width: fit-content; margin-top: 6px; line-height: 1.35; text-transform: none; letter-spacing: 0; }
 .intake-workspace-section { margin: 14px 0; padding: 13px 15px; border: 1px solid var(--line); border-radius: 12px; background: #fafbf7; }
 .intake-workspace-section[open] > summary { margin-bottom: 15px; }
+#repository-scope details { margin: 8px 0; }
+#repository-scope summary { cursor: pointer; font-weight: 700; }
+#repository-scope details[open] > summary { margin-bottom: 6px; }
+.repository-scope-inventory { display: grid; gap: 4px; max-height: 26rem; overflow: auto; padding: 4px; list-style: none; }
+.repository-scope-row { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.scope-exclusion-reason { margin: 4px 0 4px 23px; }
 .handoff-details { overflow-wrap: anywhere; }
 #documentation-handoff-review h3 { margin: 0 0 8px; }
 #documentation-handoff-status, #documentation-handoff-apply-status { margin: 8px 0 0; }
@@ -142,7 +148,7 @@ legend { color: var(--forest-2); font-size: .75rem; font-weight: 850; padding: 0
 .question-prompt { display: block; font-weight: 750; font-size: .78rem; line-height: 1.4; }
 .question-help, .question-evidence-state { display: block; color: var(--muted); font-size: .66rem; line-height: 1.4; margin-top: 7px; }
 .question-options { display: grid; gap: 5px; margin-top: 9px; }
-.question-options label { display: flex; align-items: flex-start; gap: 7px; font-size: .72rem; font-weight: 500; }
+.question-options label { font-size: .72rem; font-weight: 500; }
 .question-card.is-conditional-hidden { display: none; }
 .question-candidate { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--blue-soft); color: var(--blue-ink); font-size: .68rem; }
 .tri-state { margin: 7px 0 10px; }

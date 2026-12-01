@@ -59,13 +59,24 @@
         <fieldset id="repository-scope" class="intake-workspace-section hidden">
           <legend>Review the selected repository scope</legend>
           <p id="repository-scope-root" class="field-hint"></p>
-          <p class="field-hint">Only listed files can be assessed. A folder selection is not proof of a complete repository or secret scan. Nothing is excluded automatically based on its directory.</p>
-          <label for="repository-scope-exclusions">Exclusions (optional)</label>
-          <textarea id="repository-scope-exclusions" rows="3" aria-describedby="repository-scope-instructions" placeholder="test/demo/ | Demo data only"></textarea>
-          <p id="repository-scope-instructions" class="field-hint">One <code>path | reason</code> per line. Paths are relative to the displayed root and case-sensitive. End a directory with <code>/</code>; otherwise the path matches one exact file.</p>
+          <p class="field-hint">Only listed files can be assessed. A folder selection is not proof of a complete repository or secret scan. No directories are excluded automatically.</p>
           <p id="repository-scope-summary" role="status" class="field-hint"></p>
-          <details><summary>Inspect the selected file inventory and proposed decisions</summary><ul id="repository-scope-inventory" class="discovery-candidates"></ul></details>
-          <label><input id="repository-scope-reviewed" type="checkbox" /> I reviewed the listed inventory, exclusions and potential evidence gaps for this scope.</label>
+          <details open>
+            <summary>Choose which files to include</summary>
+            <p class="field-hint">Uncheck a file to exclude it and give a reason. Check it again to include it for local screening.</p>
+            <ul id="repository-scope-inventory" class="repository-scope-inventory"></ul>
+          </details>
+          <details id="repository-scope-skipped" class="hidden">
+            <summary>Automatically skipped</summary>
+            <ul id="repository-scope-skipped-items" class="discovery-candidates"></ul>
+          </details>
+          <details>
+            <summary>Advanced exclusions (optional)</summary>
+            <label for="repository-scope-exclusions">Exclude by path or folder</label>
+            <textarea id="repository-scope-exclusions" rows="3" aria-describedby="repository-scope-instructions" placeholder="test/demo/ | Demo data only"></textarea>
+            <p id="repository-scope-instructions" class="field-hint">One <code>path | reason</code> per line. Paths are relative to the displayed root and case-sensitive. End a folder with <code>/</code>; otherwise the path matches one exact file. To include a file that matches a rule, edit the rule here.</p>
+          </details>
+          <label class="check"><input id="repository-scope-reviewed" type="checkbox" /><span>I reviewed the listed inventory, exclusions and potential evidence gaps for this scope.</span></label>
         </fieldset>
         <details class="intake-workspace-section handoff-details">
           <summary>Start from a Documentation Support summary (optional)</summary>
@@ -82,7 +93,7 @@
         <fieldset id="intake-enrichment-choice" class="intake-workspace-section hidden">
           <legend>Enrich with GenAI?</legend>
           <p class="field-hint">YES fills empty Intake topics from reviewed safe summaries (setting "No information offered" where sources provide no valid information) and refines populated narrative wording for fluency and readability. Everything remains manually editable before Approve content.</p>
-          <label><input id="include-intake-wording" type="checkbox" checked /> Refine wording fluency and readability across populated Intake topics</label>
+          <label class="check"><input id="include-intake-wording" type="checkbox" checked /><span>Refine wording fluency and readability across populated Intake topics</span></label>
           <button id="request-ai-proposals" class="secondary-button" type="button">YES</button>
           <button id="skip-ai-proposals" class="secondary-button" type="button">NO</button>
         </fieldset>
@@ -149,7 +160,7 @@
           <details class="intake-workspace-section">
             <summary>Data, access and agent authority</summary>
             <div class="flag-groups">
-              <fieldset class="data-profile"><legend>Data profile</legend><p class="field-hint">Select every category that may enter the assessed boundary.</p><div id="data-categories" class="category-options"><label><input type="checkbox" value="SYNTHETIC" />Simulated / synthetic data</label><label><input type="checkbox" value="PUBLIC_NON_PERSONAL" />Public non-personal data</label><label><input type="checkbox" value="ANONYMIZED" />Anonymized data</label><label><input type="checkbox" value="PSEUDONYMIZED" />Pseudonymized data</label><label><input type="checkbox" value="CLEANED_APPROVED_PRODUCTION" />Cleaned and approved production data</label><label><input type="checkbox" value="RAW_PRODUCTION" />Raw production data</label><label><input type="checkbox" value="PERSONAL_DATA" />Personal data</label><label><input type="checkbox" value="SPECIAL_CATEGORY_DATA" />Special-category data</label><label><input type="checkbox" value="CONFIDENTIAL_OR_PROPRIETARY" />Confidential or proprietary data</label></div></fieldset>
+              <fieldset class="data-profile"><legend>Data profile</legend><p class="field-hint">Select every category that may enter the assessed boundary.</p><div id="data-categories" class="category-options"><label class="check"><input type="checkbox" value="SYNTHETIC" />Simulated / synthetic data</label><label class="check"><input type="checkbox" value="PUBLIC_NON_PERSONAL" />Public non-personal data</label><label class="check"><input type="checkbox" value="ANONYMIZED" />Anonymized data</label><label class="check"><input type="checkbox" value="PSEUDONYMIZED" />Pseudonymized data</label><label class="check"><input type="checkbox" value="CLEANED_APPROVED_PRODUCTION" />Cleaned and approved production data</label><label class="check"><input type="checkbox" value="RAW_PRODUCTION" />Raw production data</label><label class="check"><input type="checkbox" value="PERSONAL_DATA" />Personal data</label><label class="check"><input type="checkbox" value="SPECIAL_CATEGORY_DATA" />Special-category data</label><label class="check"><input type="checkbox" value="CONFIDENTIAL_OR_PROPRIETARY" />Confidential or proprietary data</label></div></fieldset>
               <fieldset><legend>User access and exposure</legend><label>Current user access<select id="current-user-access" class="access-mode"></select></label><label>Intended user access<select id="intended-user-access" class="access-mode"></select></label><label>Production access<select id="production-access" class="tri-state"></select></label><label>Consequential decisions<select id="consequential" class="tri-state"></select></label></fieldset>
               <fieldset><legend>Agent authority</legend><label>Uses agents<select id="uses-agents" class="tri-state"></select></label><label>Can take actions<select id="takes-actions" class="tri-state"></select></label><label>Irreversible actions<select id="irreversible" class="tri-state"></select></label><label>Human override<select id="human-override" class="tri-state"></select></label></fieldset>
               <fieldset class="legacy-classification hidden"><legend>Compatibility classification</legend><label>Prohibited-practice candidate<select id="prohibited" class="tri-state"></select></label><label>High-risk candidate<select id="high-risk" class="tri-state"></select></label></fieldset>

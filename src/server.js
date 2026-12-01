@@ -45,6 +45,7 @@ const cognitiveMaxActiveRuns = positiveEnvNumber("COGNITIVE_MAX_ACTIVE_RUNS", 2)
 const cognitiveQueuePollMs = positiveEnvNumber("COGNITIVE_QUEUE_POLL_MS", 1000);
 const contentTypes = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8", ".svg": "image/svg+xml" };
 
+const executionBudgetOptions = configuredExecutionBudgetOptions();
 const knowledge = await loadKnowledgeSnapshot();
 validateQuestionnaireAgainstRegistry(knowledge.intakeQuestionnaire);
 const runStore = await createRunStore();
@@ -165,12 +166,27 @@ async function withIntakeMutation(run, operation) {
   finally { intakeMutations.delete(run.id); }
 }
 
-function newExecutionBudget() {
-  return new ModelBudget({
+function configuredExecutionBudgetOptions() {
+  const options = {
     maxCalls: positiveEnvNumber("COGNITIVE_MAX_CALLS_PER_RUN", 180),
     maxTokens: positiveEnvNumber("COGNITIVE_MAX_TOKENS_PER_RUN", 1500000),
     maxMs: positiveEnvNumber("COGNITIVE_MAX_RUN_MS", 900000)
-  });
+  };
+  const configured = process.env.COGNITIVE_PROTECTED_REVIEW_HEADROOM?.trim();
+  if (!configured) return options;
+  try {
+    const headroom = JSON.parse(configured);
+    if (!headroom || typeof headroom !== "object" || Array.isArray(headroom)) throw new Error();
+    options.protectedHeadroomByStage = headroom;
+    new ModelBudget(options); // Validate the allowance against the active run and stage caps at startup.
+    return options;
+  } catch {
+    throw new Error("Invalid COGNITIVE_PROTECTED_REVIEW_HEADROOM: configure VERIFICATION or ADJUDICATION calls and tokens within the model budget");
+  }
+}
+
+function newExecutionBudget() {
+  return new ModelBudget(executionBudgetOptions);
 }
 
 function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
@@ -183,7 +199,8 @@ function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
   if (feasibility.status === "NOT_RULED_OUT") return;
   const { stage, metric, required, limit } = feasibility.violations[0];
   const scope = stage === "RUN" ? "Whole run" : stage.replaceAll("_", " ").toLowerCase();
-  const resource = metric === "CALLS" ? "calls" : "reserved request tokens";
+  const resource = metric === "CALLS" ? "calls"
+    : metric === "OPENING_AND_PROTECTED_REVIEW_TOKENS" ? "tokens for the opening request and independent review" : "reserved request tokens";
   throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${scope}: requires at least ${required} ${resource}; limit ${limit}. Review a narrower assessment scope or request a separately approved allowance.`), {
     statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE", feasibility
   });

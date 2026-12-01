@@ -257,13 +257,54 @@ test("admission uses the fixed-batch call floor and the exact opening reservatio
   assert.ok(domainCalls > 6);
   const stageShortfall = plan({ maxCallsByStage: { DOMAIN_ASSESSMENT: domainCalls - 1 } });
   assert.deepEqual(stageShortfall.violations, [{ stage: "DOMAIN_ASSESSMENT", metric: "CALLS", required: domainCalls, limit: domainCalls - 1 }]);
+  const lowCalls = plan({ maxCalls: allowed.minimumCalls.RUN - 1 });
+  assert.deepEqual(lowCalls.violations, [{ stage: "RUN", metric: "CALLS", required: allowed.minimumCalls.RUN, limit: allowed.minimumCalls.RUN - 1 }]);
   const lowTokens = plan({ maxTokens: 100 });
   const result = await executeCognitiveRun(recovered, { ...options, transport: mockTransport });
   const trace = result.cognitive.modelExecutionTrace[0];
   assert.equal(trace.schemaName, "solution_model");
   const required = trace.requestSize.estimatedInputTokens + trace.requestSize.reservedOutputTokens;
   assert.deepEqual(lowTokens.violations, [{ stage: "SOLUTION_UNDERSTANDING", metric: "SINGLE_REQUEST_RESERVED_TOKENS", required, limit: 100 }]);
+  const protectedHeadroomByStage = { VERIFICATION: { calls: 2, tokens: 2000 }, ADJUDICATION: { calls: 1, tokens: 1000 } };
+  const callLimit = allowed.minimumCalls.RUN + 1; // Three held calls, with two ordinary calls after release.
+  const heldCalls = plan({ maxCalls: callLimit - 1, protectedHeadroomByStage });
+  assert.deepEqual(heldCalls.violations, [{ stage: "RUN", metric: "CALLS", required: callLimit, limit: callLimit - 1 }]);
+  assert.equal(plan({ maxCalls: callLimit, protectedHeadroomByStage }).status, "NOT_RULED_OUT");
+  const limit = required + 2999;
+  const heldTokens = plan({ maxTokens: limit, protectedHeadroomByStage });
+  assert.deepEqual(heldTokens.protectedHeadroomByStage, protectedHeadroomByStage);
+  assert.deepEqual(heldTokens.violations, [{ stage: "RUN", metric: "OPENING_AND_PROTECTED_REVIEW_TOKENS", required: required + 3000, limit }]);
+  assert.equal(plan({ maxTokens: limit + 1, protectedHeadroomByStage }).status, "NOT_RULED_OUT");
   assert.equal(result.cognitive.budget.callsByStage.DOMAIN_ASSESSMENT, domainCalls);
+});
+
+test("later domain work cannot spend held review capacity, and unused capacity is released before synthesis", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const budget = new ModelBudget({ maxCalls: 8, protectedHeadroomByStage: {
+    VERIFICATION: { calls: 4, tokens: 100000 }, ADJUDICATION: { calls: 1, tokens: 10000 }
+  } });
+  let afterReview;
+  const result = await executeCognitiveRun(run, {
+    budget, domainConcurrency: 1, policy: modelPolicy(ALL_CREDENTIALS), knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    transport: mockTransport, onCheckpoint: async ({ step, status }) => {
+      if (step === "EVIDENCE_VERIFICATION" && status === "COMPLETED") afterReview = budget.view();
+    }
+  });
+  assert.ok(run.domainBatchProgress.some(({ failureCode }) => failureCode === "COGNITIVE_PROTECTED_HEADROOM"));
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
+  assert.ok(afterReview.callsByStage.VERIFICATION > 0);
+  assert.ok(afterReview.executionAllowances.remainingProtectedHeadroom.VERIFICATION.calls < 4);
+  assert.equal(afterReview.executionAllowances.remainingProtectedHeadroom.ADJUDICATION.calls, 1);
+  assert.ok(afterReview.calls + Object.values(afterReview.executionAllowances.remainingProtectedHeadroom).reduce((sum, hold) => sum + hold.calls, 0) + 2 > 8);
+  assert.equal(result.cognitive.budget.callsByStage.SYNTHESIS, 1);
+  assert.equal(result.cognitive.budget.callsByStage.FACT_CHECK, 1);
+  assert.deepEqual(result.cognitive.budget.executionAllowances.remainingProtectedHeadroom, {
+    VERIFICATION: { calls: 0, tokens: 0 }, ADJUDICATION: { calls: 0, tokens: 0 }
+  });
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
 });
 
 test("a mid-domain failure preserves earlier verified results and leaves later work unassessed", async () => {

@@ -3,7 +3,7 @@ import { sha256 } from "../core/hash.js";
 import { buildOfflineDomainExecutionPlan, domainScheduleMs } from "./domain-execution-plan.js";
 import { ModelBudget } from "./provider-client.js";
 
-const VERSION = "offline-whole-run-execution-plan-1.0.0";
+const VERSION = "offline-whole-run-execution-plan-1.1.0";
 const DOMAIN = "DOMAIN_ASSESSMENT";
 const countIsValid = (value) => Number.isSafeInteger(value) && value >= 0;
 const cost = (attempt) => attempt.estimatedInputTokens + attempt.reservedOutputTokens;
@@ -99,25 +99,51 @@ function estimatePath(domainPlan, budget, workload, contingency) {
   return path;
 }
 
+function estimateIndependentReviewHeadroom(budget, candidateClaims, estimates) {
+  const path = { calls: 0, tokens: 0, elapsedMs: 0, stages: {}, missing: [] };
+  // The runtime pool may be used only by the first independent verification or dispute adjudication attempt.
+  // Until disputes can be bounded separately, every candidate could require adjudication.
+  addOperation(path, "claimVerification", "VERIFICATION", candidateClaims, estimates?.claimVerification, false);
+  addOperation(path, "claimAdjudication", "ADJUDICATION", candidateClaims, estimates?.claimAdjudication, false);
+  invariant([path.calls, path.tokens].every(countIsValid), "Invalid offline review headroom total");
+  const violations = findLimitViolations(path, budget).filter(({ metric }) => metric !== "elapsedMs");
+  const status = violations.length ? "EXCEEDS_CONFIGURED_CAPS"
+    : path.missing.length ? "WORKLOAD_BOUNDS_REQUIRED" : "FITS_CONFIGURED_CAPS";
+  return { status, missing: path.missing, violations,
+    requiredByStage: path.missing.length ? null : Object.fromEntries(Object.entries(path.stages).map(([stage, { calls, tokens }]) => [stage, { calls, tokens }])) };
+}
+
 // Non-domain estimates are scenario inputs: one rendered-size/time budget per primary attempt and a
 // normal/repair pair for each modeled route. Use upper estimates across the operation's possible packets.
 export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudget().view(), workload = {}, ...options } = {}) {
-  const { candidateClaims, ambiguousRouting, solutionFactVerification } = workload;
+  const { ambiguousRouting, solutionFactVerification, maxDomainClaimsPerBatch } = workload;
+  let { candidateClaims } = workload;
   invariant(candidateClaims == null || countIsValid(candidateClaims), "Invalid modeled candidate claim count");
+  invariant(maxDomainClaimsPerBatch == null || (countIsValid(maxDomainClaimsPerBatch) && maxDomainClaimsPerBatch > 0
+    && maxDomainClaimsPerBatch < Number.MAX_SAFE_INTEGER), "Invalid modeled domain batch claim bound");
+  invariant(candidateClaims == null || maxDomainClaimsPerBatch == null, "Specify either a candidate claim count or a domain batch claim bound");
   invariant([ambiguousRouting, solutionFactVerification].every((value) => value == null || typeof value === "boolean"),
     "Optional pre-domain calls require a Boolean workload assumption");
   const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
-  const primary = estimatePath(domainPlan, budget, workload, false);
-  const contingency = estimatePath(domainPlan, budget, workload, true);
+  if (maxDomainClaimsPerBatch != null) {
+    candidateClaims = domainPlan.batches.filter(({ status }) => status === "PLANNED").length * maxDomainClaimsPerBatch;
+    invariant(countIsValid(candidateClaims), "Invalid modeled candidate claim count");
+  }
+  const scenario = { ...workload, candidateClaims };
+  const primary = estimatePath(domainPlan, budget, scenario, false);
+  const contingency = estimatePath(domainPlan, budget, scenario, true);
+  const independentReviewHeadroom = estimateIndependentReviewHeadroom(budget, candidateClaims, workload.estimates);
   const domainIssues = domainPlan.feasibility.issues;
-  const status = domainIssues.length || primary.violations.length || contingency.violations.length ? "DOES_NOT_FIT_MODELED_LIMITS"
-    : primary.missing.length || contingency.missing.length ? "WORKLOAD_BOUNDS_REQUIRED" : "MODELED_ENVELOPE_FITS_OFFLINE";
+  const status = domainIssues.length || primary.violations.length || contingency.violations.length || independentReviewHeadroom.violations.length
+    ? "DOES_NOT_FIT_MODELED_LIMITS" : primary.missing.length || contingency.missing.length || independentReviewHeadroom.missing.length
+      ? "WORKLOAD_BOUNDS_REQUIRED" : "MODELED_ENVELOPE_FITS_OFFLINE";
   const summary = {
     version: VERSION, domainPlanHash: domainPlan.manifestHash, status, domainIssues,
-    volumeAssumptions: { candidateClaims: candidateClaims ?? null, ambiguousRouting: ambiguousRouting ?? null, solutionFactVerification: solutionFactVerification ?? null },
+    volumeAssumptions: { candidateClaims: candidateClaims ?? null, maxDomainClaimsPerBatch: maxDomainClaimsPerBatch ?? null,
+      ambiguousRouting: ambiguousRouting ?? null, solutionFactVerification: solutionFactVerification ?? null },
     limits: { calls: budget.maxCalls, tokens: budget.maxTokens, elapsedMs: budget.maxMs,
       callsByStage: budget.maxCallsByStage, tokensByStage: budget.maxTokensByStage, elapsedMsByStage: budget.maxMsByStage },
-    primary, contingency,
+    primary, contingency, independentReviewHeadroom,
     // These are scenario estimates, not enforced response bounds or runtime reservations.
     authorizesExecution: false
   };

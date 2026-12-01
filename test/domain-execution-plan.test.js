@@ -142,6 +142,8 @@ test("Landing-style whole-run stress case cannot fit default time limits even wi
   assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 48);
   assert.ok(plan.contingency.violations.some(({ scope, metric, limit }) => scope === "RUN" && metric === "elapsedMs" && limit === 900000));
   assert.ok(plan.contingency.missing.includes("claimVerification:COUNT"));
+  assert.equal(plan.independentReviewHeadroom.requiredByStage, null);
+  assert.ok(plan.independentReviewHeadroom.missing.includes("claimVerification:COUNT"));
   t.diagnostic(`Domain alone in the timeout/repair/fallback stress case: ${plan.contingency.stages.DOMAIN_ASSESSMENT.elapsedMs / 1000}s vs 900s whole-run cap`);
 });
 
@@ -158,6 +160,9 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   assert.equal(plan.contingency.stages.VERIFICATION.tokens, 9000);
   assert.equal(plan.contingency.stages.ADJUDICATION.calls, 4);
   assert.equal(plan.contingency.stages.FACT_CHECK.calls, 4);
+  assert.deepEqual(plan.independentReviewHeadroom, { status: "FITS_CONFIGURED_CAPS", missing: [], violations: [], requiredByStage: {
+    VERIFICATION: { calls: 1, tokens: 1500 }, ADJUDICATION: { calls: 1, tokens: 1500 }
+  } });
   assert.ok(plan.contingency.stages.VERIFICATION.elapsedMs > plan.primary.stages.DOMAIN_ASSESSMENT.elapsedMs);
   const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 48 }, maxTokensByStage: { VERIFICATION: 8000 } }).view();
   const constrained = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: tighter, workload: testWorkload });
@@ -171,6 +176,43 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   assert.deepEqual(repeat, plan);
 });
 
+test("review headroom scales with planned batches and reports a shortfall rather than reducing the allowance", async () => {
+  const { run, ...options } = await landingFixture();
+  const budgetOptions = { ...modeledLimits, maxCalls: 400 };
+  const budget = new ModelBudget(budgetOptions).view();
+  const { candidateClaims, ...base } = testWorkload;
+  const firstAdjudication = { estimatedInputTokens: 700, reservedOutputTokens: 1300, elapsedMs: 1000 };
+  const estimates = { ...base.estimates, claimAdjudication: {
+    primary: firstAdjudication, allEligibleAttempts: [firstAdjudication, { ...firstAdjudication, elapsedMs: 120000 }]
+  } };
+  const workload = { ...base, maxDomainClaimsPerBatch: 2, estimates };
+  const plan = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload });
+  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
+  const count = 2 * domainPlan.batches.filter(({ status }) => status === "PLANNED").length;
+  assert.ok(domainPlan.batches.some(({ status }) => status === "NO_ROUTED_EVIDENCE"));
+  assert.equal(plan.volumeAssumptions.candidateClaims, count);
+  assert.equal(plan.volumeAssumptions.maxDomainClaimsPerBatch, 2);
+  assert.equal(plan.independentReviewHeadroom.status, "FITS_CONFIGURED_CAPS");
+  const protectedHeadroomByStage = plan.independentReviewHeadroom.requiredByStage;
+  assert.deepEqual(protectedHeadroomByStage, {
+    VERIFICATION: { calls: count, tokens: count * 1500 }, ADJUDICATION: { calls: count, tokens: count * 2000 }
+  });
+  assert.deepEqual(new ModelBudget({ ...budgetOptions, protectedHeadroomByStage }).remainingProtectedHeadroom(), protectedHeadroomByStage);
+  const tighter = new ModelBudget({ ...budgetOptions, maxCalls: count * 2 - 1,
+    maxCallsByStage: { VERIFICATION: count - 1 }, maxTokensByStage: { ADJUDICATION: count * 2000 - 1 }
+  }).view();
+  const constrained = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: tighter, workload });
+  assert.equal(constrained.status, "DOES_NOT_FIT_MODELED_LIMITS");
+  assert.equal(constrained.independentReviewHeadroom.status, "EXCEEDS_CONFIGURED_CAPS");
+  assert.deepEqual(constrained.independentReviewHeadroom.requiredByStage, protectedHeadroomByStage);
+  assert.deepEqual(constrained.independentReviewHeadroom.violations, [
+    { scope: "RUN", metric: "calls", required: count * 2, limit: count * 2 - 1 },
+    { scope: "VERIFICATION", metric: "calls", required: count, limit: count - 1 },
+    { scope: "ADJUDICATION", metric: "tokens", required: count * 2000, limit: count * 2000 - 1 }
+  ]);
+  assert.throws(() => buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: { ...workload, candidateClaims } }), /Specify either/);
+});
+
 test("missing estimates are not treated as a whole-run fit, and explicit zero claims are not reported as missing", async () => {
   const { run, ...options } = await landingFixture();
   const budget = new ModelBudget(modeledLimits).view();
@@ -180,6 +222,13 @@ test("missing estimates are not treated as a whole-run fit, and explicit zero cl
   assert.deepEqual(plan.primary.missing, ["solutionUnderstanding:ATTEMPTS", "factCheck:ATTEMPTS"]);
   assert.equal(plan.primary.stages.VERIFICATION, undefined);
   assert.equal(plan.contingency.stages.ADJUDICATION, undefined);
+  assert.deepEqual(plan.independentReviewHeadroom, { status: "FITS_CONFIGURED_CAPS", requiredByStage: {}, missing: [], violations: [] });
+  const missing = buildOfflineWholeRunExecutionPlan(run, { ...options, budget,
+    workload: { ...workload, candidateClaims: 1, estimates: { claimVerification: sampleEstimate } }
+  });
+  assert.equal(missing.independentReviewHeadroom.status, "WORKLOAD_BOUNDS_REQUIRED");
+  assert.equal(missing.independentReviewHeadroom.requiredByStage, null);
+  assert.deepEqual(missing.independentReviewHeadroom.missing, ["claimAdjudication:ATTEMPTS"]);
   assert.doesNotMatch(JSON.stringify(plan), /DefiniteDemoOnlyProduction|INSERT INTO|SOURCE_PACKET/);
   assert.throws(() => buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: { candidateClaims: -1 } }), /Invalid modeled candidate claim count/);
   const malformed = { ...workload, estimates: { synthesis: { primary: attempt, allEligibleAttempts: [attempt] } } };

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
-import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -355,4 +355,57 @@ test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive 
     }
   }
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("Step D1: audit pre-batch bindings against the full-scope evidence oracle", async (t) => {
+  const full = await acquire(false);
+  const { unitLabels, unitKinds, claimLabels } = await approve(full);
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const { run } = full;
+  const stale = { ...run, executionPacketManifest: { ...run.executionPacketManifest, qualificationHash: "0".repeat(64) } };
+  assert.throws(() => auditOfflineDomainBindings(stale, { knowledge }), /manifest failed its integrity check/);
+  const audit = auditOfflineDomainBindings(run, { knowledge });
+  const plan = buildOfflineDomainExecutionPlan(run, { knowledge, policy, maxDomainClaimsPerBatch, domainConcurrency });
+  assert.deepEqual(sorted(audit.units.map(({ sourceUnitId }) => unitLabels.get(sourceUnitId))), sorted(claimLabels));
+  const diagnostic = JSON.stringify(audit);
+  for (const excluded of [purpose, "INSERT INTO", fixture.store[0], "intended-use-dossier.json"]) {
+    assert.ok(!diagnostic.includes(excluded), "binding audit is content-free");
+  }
+  const groups = new Map(audit.groups.flatMap((group) => group.workItemIds.map((id) => [id, group])));
+  assert.equal(groups.size, audit.groups.flatMap(({ workItemIds }) => workItemIds).length);
+  assert.deepEqual([...groups.keys()].sort(), plan.batches.flatMap(({ workItemIds }) => workItemIds).sort());
+  for (const batch of plan.batches) {
+    const expected = new Set(batch.workItemIds.flatMap((id) => groups.get(id).bindings.map(({ sourceUnitId }) => sourceUnitId)));
+    assert.deepEqual([...expected].sort(), batch.sourceUnitIds.filter((id) => unitLabels.get(id) !== "approved-intake"));
+  }
+  const observe = ([label, id]) => {
+    const local = groups.get(id).bindings.filter(({ sourceUnitId }) => unitLabels.get(sourceUnitId) === label);
+    const batch = plan.batches.find(({ workItemIds }) => workItemIds.includes(id));
+    const coSelected = batch.sourceUnitIds.some((unitId) => unitLabels.get(unitId) === label);
+    const signals = sorted(local.map(({ binding }) => binding));
+    return { label, id, signals, coSelected, reason: signals.length ? "GROUP_SIGNAL" : coSelected ? "BATCH_ONLY"
+      : claimLabels.has(label) ? "NO_GROUP_BINDING" : "NO_ELIGIBLE_PACKET" };
+  };
+  const material = materialPairs.map(observe);
+  // The executed retention record does not describe model selection (C1).
+  const unrelated = [...unrelatedPairs, ["executed", "CTRL-C1"]].map(observe);
+  for (const { label, signals, reason, coSelected } of material) {
+    if (["readme", "brief"].includes(label)) {
+      assert.equal(reason, "NO_ELIGIBLE_PACKET", label);
+    } else {
+      assert.ok(signals.includes("CRITERION_TARGETED") && coSelected, label);
+    }
+  }
+  // Both kinds of over-selection matter: removing broad hints alone cannot fix B4.
+  assert.deepEqual(unrelated.map(({ signals, coSelected }) => [signals, coSelected]), [
+    [["CRITERION_TARGETED"], true], [[], false], [["DOMAIN_ONLY"], true]
+  ]);
+  const domainOnly = audit.units.flatMap(({ sourceUnitId, origin, signals }) => signals.filter(({ targetObjectIds }) => !targetObjectIds.length)
+    .map(({ domain }) => ({ label: unitLabels.get(sourceUnitId), kind: unitKinds.get(sourceUnitId), origin, domain,
+      groups: audit.groups.filter((group) => group.domain === domain && group.bindings.some((binding) => binding.sourceUnitId === sourceUnitId)).length })));
+  const noLocalSignal = sorted(audit.units.filter(({ signals }) => !signals.length).map(({ sourceUnitId }) => unitLabels.get(sourceUnitId)));
+  const onlyBroad = audit.groups.filter(({ bindings }) => bindings.length && bindings.every(({ binding }) => binding === "DOMAIN_ONLY"));
+  assert.ok(onlyBroad.some(({ workItemIds }) => workItemIds.includes("CTRL-C1")));
+  const broadOnlyWork = onlyBroad.reduce((count, { workItemIds }) => count + workItemIds.length, 0);
+  t.diagnostic(JSON.stringify({ material, unrelated, domainOnly, noLocalSignal, broadOnlyWork, broadOnlyGroups: onlyBroad.length }));
 });

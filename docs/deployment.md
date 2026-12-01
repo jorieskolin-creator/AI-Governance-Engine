@@ -19,6 +19,8 @@ Railway captures the service's structured JSON stdout. Expected events include `
 
 Knowledge Base publication and Engine activation are separate operations. The Maintainer makes an immutable release available; this deployment owns selecting it, restarting safely, and confirming `/api/knowledge` plus `/api/knowledge/diagnostics`. No Engine source checkout or callback is required in the Maintainer pipeline.
 
+For a private Vercel Blob release, use the immutable manifest's direct Blob URL without temporary dashboard signature parameters, and set Railway's `BLOB_READ_WRITE_TOKEN` to a valid token for that Blob store. A startup `HTTP 403` for the runtime manifest or a collection means Blob denied the read; verify the URL and store credential in the deployed Railway service and environment before retrying. Fetch errors report the resource type and HTTP status, not the URL or response body. Do not remove the manifest setting to bypass an access failure if the deployment requires the published Knowledge Base.
+
 ## Always-on cognitive contract
 
 Contract 3.1.0 is the only implemented cognitive pipeline. There is no user-facing provider switch, client API token, or feature flag. The built-in UI starts the server-side evidence-gated route automatically.

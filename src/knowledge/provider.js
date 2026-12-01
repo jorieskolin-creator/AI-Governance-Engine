@@ -94,13 +94,24 @@ function localSnapshot() {
   return { ...complete, diagnostics: evaluateKnowledgeSnapshot(complete) };
 }
 
-async function fetchBytes(url, token) {
-  const response = await fetch(url, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    signal: AbortSignal.timeout(20_000)
-  });
-  if (!response.ok) throw new Error(`Knowledge fetch failed: ${response.status} ${url}`);
-  return new Uint8Array(await response.arrayBuffer());
+async function fetchBytes(url, token, label) {
+  // The URL, response body and underlying transport errors can contain signed access credentials.
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(20_000)
+    });
+  } catch (error) {
+    const reason = error?.name === "TimeoutError" ? "request timed out" : "request could not be completed";
+    throw new Error(`Knowledge fetch failed for ${label}: ${reason}`);
+  }
+  if (!response.ok) throw new Error(`Knowledge fetch failed for ${label}: HTTP ${response.status}`);
+  try {
+    return new Uint8Array(await response.arrayBuffer());
+  } catch {
+    throw new Error(`Knowledge fetch failed for ${label}: response could not be read`);
+  }
 }
 
 function decodeJson(bytes, label) {
@@ -139,17 +150,19 @@ export async function loadKnowledgeSnapshot(options = {}) {
   const token = options.token ?? process.env.BLOB_READ_WRITE_TOKEN;
   if (!manifestUrl) return localSnapshot();
 
-  const manifestBytes = await fetchBytes(manifestUrl, token);
-  const manifest = decodeJson(manifestBytes, manifestUrl);
+  const manifestLabel = "runtime manifest";
+  const manifestBytes = await fetchBytes(manifestUrl, token, manifestLabel);
+  const manifest = decodeJson(manifestBytes, manifestLabel);
   validateManifest(manifest);
   const loaded = { normativeSources: [], requirements: [], controls: [], antipatterns: [], tactics: [], intakeQuestionnaire: [] };
   const documentChecks = [];
 
   for (const item of manifest.documents) {
-    const bytes = await fetchBytes(item.url, token);
+    const label = `runtime collection (${item.type})`;
+    const bytes = await fetchBytes(item.url, token, label);
     const actualHash = sha256(bytes);
     if (actualHash !== item.sha256) throw new Error(`Knowledge hash mismatch for ${item.id}`);
-    const document = decodeJson(bytes, item.id);
+    const document = decodeJson(bytes, label);
     const entries = Array.isArray(document) ? document : document.entries;
     if (!Array.isArray(entries)) throw new Error(`Knowledge document ${item.id} must contain an array or entries[]`);
     loaded[item.type].push(...normalizeLoadedEntries(item.type, entries));

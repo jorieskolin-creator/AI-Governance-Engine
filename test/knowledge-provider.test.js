@@ -75,6 +75,44 @@ test("knowledge diagnostics identifies broken cross-document references", () => 
   assert.ok(diagnostics.issues.some((item) => item.code === "BROKEN_CONTROL_REFERENCE"));
 });
 
+function safeKnowledgeError(message) {
+  return (error) => error instanceof Error && error.message === message && !("cause" in error);
+}
+
+test("private manifest denial fails closed without logging the signed URL or response body", async (t) => {
+  const manifestUrl = "https://fixture.private.blob.vercel-storage.com/runtime-manifest.json?signature=fixture-only";
+  const bearer = "fixture-only-bearer";
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    assert.equal(url, manifestUrl);
+    assert.equal(headers.Authorization, `Bearer ${bearer}`);
+    return new Response("fixture-only-denial-body", { status: 403 });
+  });
+  await assert.rejects(() => loadKnowledgeSnapshot({ manifestUrl, token: bearer }),
+    safeKnowledgeError("Knowledge fetch failed for runtime manifest: HTTP 403"));
+  assert.equal(globalThis.fetch.mock.callCount(), 1);
+});
+
+test("collection transport failures do not report an underlying error with a signed URL", async (t) => {
+  const manifestUrl = "https://blob.example/runtime-manifest.json";
+  const url = "https://blob.example/requirements.json?signature=fixture-only";
+  t.mock.method(globalThis, "fetch", async (requestedUrl) => {
+    if (requestedUrl === manifestUrl) return Response.json({
+      schemaVersion: "1.0.0", version: "test-1", documents: [{ id: "requirements", type: "requirements", url, sha256: "0".repeat(64) }]
+    });
+    throw new Error(`fixture transport failure for ${requestedUrl}`);
+  });
+  await assert.rejects(() => loadKnowledgeSnapshot({ manifestUrl }),
+    safeKnowledgeError("Knowledge fetch failed for runtime collection (requirements): request could not be completed"));
+  assert.equal(globalThis.fetch.mock.callCount(), 2);
+});
+
+test("invalid manifest JSON does not report the signed URL or payload", async (t) => {
+  const manifestUrl = "https://blob.example/runtime-manifest.json?signature=fixture-only";
+  t.mock.method(globalThis, "fetch", async () => new Response("fixture-only-invalid-body"));
+  await assert.rejects(() => loadKnowledgeSnapshot({ manifestUrl }),
+    safeKnowledgeError("Knowledge document is not valid JSON: runtime manifest"));
+});
+
 test("remote knowledge documents require an exact SHA-256 match", async (t) => {
   const manifest = {
     schemaVersion: "1.0.0",

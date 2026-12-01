@@ -14,7 +14,7 @@ import { createIntakeGapAnalysis } from "../intake/gap-analysis.js";
 import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits } from "../intake/domain-stage-packets.js";
 import { approvedDocumentation, discoverDeclaredTopics, splitDocumentationInput } from "../intake/documentation-input.js";
 import { preferredDocumentationDraft } from "../../public/documentation-handoff.js";
-import { permitsLocalDeclaration, permitsLocalIntake } from "../intake/evidence-qualification.js";
+import { permitsLocalDeclaration, permitsLocalIntake, qualifyLocalIntakeBriefs } from "../intake/evidence-qualification.js";
 import { evidencePacketHash, qualificationHash, validatePacketEvidence } from "./evidence-egress.js";
 
 const DEFAULT_PACKET_CHARS = 18_000;
@@ -147,10 +147,11 @@ export async function createPreflight(input, options = {}) {
     packets: packetize(screened.sourceUnits, options.maxPacketChars), trace: [], result: null, error: null
   };
   validatePacketEvidence(run);
+  qualifyLocalIntakeBriefs(run.localSourceUnits);
   const qualifiedUnits = screened.localSourceUnits.filter((item) => item.path !== "intended-use-dossier.json" && permitsLocalIntake(item));
   run.solutionProfile = discoverSolutionProfile(qualifiedUnits, validated.dossier);
   run.initialSolutionProfile = run.solutionProfile;
-  run.declaredTopicDraft = discoverDeclaredTopics(qualifiedUnits.filter(permitsLocalDeclaration));
+  run.declaredTopicDraft = discoverDeclaredTopics(screened.localSourceUnits.filter((unit) => unit.path !== "intended-use-dossier.json" && permitsLocalDeclaration(unit)));
   run.intakeCandidates = createIntakeCandidatePackage(run.solutionProfile, run.localSourceUnits, run.dlpFindings);
   run.acquiredFacts = createAcquiredFactPackage(run.intakeCandidates);
   run.acquisitionDiagnostics = createAcquisitionDiagnostics({

@@ -157,6 +157,32 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(scopedExecute.status, 409);
     assert.match(scopedExecute.body.error, /requires its expected approved Intake snapshot hash/);
 
+    const nestedSources = [
+      { path: "apps/router/README.md", mimeType: "text/markdown", content: "# Lantern Router\n\nIntended purpose: Route synthetic tickets." },
+      { path: "apps/router/package.json", mimeType: "application/json", content: '{"name":"lantern-router"}' }
+    ];
+    const nestedRequest = { sources: nestedSources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true,
+      assessedRoot: "Outer folder", inventory: nestedSources.map(({ path }) => ({ path })), exclusions: [] } };
+    const nestedDiscover = await post("/api/discover", nestedRequest);
+    const nestedPreflight = await post("/api/v2/runs/preflight", nestedRequest);
+    assert.equal(nestedDiscover.status, 200);
+    assert.equal(nestedPreflight.status, 201);
+    assert.equal(nestedPreflight.body.status, "AWAITING_INTAKE_CONFIRMATION");
+    assert.equal(nestedPreflight.body.approvedIntake, null);
+    assert.equal(nestedPreflight.body.sourceIngestion.repositoryScope.assessedRoot, "Outer folder");
+    assert.deepEqual(nestedPreflight.body.sourceIngestion, nestedDiscover.body.sourceIngestion);
+    assert.deepEqual(nestedPreflight.body.sourceManifest.map(({ path }) => path), nestedSources.map(({ path }) => path));
+    const readme = nestedPreflight.body.sourceManifest[0];
+    assert.equal(readme.evidenceRole, "CONTEXT_ONLY");
+    const purposeField = ({ solutionProfile }) => solutionProfile.fields.intendedPurpose;
+    assert.equal(purposeField(nestedDiscover.body).value, "Route synthetic tickets.");
+    assert.equal(purposeField(nestedDiscover.body).status, "CANDIDATE");
+    assert.deepEqual(purposeField(nestedDiscover.body).sourceUnitIds, purposeField(nestedPreflight.body).sourceUnitIds);
+    const purpose = nestedPreflight.body.intakeCandidates.candidates.find(({ fieldId }) => fieldId === "intendedPurpose");
+    assert.equal(purpose.sanitizedCandidate, "Route synthetic tickets.");
+    assert.equal(purpose.providerCandidate, null);
+    assert.deepEqual(purpose.sourceRefs.map(({ sourceId }) => sourceId), [readme.id]);
+
     const preflight = await request(baseUrl, "/api/v2/runs/preflight", {
       method: "POST",
       body: JSON.stringify({ sources: [{

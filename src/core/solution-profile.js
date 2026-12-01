@@ -78,6 +78,7 @@ function sourceText(sources) {
       evidenceKind: source.evidenceKind ?? null,
       evidenceClass: source.evidenceClass ?? null,
       locator: source.locator ?? null,
+      localIntakeBrief: source.localIntakeBrief,
       content: localDeclarationText(source),
       index
     };
@@ -136,7 +137,7 @@ function searchEntries(sources, fieldId, searchOverrides) {
   } : registeredRule;
   if (!rule) return [];
   const strategies = new Set(rule.extractionStrategies);
-  const eligible = sources.filter((source) => rule.evidenceTypes.includes(source.searchEvidenceType))
+  const typedSources = sources.filter((source) => rule.evidenceTypes.includes(source.searchEvidenceType))
     .sort((a, b) => rule.sourcePriorities.indexOf(a.searchEvidenceType) - rule.sourcePriorities.indexOf(b.searchEvidenceType) || a.index - b.index);
   const entries = [];
   const seen = new Set();
@@ -148,6 +149,12 @@ function searchEntries(sources, fieldId, searchOverrides) {
     seen.add(key);
     entries.push({ text: value, sourceUnitId: source.id, sourcePriority: rule.sourcePriorities.indexOf(source.searchEvidenceType), sourceIndex: source.index });
   };
+  for (const source of typedSources.filter((item) => item.localIntakeBrief)) {
+    const brief = source.localIntakeBrief;
+    if (fieldId === "name" && strategies.has(brief.nameMethod)) add(brief.name, source);
+    if (fieldId === "intendedPurpose" && strategies.has("LABELLED_VALUE")) for (const purpose of brief.purposes) add(purpose, source);
+  }
+  const eligible = typedSources.filter((source) => source.localIntakeBrief === undefined);
   const labelPattern = new RegExp(`^\\s*(?:[-*]\\s*)?(?:${rule.labels.map(escaped).join("|")})\\s*\\??\\s*[:=\\-]\\s*(.+?)\\s*$`, "i");
   if (["LABELLED_VALUE", "LABELLED_ENUM", "LABELLED_BOOLEAN", "LABELLED_LIST", "LABELLED_QUESTION"].some((strategy) => strategies.has(strategy))) {
     for (const source of eligible) {

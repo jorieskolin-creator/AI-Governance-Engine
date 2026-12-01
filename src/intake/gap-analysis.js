@@ -184,8 +184,9 @@ export function createIntakeGapAnalysis({ candidatePackage, acquisitionDiagnosti
     const rule = intakeSearchField(field.id);
     const candidate = candidates.get(field.id);
     const state = candidate.conflicts.length || candidate.acquisitionState === "CONFLICTING" ? "CONFLICTING" : candidate.sanitizedCandidate !== null ? "PRESENT" : "MISSING_UNKNOWN";
-    const eligibleUnits = searchableUnits.filter((unit) => rule.evidenceTypes.includes(unit.searchEvidenceType));
-    const coveredEvidenceTypes = rule.evidenceTypes.filter((type) => availableEvidenceTypes.includes(type));
+    const eligibleUnits = searchableUnits.filter((unit) => rule.evidenceTypes.includes(unit.searchEvidenceType)
+      && (!unit.localIntakeBrief || ["name", "intendedPurpose"].includes(field.id)));
+    const coveredEvidenceTypes = rule.evidenceTypes.filter((type) => eligibleUnits.some((unit) => unit.searchEvidenceType === type));
     const technicalLoss = technicalLossFor(rule, sourceIngestion, acquisitionDiagnostics);
     const relevantSafeConceptSignals = [...new Set([...relevantConceptKeys(field), ...(safeSignalsResult.semanticSignalsByField.get(field.id) ?? [])])].filter((key) => safeSignalKeys.has(key));
     const disposition = retrievalDisposition({ state, privacyBlocked, technicalLoss, coveredEvidenceTypes, relevantSafeConceptSignals });

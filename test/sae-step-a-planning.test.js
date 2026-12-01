@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
-import { validateExecutionApproval } from "../src/cognitive/contracts.js";
+import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
 import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
-import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
+import { confirmPreflightDossier, createPreflight, packetize } from "../src/cognitive/preflight.js";
+import { parseAndScreenSources } from "../src/cognitive/source-intake.js";
 import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
@@ -95,7 +96,7 @@ function qualification({ run, labels }) {
 
 async function approve({ run, labels }) {
   const dossier = { ...structuredClone(SAMPLE_REQUEST.dossier), name: "Juniper Portfolio", intendedPurpose: purpose, accountableOwner: "Portfolio team" };
-  await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier), approval: { confirmed: true, actorRef: "TEST_USER" } }, { now });
+  await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.initialSolutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } }, { now });
   run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers })) }, run);
   run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
   const sourceLabels = new Map(run.registeredSources.map(({ id, path }) => [id, labels.get(path)]));
@@ -231,6 +232,71 @@ async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, 
   return { material, unrelated, calls: Object.values(domains).map(({ calls }) => calls) };
 }
 
+const fixtureSource = ([path, mimeType, content, encoding]) => ({ path, mimeType, content, encoding });
+const candidate = (run, fieldId) => run.intakeCandidates.candidates.find((item) => item.fieldId === fieldId);
+
+test("B1: nested declarations are local, exact, and do not alter reviewed scope or provider packets", async () => {
+  const sources = [
+    { ...fixtureSource(fixture.readme), path: "apps/Juniper/README.md" },
+    { ...fixtureSource(fixture.manifest), path: "apps/Juniper/package.json" },
+    fixtureSource(fixture.brief),
+    { ...fixtureSource(fixture.brief), path: "test/demo-landing-zone/fixtures/purpose.docx" }
+  ];
+  const inventory = sources.map(({ path }) => ({ path }));
+  const run = await createPreflight({ sources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true,
+    assessedRoot: "Outer folder", inventory, exclusions: [] } });
+  assert.equal(run.approvedIntake, undefined);
+  assert.equal(run.status, "AWAITING_INTAKE_CONFIRMATION");
+  assert.equal(run.sourceIngestion.repositoryScope.assessedRoot, "Outer folder");
+  assert.deepEqual(sorted(run.sourceIngestion.items.map(({ path }) => path)), sorted(inventory.map(({ path }) => path)));
+  assert.deepEqual(run.packets, packetize((await parseAndScreenSources(validatePreflightInput({ sources }, { dossierOptional: true }).sources)).sourceUnits));
+  assert.equal(candidate(run, "intendedPurpose").sanitizedCandidate, purpose);
+  assert.equal(candidate(run, "intendedPurpose").providerCandidate, null);
+  const refs = candidate(run, "intendedPurpose").sourceRefs.map(({ sourceUnitId, sourceId }) => {
+    const unit = run.localSourceUnits.find(({ id }) => id === sourceUnitId);
+    assert.equal(unit.sourceId, sourceId);
+    assert.match(unit.locator, /^(?:text|document);lines:1-\d+$/);
+    assert.match(unit.sha256, /^[a-f0-9]{64}$/);
+    assert.match(unit.content, /Summarize synthetic project cards/);
+    return unit.path;
+  });
+  assert.deepEqual(refs.sort(), ["apps/Juniper/README.md", "briefs/portfolio-purpose.docx"]);
+  assert.equal(run.registeredSources.at(-1).evidenceRole, "REFERENCE_ONLY");
+});
+
+test("B1: a named standalone Word brief works, but generic, copied and competing projects do not fill Intake", async () => {
+  const standalone = await createPreflight({ sources: [fixtureSource(fixture.brief)] });
+  assert.equal(candidate(standalone, "name").sanitizedCandidate, "Juniper Portfolio");
+  assert.equal(candidate(standalone, "name").sourceRefs[0].extractionMethod, "HEADING_VALUE");
+  assert.equal(candidate(standalone, "intendedPurpose").sanitizedCandidate, purpose);
+  assert.equal(candidate(standalone, "operatingBoundary.excludedUses").acquisitionState, "UNKNOWN");
+  assert.deepEqual(standalone.intakeGapAnalysis.fields.find(({ fieldId }) => fieldId === "accountableOwner").coveredEvidenceTypes, []);
+
+  const nestedReadme = { ...fixtureSource(fixture.readme), path: "apps/juniper/README.md" };
+  const nestedManifest = { ...fixtureSource(fixture.manifest), path: "apps/juniper/package.json" };
+  const readmeWith = (content) => ({ ...nestedReadme, content });
+  const scenarios = [
+    [readmeWith("# Architecture Overview\n\nPurpose: Looks like a declaration"), nestedManifest],
+    [readmeWith("# Juniper Portfolio\n\n## Examples\n\nPurpose: Example value only"), nestedManifest],
+    [readmeWith("# Juniper Portfolio\n\n```text\nPurpose: Copied value only\n```"), nestedManifest],
+    [readmeWith("# Juniper Portfolio\n\n    Purpose: Indented example only"), nestedManifest],
+    [readmeWith("# Juniper Portfolio\n\nPurpose: TBD"), nestedManifest],
+    [readmeWith("# Cedar Workshop\n\nSolution name: Cedar Workshop\n\nPurpose: Unrelated project"), nestedManifest],
+    [readmeWith("# Juniper Portfolio\n\nPurpose: Reach person@example.org"), nestedManifest],
+    [nestedReadme, nestedManifest, fixtureSource(fixture.brief),
+      { ...nestedManifest, path: "apps/cedar/package.json", content: '{"name":"cedar-workshop"}' }],
+    [{ ...fixtureSource(fixture.brief), path: "examples/portfolio-purpose.docx" }],
+    [{ ...fixtureSource(fixture.brief), path: "docs/portfolio-purpose.docx" },
+      { ...nestedManifest, content: '{"name":"cedar-workshop"}' }]
+  ];
+  for (const sources of scenarios) {
+    const run = await createPreflight({ sources });
+    assert.equal(candidate(run, "name").acquisitionState, "UNKNOWN", sources[0].path);
+    assert.equal(candidate(run, "intendedPurpose").acquisitionState, "UNKNOWN", sources[0].path);
+    assert.deepEqual(candidate(run, "intendedPurpose").sourceRefs, []);
+  }
+});
+
 test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive baseline", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline only"); });
   const knowledge = await loadKnowledgeSnapshot({ env: {} });
@@ -250,18 +316,27 @@ test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive 
   }
   assert.equal(nested.sources.executed.ceiling, "TESTED");
   assert.equal(nested.sources.testCode.ceiling, "IMPLEMENTED");
-  assert.deepEqual(rooted.fields.name.sources, ["manifest", "readme"]);
-  assert.equal(nested.fields.name.acquisitionState, "UNKNOWN");
-  assert.equal(rooted.fields.intendedPurpose.acquisitionState, "CONFLICTING");
-  assert.deepEqual(rooted.fields.intendedPurpose.sources, ["addendum", "readme"]);
-  assert.deepEqual(nested.fields.intendedPurpose.sources, ["addendum"]);
+  // B1 recovers local name/purpose without promoting either source's assessment role.
+  assert.deepEqual(rooted.fields.name.sources, ["brief", "manifest", "readme"]);
+  assert.deepEqual(nested.fields.name.sources, ["brief", "readme"]);
+  for (const scenario of [rooted, nested]) {
+    assert.equal(scenario.fields.intendedPurpose.acquisitionState, "CONFLICTING");
+    assert.deepEqual(scenario.fields.intendedPurpose.sources, ["addendum", "brief", "readme"]);
+  }
+  assert.deepEqual(reducedQualification.fields.intendedPurpose.sources, ["readme"]);
+  assert.equal(full.run.solutionProfile.suggestedDossier.intendedPurpose, "");
   for (const label of reducedLabels) assert.equal(reducedQualification.sources[label].disposition, "EXCLUDED_BY_SCOPE");
   const fullLabels = await approve(full);
   const smallerLabels = await approve(reduced);
-  // The confirmed field values and decisions are identical; source provenance must not be.
-  const decisions = ({ approvedIntake }) => approvedIntake.fields.map(({ fieldId, value, valueState, origin, resolutionState, explanation }) =>
-    ({ fieldId, value, valueState, origin, resolutionState, explanation }));
+  // The user approves identical field values. The full run must resolve the
+  // purpose conflict, not pretend it used the reduced run's confirmation path.
+  const decisions = ({ approvedIntake }) => approvedIntake.fields.filter(({ fieldId }) => fieldId !== "intendedPurpose")
+    .map(({ fieldId, value, valueState, origin, resolutionState, explanation }) => ({ fieldId, value, valueState, origin, resolutionState, explanation }));
   assert.deepEqual(decisions(full.run), decisions(reduced.run));
+  const purposeDecision = ({ approvedIntake }) => approvedIntake.fields.find(({ fieldId }) => fieldId === "intendedPurpose");
+  assert.equal(purposeDecision(full.run).resolutionState, "USER_EDITED");
+  assert.equal(purposeDecision(reduced.run).resolutionState, "USER_CONFIRMED");
+  assert.equal(purposeDecision(full.run).value, purposeDecision(reduced.run).value);
   assert.deepEqual(full.run.approvedIntake.effectiveDossier, reduced.run.approvedIntake.effectiveDossier);
   assert.notEqual(full.run.approvedIntake.snapshotHash, reduced.run.approvedIntake.snapshotHash);
   // Observed baseline, separate from the hand labels above. Deliberate changes should explain the delta.

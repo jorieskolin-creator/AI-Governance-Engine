@@ -116,6 +116,12 @@ test("lack of three authorized independent providers blocks batches without hidi
   assert.ok(plan.feasibility.issues.includes("DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"));
   assert.ok(plan.batches.some(({ status, sourceUnitIds }) => status === "BLOCKED" && sourceUnitIds.length));
   assert.ok(plan.omissions.some(({ reason }) => reason === "IN_BLOCKED_BATCH"));
+  const wholeRun = buildOfflineWholeRunExecutionPlan(run, { ...options, workload: {
+    candidateClaims: 0, ambiguousRouting: false, solutionFactVerification: false,
+    estimates: { solutionUnderstanding: sampleEstimate }
+  } });
+  assert.deepEqual(wholeRun.primary.beforeClaimReview.missing, ["domainAssessment:BLOCKED_BATCHES"]);
+  assert.equal(wholeRun.status, "DOES_NOT_FIT_MODELED_LIMITS");
   assert.throws(() => buildOfflineDomainExecutionPlan({ ...run, packets: run.packets.slice(1) }, options), /confirmed packet manifest/i);
 });
 
@@ -164,16 +170,50 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
     VERIFICATION: { calls: 1, tokens: 1500 }, ADJUDICATION: { calls: 1, tokens: 1500 }
   } });
   assert.ok(plan.contingency.stages.VERIFICATION.elapsedMs > plan.primary.stages.DOMAIN_ASSESSMENT.elapsedMs);
-  const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 48 }, maxTokensByStage: { VERIFICATION: 8000 } }).view();
+  const { beforeClaimReview } = plan.contingency;
+  // Three two-attempt opening operations, minus the two rescan attempts already in the domain total.
+  assert.deepEqual(beforeClaimReview.work, { calls: 54, tokens: plan.contingency.stages.DOMAIN_ASSESSMENT.tokens + 6000 });
+  assert.deepEqual(beforeClaimReview.required, { calls: 56, tokens: beforeClaimReview.work.tokens + 3000 });
+  const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 48 }, maxTokensByStage: { VERIFICATION: 4499 } }).view();
   const constrained = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: tighter, workload: testWorkload });
+  assert.equal(constrained.independentReviewHeadroom.status, "FITS_CONFIGURED_CAPS");
+  assert.equal(constrained.primary.beforeClaimReview.status, "FITS_CONFIGURED_CAPS");
+  assert.deepEqual(constrained.contingency.beforeClaimReview.violations, [
+    { scope: "VERIFICATION", metric: "tokens", required: 4500, limit: 4499 }
+  ]);
   assert.deepEqual(constrained.contingency.violations, [
-    { scope: "VERIFICATION", metric: "tokens", required: 9000, limit: 8000 },
+    { scope: "VERIFICATION", metric: "tokens", required: 9000, limit: 4499 },
     { scope: "DOMAIN_ASSESSMENT", metric: "calls", required: 50, limit: 48 }
   ]);
   assert.equal(constrained.status, "DOES_NOT_FIT_MODELED_LIMITS");
   assert.notEqual(plan.manifestHash, constrained.manifestHash);
   const repeat = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
   assert.deepEqual(repeat, plan);
+});
+
+test("extraction and review holds can exceed the run cap even when the primary work and holds each fit", async () => {
+  const { run, ...options } = await landingFixture();
+  const workload = { ...testWorkload, candidateClaims: 3 };
+  const estimate = (maxCalls, maxTokens) => buildOfflineWholeRunExecutionPlan(run, { ...options, workload,
+    budget: new ModelBudget({ ...modeledLimits, maxCalls, maxTokens }).view()
+  });
+  const generous = estimate(modeledLimits.maxCalls, modeledLimits.maxTokens);
+  const { beforeClaimReview } = generous.primary;
+  assert.deepEqual(beforeClaimReview.work, { calls: 15, tokens: generous.primary.stages.DOMAIN_ASSESSMENT.tokens + 4500 });
+  assert.deepEqual(beforeClaimReview.required, { calls: 21, tokens: beforeClaimReview.work.tokens + 9000 });
+  const { calls, tokens } = beforeClaimReview.required;
+  const exact = estimate(calls, tokens);
+  assert.equal(exact.primary.beforeClaimReview.status, "FITS_CONFIGURED_CAPS");
+  const short = estimate(calls - 1, tokens - 1);
+  assert.deepEqual(short.primary.violations, []);
+  assert.equal(short.independentReviewHeadroom.status, "FITS_CONFIGURED_CAPS");
+  assert.equal(short.primary.beforeClaimReview.status, "EXCEEDS_CONFIGURED_CAPS");
+  assert.deepEqual(short.primary.beforeClaimReview.violations, [
+    { scope: "RUN", metric: "calls", required: calls, limit: calls - 1 },
+    { scope: "RUN", metric: "tokens", required: tokens, limit: tokens - 1 }
+  ]);
+  assert.equal(short.status, "DOES_NOT_FIT_MODELED_LIMITS");
+  assert.equal(short.authorizesExecution, false);
 });
 
 test("review headroom scales with planned batches and reports a shortfall rather than reducing the allowance", async () => {
@@ -223,12 +263,18 @@ test("missing estimates are not treated as a whole-run fit, and explicit zero cl
   assert.equal(plan.primary.stages.VERIFICATION, undefined);
   assert.equal(plan.contingency.stages.ADJUDICATION, undefined);
   assert.deepEqual(plan.independentReviewHeadroom, { status: "FITS_CONFIGURED_CAPS", requiredByStage: {}, missing: [], violations: [] });
+  assert.deepEqual(plan.primary.beforeClaimReview.required, plan.primary.beforeClaimReview.work);
+  assert.deepEqual(plan.primary.beforeClaimReview.missing, ["solutionUnderstanding:ATTEMPTS"]);
   const missing = buildOfflineWholeRunExecutionPlan(run, { ...options, budget,
     workload: { ...workload, candidateClaims: 1, estimates: { claimVerification: sampleEstimate } }
   });
   assert.equal(missing.independentReviewHeadroom.status, "WORKLOAD_BOUNDS_REQUIRED");
   assert.equal(missing.independentReviewHeadroom.requiredByStage, null);
   assert.deepEqual(missing.independentReviewHeadroom.missing, ["claimAdjudication:ATTEMPTS"]);
+  const { beforeClaimReview } = missing.primary;
+  assert.equal(beforeClaimReview.status, "WORKLOAD_BOUNDS_REQUIRED");
+  assert.deepEqual(beforeClaimReview.missing, ["solutionUnderstanding:ATTEMPTS", "claimAdjudication:ATTEMPTS"]);
+  assert.deepEqual(beforeClaimReview.required, { calls: beforeClaimReview.work.calls + 2, tokens: beforeClaimReview.work.tokens + 1500 });
   assert.doesNotMatch(JSON.stringify(plan), /DefiniteDemoOnlyProduction|INSERT INTO|SOURCE_PACKET/);
   assert.throws(() => buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: { candidateClaims: -1 } }), /Invalid modeled candidate claim count/);
   const malformed = { ...workload, estimates: { synthesis: { primary: attempt, allEligibleAttempts: [attempt] } } };

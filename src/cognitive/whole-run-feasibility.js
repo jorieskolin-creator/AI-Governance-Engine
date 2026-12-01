@@ -3,12 +3,13 @@ import { sha256 } from "../core/hash.js";
 import { buildOfflineDomainExecutionPlan, domainScheduleMs } from "./domain-execution-plan.js";
 import { ModelBudget } from "./provider-client.js";
 
-const VERSION = "offline-whole-run-execution-plan-1.1.0";
+const VERSION = "offline-whole-run-execution-plan-1.2.0";
 const DOMAIN = "DOMAIN_ASSESSMENT";
 const countIsValid = (value) => Number.isSafeInteger(value) && value >= 0;
 const cost = (attempt) => attempt.estimatedInputTokens + attempt.reservedOutputTokens;
 const sum = (items, getValue) => items.reduce((total, item) => total + getValue(item), 0);
 const fallbackAttempts = (batch) => batch.routes.flatMap(({ normal, repair }) => [normal, repair]);
+const addCapacity = (a, b) => ({ calls: (a?.calls ?? 0) + (b?.calls ?? 0), tokens: (a?.tokens ?? 0) + (b?.tokens ?? 0) });
 
 function addPhase(path, stage, { calls, tokens, elapsedMs }) {
   if (!calls) return;
@@ -44,9 +45,9 @@ function addOperation(path, operation, stage, count, estimate, contingency) {
   });
 }
 
-function findLimitViolations(path, budget) {
+function findLimitViolations(path, budget, { includeElapsed = true } = {}) {
   const collect = (scope, value, limits) => Object.entries(limits).flatMap(([metric, limit]) =>
-    limit != null && value[metric] > limit ? [{ scope, metric, required: value[metric], limit }] : []);
+    (includeElapsed || metric !== "elapsedMs") && limit != null && value[metric] > limit ? [{ scope, metric, required: value[metric], limit }] : []);
   return [
     ...collect("RUN", path, { calls: budget.maxCalls, tokens: budget.maxTokens, elapsedMs: budget.maxMs }),
     ...Object.entries(path.stages).flatMap(([stage, entry]) => collect(stage, entry, {
@@ -55,7 +56,23 @@ function findLimitViolations(path, budget) {
   ];
 }
 
-function estimatePath(domainPlan, budget, workload, contingency) {
+function capacityDiagnostic(path, budget) {
+  invariant([path.calls, path.tokens].every(countIsValid), "Invalid offline call/token capacity total");
+  const violations = findLimitViolations(path, budget, { includeElapsed: false });
+  const status = violations.length ? "EXCEEDS_CONFIGURED_CAPS"
+    : path.missing.length ? "WORKLOAD_BOUNDS_REQUIRED" : "FITS_CONFIGURED_CAPS";
+  return { status, missing: path.missing, violations };
+}
+
+function estimateBeforeClaimReview(path, hold, budget) {
+  const required = addCapacity(path, hold);
+  const stages = { ...path.stages };
+  for (const [stage, capacity] of Object.entries(hold.stages)) stages[stage] = addCapacity(stages[stage], capacity);
+  const missing = [...path.missing, ...hold.missing];
+  return { ...capacityDiagnostic({ ...required, stages, missing }, budget), work: addCapacity(path), required };
+}
+
+function estimatePath(domainPlan, budget, workload, hold, contingency) {
   const path = { calls: 0, tokens: 0, elapsedMs: 0, stages: {}, missing: [] };
   const { candidateClaims, ambiguousRouting, solutionFactVerification, estimates } = workload;
   const optionalCall = (value) => value == null ? null : Number(value);
@@ -74,6 +91,10 @@ function estimatePath(domainPlan, budget, workload, contingency) {
     elapsedMs: contingency ? domainScheduleMs(planned, domainConcurrency, (batch) => batchAttempts(batch).length * configuredAttemptTimeoutMs) : targetDomainMs
   });
 
+  if (blockedCalls) path.missing.push("domainAssessment:BLOCKED_BATCHES");
+  // At this point no claim attempt has drawn from either hold. Review and publication
+  // are already in the whole-run totals below; adding both holds there would double count.
+  const beforeClaimReview = estimateBeforeClaimReview(path, hold, budget);
   const claimBlockStartMs = path.elapsedMs;
   add("claimVerification", "VERIFICATION", candidateClaims);
   // In the stress case each claim can take the dispute path; operations interleave across roles.
@@ -96,21 +117,16 @@ function estimatePath(domainPlan, budget, workload, contingency) {
   invariant([path.calls, path.tokens, path.elapsedMs].every(countIsValid), "Invalid offline workload total");
   path.violations = findLimitViolations(path, budget);
   path.stages = Object.fromEntries(Object.entries(path.stages).map(([stage, { firstStartMs, ...entry }]) => [stage, entry]));
-  return path;
+  return { ...path, beforeClaimReview };
 }
 
-function estimateIndependentReviewHeadroom(budget, candidateClaims, estimates) {
+function estimateIndependentReviewHeadroom(candidateClaims, estimates) {
   const path = { calls: 0, tokens: 0, elapsedMs: 0, stages: {}, missing: [] };
   // The runtime pool may be used only by the first independent verification or dispute adjudication attempt.
   // Until disputes can be bounded separately, every candidate could require adjudication.
   addOperation(path, "claimVerification", "VERIFICATION", candidateClaims, estimates?.claimVerification, false);
   addOperation(path, "claimAdjudication", "ADJUDICATION", candidateClaims, estimates?.claimAdjudication, false);
-  invariant([path.calls, path.tokens].every(countIsValid), "Invalid offline review headroom total");
-  const violations = findLimitViolations(path, budget).filter(({ metric }) => metric !== "elapsedMs");
-  const status = violations.length ? "EXCEEDS_CONFIGURED_CAPS"
-    : path.missing.length ? "WORKLOAD_BOUNDS_REQUIRED" : "FITS_CONFIGURED_CAPS";
-  return { status, missing: path.missing, violations,
-    requiredByStage: path.missing.length ? null : Object.fromEntries(Object.entries(path.stages).map(([stage, { calls, tokens }]) => [stage, { calls, tokens }])) };
+  return path;
 }
 
 // Non-domain estimates are scenario inputs: one rendered-size/time budget per primary attempt and a
@@ -130,13 +146,15 @@ export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudge
     invariant(countIsValid(candidateClaims), "Invalid modeled candidate claim count");
   }
   const scenario = { ...workload, candidateClaims };
-  const primary = estimatePath(domainPlan, budget, scenario, false);
-  const contingency = estimatePath(domainPlan, budget, scenario, true);
-  const independentReviewHeadroom = estimateIndependentReviewHeadroom(budget, candidateClaims, workload.estimates);
+  const hold = estimateIndependentReviewHeadroom(candidateClaims, workload.estimates);
+  const independentReviewHeadroom = { ...capacityDiagnostic(hold, budget), requiredByStage: hold.missing.length ? null
+    : Object.fromEntries(Object.entries(hold.stages).map(([stage, capacity]) => [stage, addCapacity(capacity)])) };
+  const primary = estimatePath(domainPlan, budget, scenario, hold, false);
+  const contingency = estimatePath(domainPlan, budget, scenario, hold, true);
   const domainIssues = domainPlan.feasibility.issues;
-  const status = domainIssues.length || primary.violations.length || contingency.violations.length || independentReviewHeadroom.violations.length
-    ? "DOES_NOT_FIT_MODELED_LIMITS" : primary.missing.length || contingency.missing.length || independentReviewHeadroom.missing.length
-      ? "WORKLOAD_BOUNDS_REQUIRED" : "MODELED_ENVELOPE_FITS_OFFLINE";
+  const checks = [primary, contingency, primary.beforeClaimReview, contingency.beforeClaimReview];
+  const status = domainIssues.length || checks.some(({ violations }) => violations.length) ? "DOES_NOT_FIT_MODELED_LIMITS"
+    : checks.some(({ missing }) => missing.length) ? "WORKLOAD_BOUNDS_REQUIRED" : "MODELED_ENVELOPE_FITS_OFFLINE";
   const summary = {
     version: VERSION, domainPlanHash: domainPlan.manifestHash, status, domainIssues,
     volumeAssumptions: { candidateClaims: candidateClaims ?? null, maxDomainClaimsPerBatch: maxDomainClaimsPerBatch ?? null,

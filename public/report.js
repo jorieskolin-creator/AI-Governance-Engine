@@ -132,8 +132,11 @@ function documentationMarkup(summary, intake) {
 
 function boundaryMarkup(summary) {
   const boundary = summary.transitionBoundary;
-  const columns = [["Allowed now", boundary.permittedUses], ["Not allowed", boundary.prohibitedUses], ["Conditions to progress", boundary.conditions]];
-  return section("04", "Deterministic decision boundary", boundary.label, `<div class="boundary-summary"><div class="boundary-summary-head"><div><h3>${escapeHtml(boundary.headline)}</h3><p>${escapeHtml(`${label(boundary.currentStage)} → ${label(boundary.targetStage)}`)}</p></div>${status(boundary.status)}</div><div class="boundary-columns">${columns.map(([title, items]) => `<div class="boundary-column"><h4>${escapeHtml(title)}</h4>${listItems(array(items), "No additional statement recorded.")}</div>`).join("")}</div></div>`);
+  const columns = [
+    ["Documented operating limits", boundary.permittedUses, "No permitted operation is established by this assessment."],
+    ["Not allowed", boundary.prohibitedUses], ["Conditions to progress", boundary.conditions]
+  ];
+  return section("04", "Deterministic decision boundary", boundary.label, `<div class="boundary-summary"><div class="boundary-summary-head"><div><h3>${escapeHtml(boundary.headline)}</h3><p>${escapeHtml(`${label(boundary.currentStage)} → ${label(boundary.targetStage)}`)}</p></div>${status(boundary.status)}</div><div class="boundary-columns">${columns.map(([title, items, emptyText = "No additional statement recorded."]) => `<div class="boundary-column"><h4>${escapeHtml(title)}</h4>${listItems(array(items), emptyText)}</div>`).join("")}</div></div>`);
 }
 
 function interpretationMarkup(summary) {

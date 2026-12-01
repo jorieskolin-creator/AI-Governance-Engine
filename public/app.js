@@ -1,4 +1,4 @@
-import { assessmentStatusRows, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
+import { assessmentStatusRows, criterionOutcomesMarkup, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1457,6 +1457,11 @@ function renderDomains(pkg) {
     return card;
   });
   $("domains").replaceChildren(...nodes);
+  const criteria = criterionOutcomesMarkup(pkg);
+  const details = $("workspace-criterion-outcomes");
+  details.open = false;
+  details.hidden = !criteria;
+  $("workspace-criterion-table").innerHTML = criteria;
 }
 
 function renderActions(pkg) {

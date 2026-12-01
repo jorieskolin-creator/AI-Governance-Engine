@@ -18,7 +18,7 @@ import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomain
 import { validateDomainGapAnalysis, validateDomainStagePacketManifest } from "../src/intake/domain-stage-packets.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
-import { assessmentStatusRows, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
+import { assessmentStatusRows, criterionOutcomeRows, criterionOutcomesMarkup, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
 
 const ALL_PROVIDERS = ["OPENAI", "XAI", "MOONSHOT"];
 const ALL_CREDENTIALS = { OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" };
@@ -351,6 +351,7 @@ test("later domain work cannot spend held review capacity, and unused capacity i
     }
   });
   assert.ok(run.domainBatchProgress.some(({ failureCode }) => failureCode === "COGNITIVE_PROTECTED_HEADROOM"));
+  assert.ok(criterionOutcomeRows(result).some(({ outcome }) => outcome === "Deferred by a budget limit"));
   assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
   assert.ok(afterReview.callsByStage.VERIFICATION > 0);
   assert.ok(afterReview.executionAllowances.remainingProtectedHeadroom.VERIFICATION.calls < 4);
@@ -408,6 +409,18 @@ test("a mid-domain failure preserves earlier verified results and leaves later w
   assert.equal(coverage.find(({ objectId }) => objectId === "CTRL-D1").status, "ASSESSED");
   assert.ok(coverage.some(({ status, evidenceStatus }) => status === "FAILED" && evidenceStatus === "PROVIDER_REQUEST_FAILED"));
   assert.ok(coverage.some(({ status, evidenceStatus }) => status === "UNKNOWN" && evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE"));
+  const criteria = criterionOutcomeRows(result);
+  assert.equal(criteria.find(({ objectId }) => objectId === "CTRL-D1").outcome, "Independently verified work recorded");
+  assert.equal(criteria.find(({ objectId }) => objectId === "CTRL-A1").outcome, "Provisional claim — no locked finding");
+  for (const [evidenceStatus, expected] of [
+    ["PROVIDER_REQUEST_FAILED", "Assessment failed"],
+    ["NOT_ATTEMPTED_AFTER_BATCH_FAILURE", "Not attempted after an earlier batch stopped"],
+    ["NO_EVIDENCE_FOUND", "Searched in a bounded batch — no supported result retained"]
+  ]) {
+    const entries = coverage.filter((entry) => entry.evidenceStatus === evidenceStatus);
+    assert.ok(entries.length, `fixture must exercise ${evidenceStatus}`);
+    assert.ok(entries.every(({ objectId }) => criteria.find((row) => row.objectId === objectId).outcome === expected));
+  }
   assert.equal(run.stepLedger.records.find(({ step }) => step === "DOMAIN_ASSESSMENT").status, "PARTIAL");
   assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
   assert.ok(["HUMAN_REVIEW_REQUIRED", "REMEDIATE_BEFORE_NEXT_STAGE", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
@@ -422,6 +435,7 @@ test("a mid-domain failure preserves earlier verified results and leaves later w
   renderAssuranceSummary(root, result);
   const html = standaloneReportHtml(result);
   assert.ok(html.includes(root.innerHTML));
+  assert.ok(root.innerHTML.includes(criterionOutcomesMarkup(result)), "Workspace and printable Summary share criterion markup");
   assert.match(html, /Verified work retained in an incomplete assessment/);
   assert.doesNotMatch(html, /Cognitive verification was not run/);
   assert.equal(result.recommendation.formalApproval, false);
@@ -619,6 +633,10 @@ test("a returned result with no routed domain evidence does not imply that any c
   assert.equal(result.cognitive.lockedFindings.length, 0);
   const rows = Object.fromEntries(assessmentStatusRows(result));
   assert.match(rows["Evidence coverage"], /No eligible evidence was routed.*does not establish absence or a pass/);
+  const machine = result.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "NO_EVIDENCE_FOUND");
+  const noRouted = criterionOutcomeRows(result).filter(({ outcome }) => outcome === "No eligible evidence routed");
+  assert.ok(machine.length);
+  assert.deepEqual(noRouted.map(({ objectId }) => objectId), machine.map(({ objectId }) => objectId));
   assert.match(rows["Independent verification"], /No eligible domain claims/);
   assert.match(rows["Source coverage"], /1 source omission.*Review required/);
   assert.ok(result.hardGates.some(({ code }) => code === "SOURCE_COVERAGE_INCOMPLETE"));

@@ -122,7 +122,7 @@ export function publicPreflightView(run) {
 }
 
 export async function createPreflight(input, options = {}) {
-  const { sources, scope } = prepareRepositoryScope(input);
+  const { sources, scope, skippedMetadata } = prepareRepositoryScope(input);
   const validated = validatePreflightInput({ ...input, sources }, { dossierOptional: true, allowEmptySources: Boolean(scope) || input.documentationHandoff !== undefined });
   validated.dossier = screenSensitiveValue(validated.dossier);
   const { evidenceSources, handoffPaths, handoff } = await splitDocumentationInput(validated.sources, input.documentationHandoff);
@@ -134,7 +134,7 @@ export async function createPreflight(input, options = {}) {
   const ttlMs = options.ttlMs ?? 60 * 60 * 1000;
   const sourceIngestion = buildSourceIngestionManifest({
     submitted, parsedSources: screened.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), failedSources: screened.failedSources,
-    scope, scopedSources: validated.sources, handoffPaths, declarationHandoffHash: handoff?.payloadHash ?? null
+    scope, scopedSources: validated.sources, skippedMetadata, handoffPaths, declarationHandoffHash: handoff?.payloadHash ?? null
   });
   const run = {
     id: stableId("run", { dossier: validated.dossier, manifest: screened.registeredSources, handoffHash: handoff?.payloadHash ?? null, createdAt: now.toISOString(), ...(scope ? { acquisitionManifestHash: sourceIngestion.manifestHash } : {}) }),

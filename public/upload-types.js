@@ -64,12 +64,37 @@ export function repositoryFileSelection(folderFiles, individualFiles) {
 }
 
 export function previewRepositoryFile(path, mimeType, size, matchRule) {
+  const classification = classifyUploadPath(path, mimeType, { reviewedScope: true });
+  if (classification.reasonCode === MACOS_METADATA_REASON) return classification;
   const rule = matchRule(path);
   if (rule) return { disposition: "EXCLUDED_BY_SCOPE", mimeType: "", reason: rule.reason };
-  const classification = classifyUploadPath(path, mimeType, { reviewedScope: true });
   if (classification.disposition !== "ACCEPTED") return { ...classification, disposition: "UNAVAILABLE" };
   if (size > MAX_SOURCE_BYTES) return { ...classification, disposition: "UNAVAILABLE", reasonCode: "SOURCE_SIZE_LIMIT" };
   return classification;
+}
+
+export function previewRepositorySelection(files, advancedRules, exclusionDrafts) {
+  const advanced = normalizeScopeExclusions(advancedRules);
+  const matchRule = repositoryScopeMatcher(advanced);
+  const exactRules = [];
+  const usedAdvanced = new Set();
+  const entries = files.map(({ path, file }) => {
+    const preview = previewRepositoryFile(path, file.type, file.size, matchRule);
+    if (preview.disposition === "EXCLUDED_BY_SCOPE") usedAdvanced.add(matchRule(path).path);
+    const canToggle = preview.disposition === "ACCEPTED";
+    const draftReason = canToggle ? exclusionDrafts.get(file) : undefined;
+    if (draftReason !== undefined) {
+      exactRules.push({ path, reason: draftReason });
+      return { path, file, canToggle, draftReason, preview: { disposition: "EXCLUDED_BY_SCOPE", mimeType: "", reason: draftReason.trim() } };
+    }
+    return { path, file, canToggle, preview };
+  });
+  const unused = advanced.filter(({ path }) => !usedAdvanced.has(path));
+  try {
+    return { entries, unused, exclusions: normalizeScopeExclusions([...advanced, ...exactRules]), exclusionError: null };
+  } catch (error) {
+    return { entries, unused, exclusions: null, exclusionError: error.message };
+  }
 }
 
 export async function readReviewedRepositoryFiles(entries, readSource, assertCurrent) {
@@ -145,10 +170,17 @@ export function resolveUploadMimeType(fileName, browserMimeType = "") {
   return Object.hasOwn(acceptedFormatsByMime, browserMimeType) ? browserMimeType : "";
 }
 
+export const MACOS_METADATA_REASON = "MACOS_FINDER_METADATA";
+
+export function isMacosFinderMetadata(path) {
+  return path.split("/").pop() === ".DS_Store";
+}
+
 export function classifyUploadPath(fileName, browserMimeType = "", { reviewedScope = false } = {}) {
   const path = normalizedPath(fileName);
   const baseName = path.split("/").pop() ?? "";
   const extension = baseName.includes(".") ? baseName.split(".").pop().toLowerCase() : "";
+  if (isMacosFinderMetadata(path)) return { path, disposition: "KNOWN_IRRELEVANT", reasonCode: MACOS_METADATA_REASON, riskClass: "IRRELEVANT", mimeType: "", format: null };
   if (!reviewedScope && irrelevantPath.test(path)) return { path, disposition: "KNOWN_IRRELEVANT", reasonCode: "EXCLUDED_DIRECTORY", riskClass: "IRRELEVANT", mimeType: "", format: null };
   const mimeType = resolveUploadMimeType(path, browserMimeType);
   if (mimeType) return { path, disposition: "ACCEPTED", reasonCode: "SUPPORTED_FORMAT", riskClass: "RELEVANT", mimeType, format: acceptedFormatsByMime[mimeType] };

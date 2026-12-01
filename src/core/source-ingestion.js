@@ -4,8 +4,8 @@ import { DOCUMENT_EVIDENCE_SUMMARY_VERSION } from "../intake/document-evidence.j
 import { MEDIA_EVIDENCE_SUMMARY_VERSION } from "../intake/media-evidence.js";
 import { TABULAR_EVIDENCE_SUMMARY_VERSION } from "../intake/tabular-evidence.js";
 import {
-  acceptedFormatsByMime, classifyUploadPath, ingestionCounts, MAX_SCOPE_FILES, MAX_SOURCE_BYTES, normalizeRepositoryPath,
-  normalizeScopeExclusions, REPOSITORY_SCOPE_VERSION, repositoryScopeMatcher, SOURCE_INGESTION_VERSION
+  acceptedFormatsByMime, classifyUploadPath, ingestionCounts, isMacosFinderMetadata, MACOS_METADATA_REASON, MAX_SCOPE_FILES,
+  MAX_SOURCE_BYTES, normalizeRepositoryPath, normalizeScopeExclusions, REPOSITORY_SCOPE_VERSION, repositoryScopeMatcher, SOURCE_INGESTION_VERSION
 } from "../../public/upload-types.js";
 import { sha256 } from "./hash.js";
 import { screenSensitiveValue } from "./privacy.js";
@@ -28,13 +28,20 @@ export function prepareRepositoryScope(input) {
     invariant(Array.isArray(input?.sources), "sources must be an array");
     const seen = new Set();
     const scoped = input.repositoryScope !== undefined;
-    const sources = input.sources.map((source) => {
+    const sources = [];
+    const skippedMetadata = [];
+    for (const source of input.sources) {
       const path = normalizeRepositoryPath(source?.path);
       invariant(!seen.has(path), "Source paths must be unique");
       seen.add(path);
-      return { ...source, path };
-    });
-    if (!scoped) return { sources, scope: null };
+      if (isMacosFinderMetadata(path)) {
+        if (!scoped) {
+          invariant(screenSensitiveValue(path) === path, "Source paths must not contain restricted identifiers or sensitive values");
+          skippedMetadata.push({ path });
+        }
+      } else sources.push({ ...source, path });
+    }
+    if (!scoped) return { sources, scope: null, skippedMetadata };
 
     const raw = input.repositoryScope;
     invariant(raw?.version === REPOSITORY_SCOPE_VERSION && raw.reviewed === true, "Explicit review of the supported repository scope version is required");
@@ -55,7 +62,7 @@ export function prepareRepositoryScope(input) {
       const mimeType = typeof item.mimeType === "string" && Object.hasOwn(acceptedFormatsByMime, item.mimeType) ? item.mimeType : "";
       inventory.set(path, { path, size: sourceSize(item.size), mimeType, readFailed: item.reasonCode === "BROWSER_READ_FAILED" });
     }
-    invariant(sources.every(({ path }) => inventory.has(path)), "Every submitted source must appear in the reviewed inventory");
+    invariant([...seen].every((path) => inventory.has(path)), "Every submitted source must appear in the reviewed inventory");
     const matchRule = repositoryScopeMatcher(exclusions);
     return {
       sources: sources.filter(({ path }) => !matchRule(path)),
@@ -94,6 +101,7 @@ function reviewedScopeItems(scope, parsedByPath, failedSources, scopedSources, h
   const failures = new Map(failedSources.map((item) => [item.path, item]));
   const supplied = new Map(scopedSources.map((item) => [item.path, item]));
   return [...scope.inventory.values()].map((item) => {
+    if (isMacosFinderMetadata(item.path)) return safeItem(item, { scoped: true });
     const rule = scope.matchRule(item.path);
     if (rule) return {
       path: item.path, size: item.size, mimeType: "", format: null, artifactClass: classifyArtifact(item.path),
@@ -133,7 +141,7 @@ function acceptedItem(source) {
 }
 
 export function buildSourceIngestionManifest({ submitted = null, parsedSources = [], failedSources = [], selectionMode = "API_SUBMISSION",
-  scope = null, scopedSources = [], handoffPaths = new Set(), declarationHandoffHash = null } = {}) {
+  scope = null, scopedSources = [], skippedMetadata = [], handoffPaths = new Set(), declarationHandoffHash = null } = {}) {
   const parsedByPath = new Map(parsedSources.map((item) => [normalizePath(item.path), {
     ...acceptedItem(item), ...(scope ? { sourceHash: item.sha256 } : {})
   }]));
@@ -146,6 +154,10 @@ export function buildSourceIngestionManifest({ submitted = null, parsedSources =
     for (const [path, item] of parsedByPath) resultByPath.set(path, item);
     for (const failure of failedSources) {
       const item = safeItem(failure, { failure: true });
+      resultByPath.set(item.path, item);
+    }
+    for (const entry of skippedMetadata) {
+      const item = safeItem(entry);
       resultByPath.set(item.path, item);
     }
   }
@@ -194,8 +206,13 @@ export function validateSourceIngestionManifest(manifest) {
       invariant(!paths.has(normalizeRepositoryPath(item.path)), "Scoped inventory paths must be unique");
       paths.add(item.path);
       const rule = matchRule(item.path);
-      invariant(rule ? item.disposition === "EXCLUDED_BY_SCOPE" && item.scopeRulePath === rule.path && item.sourceHash === undefined
-        : item.disposition !== "EXCLUDED_BY_SCOPE" && item.scopeRulePath === undefined, "Scoped inventory does not match the reviewed exclusions");
+      const automaticSkip = item.reasonCode === MACOS_METADATA_REASON;
+      const matchesScope = automaticSkip
+        ? isMacosFinderMetadata(item.path) && item.disposition === "KNOWN_IRRELEVANT" && item.riskClass === "IRRELEVANT"
+          && item.scopeRulePath === undefined && item.sourceHash === undefined
+        : rule ? item.disposition === "EXCLUDED_BY_SCOPE" && item.scopeRulePath === rule.path && item.sourceHash === undefined
+          : item.disposition !== "EXCLUDED_BY_SCOPE" && item.scopeRulePath === undefined;
+      invariant(matchesScope, "Scoped inventory does not match the reviewed exclusions");
       if (["PARSED", "LIMITED_EVIDENCE_ROLE"].includes(item.disposition)) invariant(sha256Pattern.test(item.sourceHash), "Scoped evidence must bind its source hash");
     }
     const reviewCount = manifest.items.filter((item) => riskyDispositions.has(item.disposition) || item.disposition === "EXCLUDED_BY_SCOPE").length;

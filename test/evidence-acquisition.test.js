@@ -19,9 +19,11 @@ import { PROMPT_SCHEMA_EVIDENCE_VERSION, validatePromptSchemaEvidence } from "..
 import { SEMANTIC_INTAKE_EVIDENCE_VERSION, validateSemanticIntakeEvidence } from "../src/intake/semantic-intake-evidence.js";
 import { createTabularEvidenceUnit, TABULAR_EVIDENCE_SUMMARY_VERSION, validateTabularEvidenceSummary } from "../src/intake/tabular-evidence.js";
 import { setAcquisitionGenAiStatus, validateAcquisitionDiagnostics } from "../src/intake/acquisition-diagnostics.js";
+import { applyQuestionCheckboxChoice } from "../public/intake-controls.js";
 import {
-  classifyUploadPath, normalizeRepositoryPath, normalizeScopeExclusions, previewRepositoryFile, provisionalIngestionManifest,
-  readReviewedRepositoryFiles, REPOSITORY_SCOPE_VERSION, repositoryFileSelection, repositoryScopeMatcher
+  classifyUploadPath, MACOS_METADATA_REASON, normalizeRepositoryPath, normalizeScopeExclusions, previewRepositoryFile,
+  previewRepositorySelection, provisionalIngestionManifest, readReviewedRepositoryFiles, REPOSITORY_SCOPE_VERSION,
+  repositoryFileSelection, repositoryScopeMatcher
 } from "../public/upload-types.js";
 
 const rawMarker = "internal-project-orchid-customer-table";
@@ -54,6 +56,76 @@ test("reviewed browser scope strips the root and never reads excluded or unavail
   assert.equal(run.sourceIngestion.items.find(({ path }) => path === "private.md").disposition, "EXCLUDED_BY_SCOPE");
   assert.throws(() => repositoryFileSelection([file("selected.md", "Landing/selected.md")], [file("selected.md")]), /duplicate path/i);
   assert.throws(() => repositoryFileSelection([file("a", "A/a"), file("b", "B/b")], []), /one folder root/i);
+});
+
+test("Finder metadata is disclosed but never read, parsed or counted as an evidence gap", async () => {
+  const metadata = [".DS_Store", "app/.DS_Store", "app/src/.DS_Store"];
+  const readme = { path: "README.md", mimeType: "text/markdown", content: "# Synthetic app" };
+  const deceptiveMime = "text/plain";
+  const entries = [readme.path, ...metadata].map((path) => ({ path, file: { type: deceptiveMime, size: 20 } }));
+  const rules = [{ path: "app/", reason: "Separate scope" }];
+  const selection = previewRepositorySelection(entries, rules, new Map());
+  const reads = [];
+  const { sources, inventory } = await readReviewedRepositoryFiles(selection.entries, async (_, path) => {
+    reads.push(path);
+    return readme;
+  }, () => {});
+  assert.deepEqual(reads, [readme.path]);
+  const suppliedMetadata = metadata.map((path) => ({ path, mimeType: deceptiveMime, content: "Ignored before parsing" }));
+  const scoped = await createPreflight({ sources: [...sources, ...suppliedMetadata], repositoryScope: reviewedScope(inventory, rules) });
+  const unscoped = await createPreflight({ sources: [...sources, ...suppliedMetadata] });
+  const baseline = await createPreflight({ sources });
+  for (const run of [scoped, unscoped]) {
+    const manifest = validateSourceIngestionManifest(run.sourceIngestion);
+    const skipped = manifest.items.filter(({ reasonCode }) => reasonCode === MACOS_METADATA_REASON);
+    assert.deepEqual(skipped.map(({ path }) => path), metadata);
+    assert.ok(skipped.every((item) => item.disposition === "KNOWN_IRRELEVANT" && item.sourceHash === undefined && item.scopeRulePath === undefined));
+    assert.equal(manifest.excludedCount, 3);
+    assert.equal(manifest.failedCount, 0);
+    assert.equal(manifest.relevantExclusionCount, 0);
+    assert.deepEqual(run.registeredSources, baseline.registeredSources);
+    assert.deepEqual(run.packets, baseline.packets);
+  }
+  assert.equal(classifyUploadPath("src/.DS_Store.js").disposition, "ACCEPTED");
+  assert.equal(classifyUploadPath("src/notes.unknownlang").disposition, "UNSUPPORTED_SOURCE_LIKE");
+});
+
+test("file exclusion drafts require reasons, affect exact paths only, and remain reversible", async () => {
+  const files = ["app/entry.js", "test/entry.js", "test/notes.unknownlang"].map((path) => ({ path, file: { type: "", size: 20 } }));
+  const draft = new Map([[files[0].file, " "]]);
+  const review = (rules = []) => previewRepositorySelection(files, rules, draft);
+  assert.match(review().exclusionError, /needs a reason/);
+  assert.equal(review().entries[0].canToggle, true);
+  draft.set(files[0].file, " Separate review ");
+  const selection = review();
+  assert.deepEqual(selection.exclusions, [{ path: "app/entry.js", reason: "Separate review" }]);
+  const reads = [];
+  await readReviewedRepositoryFiles(selection.entries, async (_, path) => reads.push(path), () => {});
+  assert.deepEqual(reads, ["test/entry.js"]);
+  assert.equal(selection.entries[2].canToggle, false);
+  const advanced = [{ path: "app/", reason: "Folder reviewed separately" }];
+  assert.deepEqual(review(advanced).exclusions, advanced);
+  assert.equal(review(advanced).entries[0].canToggle, false);
+  draft.delete(files[0].file);
+  assert.deepEqual(review().exclusions, []);
+  assert.equal(review().entries[0].preview.disposition, "ACCEPTED");
+});
+
+test("questionnaire checkboxes replace exclusive answers and retain compatible selections", () => {
+  const choices = ["GENERATIVE", "AGENTIC", "UNKNOWN", "NONE_OF_THE_ABOVE"].map((value) => ({ value, checked: false }));
+  const select = (value, checked = true) => {
+    const choice = choices.find((entry) => entry.value === value);
+    choice.checked = checked;
+    applyQuestionCheckboxChoice(choice, choices);
+    return choices.filter((entry) => entry.checked).map((entry) => entry.value);
+  };
+  assert.deepEqual(select("UNKNOWN"), ["UNKNOWN"]);
+  assert.deepEqual(select("GENERATIVE"), ["GENERATIVE"]);
+  assert.deepEqual(select("AGENTIC"), ["GENERATIVE", "AGENTIC"]);
+  assert.deepEqual(select("UNKNOWN"), ["UNKNOWN"]);
+  assert.deepEqual(select("NONE_OF_THE_ABOVE"), ["NONE_OF_THE_ABOVE"]);
+  assert.deepEqual(select("AGENTIC"), ["AGENTIC"]);
+  assert.deepEqual(select("AGENTIC", false), []);
 });
 
 test("reviewed acquisition excludes demo data before screening and discloses omitted production evidence", async () => {

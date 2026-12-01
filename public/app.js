@@ -1,9 +1,10 @@
 import { renderAssuranceSummary, standaloneReportHtml } from "/report.js";
 import {
-  binaryMimeTypes, normalizeScopeExclusions, previewRepositoryFile, readReviewedRepositoryFiles,
-  REPOSITORY_SCOPE_VERSION, repositoryFileSelection, repositoryScopeMatcher
+  binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
+  REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
+import { applyQuestionCheckboxChoice } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
@@ -27,6 +28,7 @@ let lastPackage = null;
 let sampleSources = [];
 let summaryEnabled = true;
 let preparedSources = null;
+const scopeExclusionDrafts = new Map();
 let activeRunId = null;
 let intakeQuestionnaire = { version: "unavailable", sections: [], questions: [] };
 let intakeFieldRegistry = { version: "unavailable", fields: [] };
@@ -201,9 +203,10 @@ function renderQuestionnaire() {
         select.value = "UNKNOWN"; card.append(select);
       } else {
         const options = el("div", "question-options");
+        options.setAttribute("role", "group"); options.setAttribute("aria-label", question.prompt);
         for (const value of question.options) {
           const input = document.createElement("input"); input.type = "checkbox"; input.value = value; input.dataset.questionId = question.id;
-          const optionLabel = document.createElement("label"); optionLabel.append(input, document.createTextNode(label(value))); options.append(optionLabel);
+          const optionLabel = el("label", "check"); optionLabel.append(input, el("span", "", label(value))); options.append(optionLabel);
         }
         card.append(options);
       }
@@ -221,14 +224,9 @@ function renderQuestionnaire() {
     details.append(grid); root.append(details);
   }
   root.addEventListener("change", (event) => {
-    if (event.target.type === "checkbox") {
-      const card = event.target.closest(".question-card");
-      const exclusive = ["UNKNOWN", "NONE_OF_THE_ABOVE"];
-      if (event.target.checked && exclusive.includes(event.target.value)) for (const input of card.querySelectorAll('input[type="checkbox"]')) if (input !== event.target) input.checked = false;
-      else if (event.target.checked) for (const input of card.querySelectorAll('input[type="checkbox"]')) if (exclusive.includes(input.value)) input.checked = false;
-    }
     const card = event.target.closest(".question-card");
     if (card) {
+      if (event.target.type === "checkbox") applyQuestionCheckboxChoice(event.target, card.querySelectorAll('input[type="checkbox"]'));
       const question = (intakeQuestionnaire.questions ?? []).find((item) => item.id === card.dataset.questionId);
       const answer = question ? collectedQuestionAnswer(question) : { answerState: "UNKNOWN" };
       const explanation = card.querySelector(".question-explanation");
@@ -763,47 +761,86 @@ function currentRepositorySelection() {
   const individual = [...$("source-files").files];
   if (!folder.length && !individual.length) return null;
   const { assessedRoot, files } = repositoryFileSelection(folder, individual);
-  const exclusions = normalizeScopeExclusions($("repository-scope-exclusions").value.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
+  const advancedRules = $("repository-scope-exclusions").value.split(/\r?\n/).filter((line) => line.trim()).map((line) => {
     const separator = line.indexOf("|");
-    if (separator < 0) throw new Error("Use path | reason for each exclusion.");
+    if (separator < 0) throw new Error("Use path | reason for each advanced exclusion.");
     return { path: line.slice(0, separator).trim(), reason: line.slice(separator + 1) };
-  }));
-  const matchRule = repositoryScopeMatcher(exclusions);
-  const entries = files.map(({ path, file }) => ({ path, file, preview: previewRepositoryFile(path, file.type, file.size, matchRule) }));
-  const matchingRules = new Set(files.map(({ path }) => matchRule(path)?.path));
-  const unused = exclusions.filter(({ path }) => !matchingRules.has(path));
+  });
   const selectionMode = folder.length ? individual.length ? "FOLDER_AND_FILES" : "FOLDER_SELECTION" : "INDIVIDUAL_FILES";
-  return { assessedRoot, exclusions, entries, unused, selectionMode };
+  return { assessedRoot, ...previewRepositorySelection(files, advancedRules, scopeExclusionDrafts), selectionMode };
 }
 
-function previewSelectedSources() {
+function renderRepositoryInventory(entries, focusFile) {
+  const rows = document.createDocumentFragment();
+  const skipped = document.createDocumentFragment();
+  let restoreFocus;
+  for (const { path, file, preview, canToggle, draftReason } of entries) {
+    const description = `${path} · ${file.size} bytes`;
+    if (preview.reasonCode === MACOS_METADATA_REASON) {
+      skipped.append(el("li", "", `${description} · macOS Finder metadata — not uploaded or assessed`));
+      continue;
+    }
+    const row = el("li", "repository-scope-row");
+    if (canToggle) {
+      const input = document.createElement("input"); input.type = "checkbox"; input.checked = draftReason === undefined;
+      const option = el("label", "check"); option.append(input, el("span", "", `Include ${description}`));
+      row.append(option);
+      input.addEventListener("change", () => {
+        if (input.checked) scopeExclusionDrafts.delete(file);
+        else scopeExclusionDrafts.set(file, "");
+        invalidateRepositoryReview({ focusFile: file });
+      });
+      if (file === focusFile) restoreFocus = input;
+      if (draftReason !== undefined) {
+        const reason = document.createElement("input"); reason.type = "text"; reason.maxLength = 240; reason.value = draftReason;
+        reason.setAttribute("aria-label", `Reason for excluding ${path}`);
+        const reasonLabel = el("label", "scope-exclusion-reason"); reasonLabel.append(el("span", "", "Reason for exclusion (required)"), reason);
+        row.append(reasonLabel);
+        reason.addEventListener("input", () => {
+          scopeExclusionDrafts.set(file, reason.value);
+          invalidateRepositoryReview({ renderInventory: false });
+        });
+      }
+    } else {
+      const decision = preview.disposition === "EXCLUDED_BY_SCOPE" ? `Excluded by advanced rule: ${preview.reason}` : `Needs review: ${label(preview.reasonCode)}`;
+      row.append(el("span", "", `${description} · ${decision}`));
+    }
+    rows.append(row);
+  }
+  const inventory = $("repository-scope-inventory");
+  const scrollTop = inventory.scrollTop;
+  inventory.replaceChildren(rows);
+  inventory.scrollTop = scrollTop;
+  $("repository-scope-skipped-items").replaceChildren(skipped);
+  $("repository-scope-skipped").classList.toggle("hidden", !$("repository-scope-skipped-items").childElementCount);
+  restoreFocus?.focus({ preventScroll: true });
+}
+
+function previewSelectedSources({ renderInventory = true, focusFile } = {}) {
   const hasFiles = $("source-folder").files.length + $("source-files").files.length > 0;
   $("repository-scope").classList.toggle("hidden", !hasFiles);
-  $("repository-scope-inventory").replaceChildren();
   $("repository-scope-root").textContent = "";
   $("repository-scope-reviewed").disabled = false;
   if (!hasFiles) {
+    renderRepositoryInventory([]);
     $("discovery-status").textContent = "Upload sources to generate the first cited Intake draft.";
     return;
   }
   try {
-    const { assessedRoot, entries, unused } = currentRepositorySelection();
+    const { assessedRoot, entries, unused, exclusionError } = currentRepositorySelection();
     $("repository-scope-root").textContent = assessedRoot ? `Assessed folder root: ${assessedRoot}/ (stripped from paths below). Individual files, if selected, use their file names.` : "No folder root selected. Individually selected files use their file names.";
     const included = entries.filter(({ preview }) => preview.disposition === "ACCEPTED").length;
     const excluded = entries.filter(({ preview }) => preview.disposition === "EXCLUDED_BY_SCOPE").length;
+    const skipped = entries.filter(({ preview }) => preview.reasonCode === MACOS_METADATA_REASON).length;
     const containers = entries.filter(({ preview }) => preview.reasonCode === "UNSUPPORTED_SOURCE_CONTAINER").length;
-    const summary = `${entries.length} selected · ${included} proposed for Intake · ${excluded} excluded by scope · ${entries.length - included - excluded} unavailable. Review all omissions before submission.`;
+    const summary = `${entries.length} selected · ${included} included for screening · ${excluded} excluded by you · ${skipped} automatically skipped · ${entries.length - included - excluded - skipped} need review.`;
     $("repository-scope-summary").textContent = summary + (containers ? ` ${containers} ZIP archive(s) must be extracted locally and selected as a folder.` : "")
-      + (unused.length ? ` No effective match for: ${unused.map(({ path }) => path).join(", ")}.` : "");
-    const list = document.createDocumentFragment();
-    for (const { path, file, preview } of entries) {
-      const decision = preview.disposition === "ACCEPTED" ? "Include for local screening" : preview.disposition === "EXCLUDED_BY_SCOPE"
-        ? `Excluded by scope (potentially material): ${preview.reason}` : `Unavailable: ${label(preview.reasonCode)}`;
-      list.append(el("li", "", `${path} · ${file.size} bytes · ${decision}`));
-    }
-    $("repository-scope-inventory").append(list);
-    $("discovery-status").textContent = "Review the selected scope before discovery.";
+      + (unused.length ? ` No effective match for: ${unused.map(({ path }) => path).join(", ")}.` : "") + (exclusionError ? ` ${exclusionError}` : "");
+    if (renderInventory) renderRepositoryInventory(entries, focusFile);
+    $("repository-scope-reviewed").disabled = Boolean(exclusionError);
+    $("discovery-status").textContent = exclusionError ? "Resolve the exclusion details before discovery." : "Review the selected scope before discovery.";
   } catch (error) {
+    renderRepositoryInventory([]);
     $("repository-scope-summary").textContent = error.message;
     $("repository-scope-reviewed").disabled = true;
     $("discovery-status").textContent = "Resolve the source scope issue before discovery.";
@@ -813,6 +850,7 @@ function previewSelectedSources() {
 async function selectedSources(attempt) {
   const selection = currentRepositorySelection();
   if (!selection) return { sources: sampleSources };
+  if (selection.exclusionError) throw new Error(selection.exclusionError);
   if (!$("repository-scope-reviewed").checked) throw new Error("Review and confirm the selected repository scope before discovery.");
   if (preparedSources) return preparedSources;
   const { assessedRoot, selectionMode, exclusions, entries } = selection;
@@ -931,7 +969,16 @@ function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContex
     if (scope.declarationHandoffHash) scopeView.append(el("small", "", "The Documentation Support handoff is bound as a declaration, not independent evidence."));
     root.append(scopeView);
   }
-  const exceptions = ingestion?.items?.filter((item) => item.disposition !== "PARSED" || item.limitedEvidenceRole) ?? [];
+  const items = ingestion?.items ?? [];
+  const skipped = items.filter(({ reasonCode }) => reasonCode === MACOS_METADATA_REASON);
+  if (skipped.length) {
+    const details = el("details", "discovery-candidate-details");
+    const list = el("ul", "discovery-candidates");
+    for (const { path } of skipped) list.append(el("li", "", `${path} · macOS Finder metadata — not assessed`));
+    details.append(el("summary", "", `Automatically skipped ${skipped.length} Finder metadata file(s)`), list);
+    root.append(details);
+  }
+  const exceptions = items.filter((item) => item.reasonCode !== MACOS_METADATA_REASON && (item.disposition !== "PARSED" || item.limitedEvidenceRole));
   if (!exceptions.length) return;
   const details = el("details", "discovery-candidate-details");
   details.append(el("summary", "", `Review ${exceptions.length} source ingestion exception(s)`));
@@ -998,7 +1045,7 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
         const input = document.createElement("input"); input.type = "checkbox"; input.value = fact.id; input.dataset.acquiredFactId = fact.id;
         input.checked = latestDiscoveryContext.selectedAcquiredFactIds?.includes(fact.id) ?? false;
         const value = Array.isArray(fact.value) ? fact.value.map(label).join(", ") : typeof fact.value === "boolean" ? (fact.value ? "Yes" : "No") : label(fact.value);
-        const option = document.createElement("label"); option.append(input, document.createTextNode(`${label(fact.fieldId)}: ${value}`)); selections.append(option);
+        const option = el("label", "check"); option.append(input, el("span", "", `${label(fact.fieldId)}: ${value}`)); selections.append(option);
       }
       safePackage.append(selections);
     }
@@ -1466,6 +1513,7 @@ async function loadSample() {
   renderDocumentationHandoff();
   $("source-folder").value = "";
   $("source-files").value = "";
+  scopeExclusionDrafts.clear();
   $("repository-scope-exclusions").value = "";
   $("repository-scope-reviewed").checked = false;
   previewSelectedSources();
@@ -1732,7 +1780,7 @@ $("dossier-form").addEventListener("input", (event) => {
 });
 $("summary-tab").addEventListener("click", () => selectView("summary")); $("workspace-tab").addEventListener("click", () => selectView("workspace"));
 $("print-button").addEventListener("click", printReport); $("html-button").addEventListener("click", downloadHtml); $("download-button").addEventListener("click", downloadPackage);
-function invalidateRepositoryReview() {
+function invalidateRepositoryReview(previewOptions) {
   discoveryAttempt++;
   clearIntakeApproval({ resetHistory: true });
   sampleSources = []; preparedSources = null; activeRunId = null; latestDiscoveryContext = null; latestDeclaredTopicDraft = {}; intakeApprovalStarted = false;
@@ -1743,16 +1791,22 @@ function invalidateRepositoryReview() {
   $("progress").classList.add("hidden");
   $("assess-button").disabled = true; setIntakeFlow("UPLOAD");
   updateDocumentationHandoffAction();
-  previewSelectedSources();
+  previewSelectedSources(previewOptions);
 }
 for (const [control, summary, kind] of [["source-files", "file-summary", "individual"], ["source-folder", "folder-summary", "folder"]]) {
   $(control).addEventListener("change", () => {
-    if (control === "source-folder" || !($("source-folder").files.length + $("source-files").files.length)) $("repository-scope-exclusions").value = "";
+    if (control === "source-folder" || !($("source-folder").files.length + $("source-files").files.length)) {
+      $("repository-scope-exclusions").value = "";
+      scopeExclusionDrafts.clear();
+    } else {
+      const selected = new Set([...$("source-folder").files, ...$("source-files").files]);
+      for (const file of scopeExclusionDrafts.keys()) if (!selected.has(file)) scopeExclusionDrafts.delete(file);
+    }
     $(summary).textContent = `${$(control).files.length} ${kind} file(s) selected`;
     invalidateRepositoryReview();
   });
 }
-$("repository-scope-exclusions").addEventListener("input", invalidateRepositoryReview);
+$("repository-scope-exclusions").addEventListener("input", () => invalidateRepositoryReview());
 $("repository-scope-reviewed").addEventListener("change", () => {
   if (!$("repository-scope-reviewed").checked) invalidateRepositoryReview();
 });

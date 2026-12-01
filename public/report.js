@@ -20,11 +20,102 @@ function displayValue(value) {
   return typeof value === "string" && /^[A-Z][A-Z0-9_]+$/.test(value) ? label(value) : String(value);
 }
 
-function publicationLabel(value) {
-  if (value === "REPORT_READY") return "Ready for publication";
-  if (value === "REPORT_WITH_LIMITATIONS") return "Limited narrative";
-  if (value === "REPORT_WITHHELD") return "Generated narrative withheld";
-  return "Publication check not run";
+function publicationLabel(pkg) {
+  const gate = pkg.publicationGate ?? pkg.cognitive?.publicationGate ?? pkg.assuranceSummary?.publicationQuality;
+  const limits = array(gate?.limitations);
+  if (!gate || limits.includes("COGNITIVE_PUBLICATION_GATE_NOT_RUN")) return "Publication check not run.";
+  const text = {
+    REPORT_READY: "Passed narrative publication checks.",
+    REPORT_WITH_LIMITATIONS: "Report returned with publication limitations.",
+    REPORT_WITHHELD: "Generated narrative withheld."
+  }[gate.status] ?? "Publication status not recorded.";
+  return limits.includes("NARRATIVE_ITEMS_QUARANTINED") ? `${text} Quarantined narrative items are not shown.` : text;
+}
+
+function solutionFactStatus(cognitive) {
+  if (!cognitive) return "Not requested in this deterministic assessment.";
+  const failed = array(cognitive.coverage?.failedStages);
+  const trace = cognitive.modelExecutionTrace;
+  if (failed.includes("SOLUTION_FACT_VERIFICATION")) {
+    if (array(trace).some(({ schemaName }) => schemaName === "solution_fact_verification")) return "Verification attempt failed.";
+    return Array.isArray(trace) ? "Verification did not reach provider transport." : "Verification failed; provider attempt not recorded.";
+  }
+  if (failed.includes("SOLUTION_FACT_VERIFICATION_INCOMPLETE")) return "Verification returned incomplete or inconsistent results.";
+  if (failed.includes("SOLUTION_UNDERSTANDING")) return "Not reached; solution understanding did not complete.";
+  const model = cognitive.solutionModel;
+  if (!Array.isArray(model?.candidateFacts) || !Array.isArray(model.verifiedFacts)) return "Verification outcome not recorded.";
+  const eligible = model.candidateFacts.filter(({ status }) => status === "CANDIDATE").length;
+  const verified = model.verifiedFacts.filter(({ status }) => status === "VERIFIED").length;
+  if (!eligible) {
+    const unresolved = array(model.unresolvedFacts).length;
+    return `No eligible solution facts; verification was not attempted.${unresolved ? ` ${unresolved} candidate(s) remained unresolved after local checks.` : ""}`;
+  }
+  if (verified === eligible) return `${verified} of ${eligible} eligible solution fact(s) independently verified.`;
+  return `${verified} of ${eligible} eligible solution fact(s) independently verified; the rest were not accepted.`;
+}
+
+function claimVerificationStatus(cognitive, summary) {
+  if (!cognitive) return "Not requested in this deterministic assessment.";
+  if (!Array.isArray(cognitive.lockedFindings)) return "Finding lock results not recorded.";
+  const locked = cognitive.lockedFindings.length;
+  if (!locked && cognitive.claimLedger?.length === 0) return "No eligible domain claims reached independent verification.";
+  const shown = Array.isArray(summary?.domainSummaries)
+    ? new Set(summary.domainSummaries.flatMap(({ verifiedFindingIds }) => array(verifiedFindingIds))).size : null;
+  const count = `${locked} locked finding(s) in canonical JSON${shown === null ? "" : `; ${shown} shown in the domain overview`}.`;
+  const failed = array(cognitive.coverage?.failedStages).some((stage) => stage.startsWith("CROSS_PROVIDER_VERIFICATION:"));
+  if (failed && !locked) return `Independent claim verification did not complete. ${count}`;
+  const checks = array(cognitive.verificationRecords);
+  if (!locked && checks.length && checks.every(({ verifierProvider }) => verifierProvider === "LOCAL")) {
+    return "No domain claims passed local citation checks for independent verification.";
+  }
+  if (locked && cognitive.coverage?.complete === false) return `Verified work retained in an incomplete assessment. ${count}`;
+  if (locked && cognitive.coverage?.complete === true && cognitive.unresolvedClaims?.length === 0) return `Recorded claim verification completed. ${count}`;
+  return count;
+}
+
+function criterionCoverage(pkg) {
+  if (!pkg.cognitive) return "Cognitive criterion coverage not requested.";
+  const matrix = pkg.coverageMatrix ?? pkg.cognitive.coverageMatrix;
+  if (!Array.isArray(matrix?.entries)) return "Criterion coverage not recorded.";
+  const mandatory = matrix.entries.filter(({ mandatory }) => mandatory);
+  const machine = mandatory.filter(({ status }) => status !== "HUMAN_INTERPRETATION_REQUIRED");
+  const trace = pkg.cognitive.modelExecutionTrace;
+  const noDomainAttempts = Array.isArray(trace) && !trace.some(({ schemaName }) => /^domain_[a-f]_claims$/.test(schemaName));
+  if (machine.length && noDomainAttempts && machine.every(({ evidenceStatus }) => ["NO_EVIDENCE_FOUND", "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"].includes(evidenceStatus))) {
+    return "No eligible evidence was routed for domain assessment. This does not establish absence or a pass.";
+  }
+  const unknown = mandatory.filter(({ status }) => status === "UNKNOWN").length;
+  const failed = mandatory.filter(({ status }) => status === "FAILED").length;
+  const humanReview = mandatory.length - machine.length;
+  return `${mandatory.length} mandatory item(s): ${unknown} unknown, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
+}
+
+export function assessmentStatusRows(pkg) {
+  const { cognitive, assuranceSummary: summary, sourceIngestion: sources } = pkg;
+  const omissions = sources?.relevantExclusionCount;
+  const sourceStatus = Number.isInteger(omissions) && omissions > 0
+    ? `${omissions} source omission(s) flagged for coverage review · ${sources.humanCoverageAcceptance ? "Human coverage decision recorded" : "Review required"}.`
+    : sources?.coverageStatus ? `${label(sources.coverageStatus)} · limited to the submitted scope.` : "Source coverage not recorded.";
+  const execution = !cognitive ? "Deterministic result returned." : cognitive.coverage?.complete === false
+    ? "Cognitive result returned; assessment incomplete." : "Cognitive result returned; see coverage and verification.";
+  return [
+    ["Execution", execution],
+    ["Evidence coverage", criterionCoverage(pkg)],
+    ["Source coverage", sourceStatus],
+    ["Independent verification", claimVerificationStatus(cognitive, summary)],
+    ["Solution fact verification", solutionFactStatus(cognitive)],
+    ["Publication", publicationLabel(pkg)],
+    ["Readiness recommendation", label(pkg.recommendation?.outcome ?? summary?.decision?.outcome ?? "UNKNOWN")],
+    ["Knowledge release", `${label(pkg.knowledge?.releaseStatus ?? "UNSPECIFIED")} · ${pkg.knowledge?.version ?? "Unknown"}`]
+  ];
+}
+
+export function playbookAvailabilityMessage(pkg) {
+  const availability = pkg.assuranceSummary?.actionAvailability;
+  if (availability?.status !== "NO_APPROVED_TACTIC_AVAILABLE") return availability?.message ?? "No playbook action was activated.";
+  const locked = pkg.cognitive?.lockedFindings;
+  if (!pkg.cognitive || locked?.length === 0) return "No locked findings are available to retrieve Playbook tactics.";
+  return "No approved Playbook tactic was retrieved for this result.";
 }
 
 function shortTrace(item = {}) {
@@ -60,11 +151,8 @@ function decisionMarkup(pkg, summary) {
     ["Accountable owner", displayValue(owner)],
     ["Lifecycle transition", `${label(transition.currentStage)} → ${label(transition.targetStage)}`],
     ["Assessment date", pkg.generatedAt ? new Date(pkg.generatedAt).toISOString().slice(0, 10) : "Unknown"],
-    ["Assessment mode", label(summary.assessmentMode)],
-    ["Cognitive assessment", pkg.cognitive?.coverage?.complete === true ? "Complete" : pkg.cognitive?.coverage?.complete === false ? "Incomplete" : "Not run"],
-    ["Publication quality", publicationLabel(summary.publicationQuality?.status)],
-    ["Documentation alignment", label(doc.status ?? "UNKNOWN")],
-    ["Knowledge status", `${label(pkg.knowledge?.releaseStatus ?? "UNSPECIFIED")} · ${pkg.knowledge?.version ?? "Unknown"}`]
+    ...assessmentStatusRows(pkg),
+    ["Documentation alignment", label(doc.status ?? "UNKNOWN")]
   ];
   const dimensions = [
     ["Deterministic controls evaluated", `${summary.dimensions.assessmentCoverage ?? summary.dimensions.indicatorCoverage ?? summary.dimensions.evidenceCoverage}%`],
@@ -153,9 +241,9 @@ function domainsMarkup(summary) {
   return section("07", "Governance assurance model", "A–F Domain Overview", `<div class="report-domain-grid">${array(summary.domainSummaries).map((domain) => `<article class="report-domain-card"><div class="report-domain-head"><h3><span class="report-domain-letter">${escapeHtml(domain.id)}</span>${escapeHtml(domain.title)}</h3>${status(domain.status)}</div><p><strong>${domain.controlsMet} of ${domain.applicableControls}</strong> applicable controls meet target · ${domain.unknownCount} unknown</p><p>${escapeHtml(domain.narrative || "No fact-checked domain narrative is available; consult the deterministic findings in the audit package.")}</p><small class="report-trace">${escapeHtml(`${array(domain.verifiedFindingIds).length} verified finding(s) · ${array(domain.gapIds).length} gap(s)`)}</small></article>`).join("")}</div>`);
 }
 
-function actionsMarkup(summary) {
+function actionsMarkup(pkg, summary) {
   const actions = array(summary.actions);
-  return section("10", "Approved response patterns", "Governance Action Playbook", `<div class="action-availability">${status(summary.actionAvailability.status)}<p>${escapeHtml(summary.actionAvailability.message)}</p></div>${actions.map((action) => `<article class="report-action-card"><h3>${escapeHtml(`${action.tacticId} · ${action.title}`)}</h3><p>${escapeHtml(action.activationReason)}</p><ul>${array(action.activities).map((activity) => `<li>${escapeHtml(activity)}</li>`).join("")}</ul><small class="report-trace">Owners: ${escapeHtml(array(action.ownerRoles).map(label).join(", ") || "Not assigned")} · State: ${escapeHtml(label(action.state))}</small></article>`).join("")}`);
+  return section("10", "Approved response patterns", "Governance Action Playbook", `<div class="action-availability">${status(summary.actionAvailability.status)}<p>${escapeHtml(playbookAvailabilityMessage(pkg))}</p></div>${actions.map((action) => `<article class="report-action-card"><h3>${escapeHtml(`${action.tacticId} · ${action.title}`)}</h3><p>${escapeHtml(action.activationReason)}</p><ul>${array(action.activities).map((activity) => `<li>${escapeHtml(activity)}</li>`).join("")}</ul><small class="report-trace">Owners: ${escapeHtml(array(action.ownerRoles).map(label).join(", ") || "Not assigned")} · State: ${escapeHtml(label(action.state))}</small></article>`).join("")}`);
 }
 
 function authorityMarkup(summary) {
@@ -177,11 +265,11 @@ function auditMarkup(pkg, summary) {
 function reportBodyMarkup(pkg) {
   const summary = pkg.assuranceSummary;
   if (!summary) throw new Error("Assurance Summary is unavailable for this package");
-  const strengths = section("08", "Independently verified support", "Confirmed Strengths", listItems(array(summary.strengths), summary.assessmentMode === "DETERMINISTIC_ONLY" ? "Cognitive verification was not run. Automated indicators are not presented as confirmed strengths." : "No independently verified strengths were recorded."));
+  const strengths = section("08", "Independently verified support", "Confirmed Strengths", listItems(array(summary.strengths), "No independently verified strengths are displayed. Automated indicators are not confirmed strengths."));
   const executiveGaps = array(summary.executiveGapGroups).length ? summary.executiveGapGroups : summary.blockingFindings;
   const blockers = section("09", "Confidence and progression conditions", "Blocking Gaps and Unknowns", listItems(array(executiveGaps), "No blocking gap or unknown was recorded for the declared transition."));
   const limitations = section("13", "Scope and interpretation", "Limitations", listItems(array(summary.limitations).map((text) => ({ text })), "No additional limitation was recorded."));
-  return `<div class="assurance-report">${decisionMarkup(pkg, summary)}${caseProfileMarkup(summary)}${documentationMarkup(summary, pkg.assessmentIntake)}${boundaryMarkup(summary)}${interpretationMarkup(summary)}${gatesMarkup(summary)}${domainsMarkup(summary)}${strengths}${blockers}${actionsMarkup(summary)}${authorityMarkup(summary)}${auditMarkup(pkg, summary)}${limitations}</div>`;
+  return `<div class="assurance-report">${decisionMarkup(pkg, summary)}${caseProfileMarkup(summary)}${documentationMarkup(summary, pkg.assessmentIntake)}${boundaryMarkup(summary)}${interpretationMarkup(summary)}${gatesMarkup(summary)}${domainsMarkup(summary)}${strengths}${blockers}${actionsMarkup(pkg, summary)}${authorityMarkup(summary)}${auditMarkup(pkg, summary)}${limitations}</div>`;
 }
 
 export function renderAssuranceSummary(root, pkg) {

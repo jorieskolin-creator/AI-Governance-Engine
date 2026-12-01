@@ -222,6 +222,14 @@ export class ModelBudget {
       if (stageTokenLimit != null && this.tokensByStage.get(stage) > stageTokenLimit) throw new Error(`Model-token budget exhausted for ${stage}`);
     };
   }
+  remainingProtectedHeadroom() {
+    return Object.fromEntries([...this.protectedHeadroom].map(([stage, { calls, tokens }]) => [stage, { calls, tokens: Math.max(0, tokens) }]));
+  }
+
+  releaseProtectedHeadroom() {
+    for (const hold of this.protectedHeadroom.values()) Object.assign(hold, emptyHeadroom);
+  }
+
   view() {
     return {
       calls: this.calls, tokens: this.tokens, elapsedMs: Math.floor(this.now() - this.startedAt),
@@ -233,7 +241,7 @@ export class ModelBudget {
       maxCallsByStage: this.maxCallsByStage, maxTokensByStage: this.maxTokensByStage, maxMsByStage: this.maxMsByStage,
       ...(this.maxAdditionalAttempts !== null || this.protectedHeadroom.size ? { executionAllowances: {
         additionalAttempts: this.additionalAttempts, maxAdditionalAttempts: this.maxAdditionalAttempts,
-        remainingProtectedHeadroom: Object.fromEntries([...this.protectedHeadroom].map(([stage, { calls, tokens }]) => [stage, { calls, tokens: Math.max(0, tokens) }]))
+        remainingProtectedHeadroom: this.remainingProtectedHeadroom()
       } } : {})
     };
   }

@@ -858,18 +858,27 @@ export function checkCognitiveAdmission(run, { knowledge, policy, budget }) {
     if (limit != null && required > limit) violations.push({ stage, metric, required, limit });
   };
   const total = Object.values(minimumCalls).reduce((sum, calls) => sum + calls, 0);
-  // reserve() admits the next integer call while the pre-attempt count is below the configured cap.
-  const callLimit = (cap) => cap == null ? undefined : Math.ceil(cap);
-  check("RUN", "CALLS", total, callLimit(budget.maxCalls));
-  for (const [stage, count] of Object.entries(minimumCalls)) check(stage, "CALLS", count, callLimit(budget.maxCallsByStage[stage]));
+  const protectedHeadroomByStage = budget.remainingProtectedHeadroom();
+  const protectedReview = Object.values(protectedHeadroomByStage).reduce((sum, hold) => ({
+    calls: sum.calls + hold.calls, tokens: sum.tokens + hold.tokens
+  }), { calls: 0, tokens: 0 });
+  // Synthesis and fact check run after any unused review capacity is released.
+  const beforeReviewRelease = minimumCalls.SOLUTION_UNDERSTANDING + minimumCalls.DOMAIN_ASSESSMENT;
+  check("RUN", "CALLS", Math.max(total, beforeReviewRelease + protectedReview.calls), budget.maxCalls);
+  for (const [stage, count] of Object.entries(minimumCalls)) check(stage, "CALLS", count, budget.maxCallsByStage[stage]);
   if (!violations.length) {
     const { request } = openingSolutionRequest(run, policy, assessmentPromptContext(run, sourceUnits));
     const { estimatedInputTokens, reservedOutputTokens } = renderProviderAttempt({ ...request, preserveEvidence: true }).size;
-    // Actual usage may release tokens between attempts. Check the mandatory opening reservation against its hard cap.
-    check(request.profile.role, "SINGLE_REQUEST_RESERVED_TOKENS", estimatedInputTokens + reservedOutputTokens,
+    const openingTokens = estimatedInputTokens + reservedOutputTokens;
+    check(request.profile.role, "SINGLE_REQUEST_RESERVED_TOKENS", openingTokens,
       Math.min(budget.maxTokens, budget.maxTokensByStage[request.profile.role] ?? Infinity));
+    // The opening attempt cannot draw from an independent review hold.
+    if (!violations.length && protectedReview.tokens) {
+      check("RUN", "OPENING_AND_PROTECTED_REVIEW_TOKENS", openingTokens + protectedReview.tokens, budget.maxTokens);
+    }
   }
-  return { status: violations.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT", minimumCalls: { RUN: total, ...minimumCalls }, violations };
+  return { status: violations.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT", minimumCalls: { RUN: total, ...minimumCalls },
+    ...(Object.keys(protectedHeadroomByStage).length ? { protectedHeadroomByStage } : {}), violations };
 }
 
 export async function executeCognitiveRun(run, options = {}) {
@@ -1116,6 +1125,8 @@ export async function executeCognitiveRun(run, options = {}) {
   const verificationStatus = failedStages.some((item) => /^(CROSS_PROVIDER_VERIFICATION|CLAIM_REANALYSIS|ADJUDICATION):/.test(item)) ? "PARTIAL" : "COMPLETED";
   stage(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail);
   await finishOrchestrationStep(run, "EVIDENCE_VERIFICATION", verificationStatus, verificationDetail, onCheckpoint);
+  // Unused initial review capacity no longer needs to be withheld from synthesis and final fact check.
+  budget.releaseProtectedHeadroom();
 
   const scanner = localScannerArtifacts(run, now);
   const buildProvisional = async () => {

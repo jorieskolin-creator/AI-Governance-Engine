@@ -294,15 +294,16 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
   assert.doesNotMatch(stdout, /Router Integration Case|current-architecture\.html|fallback provider routing/);
 });
 
-test("configured HTTP execution rejects a known budget shortfall before queueing or fetching", async () => {
+test("HTTP execution rejects a shortfall with protected review capacity before queueing or fetching", async () => {
   const port = await availablePort();
   const baseUrl = new URL(`http://127.0.0.1:${port}`);
   const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
+  const headroom = { VERIFICATION: { calls: 47, tokens: 100000 }, ADJUDICATION: { calls: 1, tokens: 10000 } };
   const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
     cwd: repositoryRoot,
     env: {
       PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
-      COGNITIVE_MAX_CALLS_PER_RUN: "3", COGNITIVE_QUEUE_POLL_MS: "10",
+      COGNITIVE_MAX_CALLS_PER_RUN: "48", COGNITIVE_PROTECTED_REVIEW_HEADROOM: JSON.stringify(headroom), COGNITIVE_QUEUE_POLL_MS: "10",
       OPENAI_API_KEY: "[redacted]]", XAI_API_KEY: "[redacted]]", MOONSHOT_API_KEY: "[redacted]]"
     },
     stdio: ["ignore", "pipe", "ignore"]
@@ -329,11 +330,13 @@ test("configured HTTP execution rejects a known budget shortfall before queueing
     }) });
     assert.equal(execute.status, 409);
     assert.equal(execute.body.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
-    const { status, minimumCalls, violations } = execute.body.feasibility;
+    const { status, minimumCalls, protectedHeadroomByStage, violations } = execute.body.feasibility;
     assert.equal(status, "DOES_NOT_FIT");
     assert.ok(minimumCalls.DOMAIN_ASSESSMENT > 0);
     assert.equal(minimumCalls.RUN, 3 + minimumCalls.DOMAIN_ASSESSMENT);
-    assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: minimumCalls.RUN, limit: 3 }]);
+    assert.ok(minimumCalls.RUN <= 48, "the fixed work would not be rejected without the hold");
+    assert.deepEqual(protectedHeadroomByStage, headroom);
+    assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: minimumCalls.SOLUTION_UNDERSTANDING + minimumCalls.DOMAIN_ASSESSMENT + 48, limit: 48 }]);
     assert.match(execute.body.error, /narrower assessment scope/);
     assert.doesNotMatch(JSON.stringify(execute.body), new RegExp(`${sourceMarker}|SOURCE_PACKET|chat_sessions`));
     const unchanged = await request(baseUrl, runPath);

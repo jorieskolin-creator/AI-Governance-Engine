@@ -1,9 +1,10 @@
 import { invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { buildOfflineDomainExecutionPlan, domainScheduleMs } from "./domain-execution-plan.js";
+import { measureOfflineClaimVerification } from "./pipeline.js";
 import { ModelBudget } from "./provider-client.js";
 
-const VERSION = "offline-whole-run-execution-plan-1.2.0";
+const VERSION = "offline-whole-run-execution-plan-1.3.0";
 const DOMAIN = "DOMAIN_ASSESSMENT";
 const countIsValid = (value) => Number.isSafeInteger(value) && value >= 0;
 const cost = (attempt) => attempt.estimatedInputTokens + attempt.reservedOutputTokens;
@@ -129,10 +130,31 @@ function estimateIndependentReviewHeadroom(candidateClaims, estimates) {
   return path;
 }
 
+function estimateSampledClaimVerification(run, policy, samples) {
+  const { claims, primaryElapsedMs, contingencyAttemptElapsedMs } = samples;
+  invariant(Array.isArray(claims) && claims.length > 0, "Claim verification samples require at least one cited candidate");
+  invariant([primaryElapsedMs, contingencyAttemptElapsedMs].every(countIsValid) && primaryElapsedMs > 0
+    && contingencyAttemptElapsedMs >= primaryElapsedMs, "Claim verification samples require explicit primary and contingency attempt times");
+  const allEligibleAttempts = [];
+  for (const claim of claims) {
+    const measured = measureOfflineClaimVerification(run, claim, { policy });
+    // Align by actual attempt position (normal then repair). An alternate verifier may be first for another claim.
+    for (const [index, attempt] of fallbackAttempts(measured).entries()) {
+      const previous = allEligibleAttempts[index];
+      allEligibleAttempts[index] = {
+        estimatedInputTokens: Math.max(previous?.estimatedInputTokens ?? 0, attempt.estimatedInputTokens),
+        reservedOutputTokens: Math.max(previous?.reservedOutputTokens ?? 0, attempt.reservedOutputTokens),
+        elapsedMs: contingencyAttemptElapsedMs
+      };
+    }
+  }
+  return { sampleCount: claims.length, primary: { ...allEligibleAttempts[0], elapsedMs: primaryElapsedMs }, allEligibleAttempts };
+}
+
 // Non-domain estimates are scenario inputs: one rendered-size/time budget per primary attempt and a
 // normal/repair pair for each modeled route. Use upper estimates across the operation's possible packets.
 export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudget().view(), workload = {}, ...options } = {}) {
-  const { ambiguousRouting, solutionFactVerification, maxDomainClaimsPerBatch } = workload;
+  const { ambiguousRouting, solutionFactVerification, maxDomainClaimsPerBatch, claimVerificationSamples } = workload;
   let { candidateClaims } = workload;
   invariant(candidateClaims == null || countIsValid(candidateClaims), "Invalid modeled candidate claim count");
   invariant(maxDomainClaimsPerBatch == null || (countIsValid(maxDomainClaimsPerBatch) && maxDomainClaimsPerBatch > 0
@@ -140,13 +162,17 @@ export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudge
   invariant(candidateClaims == null || maxDomainClaimsPerBatch == null, "Specify either a candidate claim count or a domain batch claim bound");
   invariant([ambiguousRouting, solutionFactVerification].every((value) => value == null || typeof value === "boolean"),
     "Optional pre-domain calls require a Boolean workload assumption");
+  invariant(claimVerificationSamples == null || workload.estimates?.claimVerification == null,
+    "Specify either claim verification samples or a supplied claimVerification estimate");
   const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
   if (maxDomainClaimsPerBatch != null) {
     candidateClaims = domainPlan.batches.filter(({ status }) => status === "PLANNED").length * maxDomainClaimsPerBatch;
     invariant(countIsValid(candidateClaims), "Invalid modeled candidate claim count");
   }
-  const scenario = { ...workload, candidateClaims };
-  const hold = estimateIndependentReviewHeadroom(candidateClaims, workload.estimates);
+  const sampledClaimVerification = claimVerificationSamples == null ? null : estimateSampledClaimVerification(run, options.policy, claimVerificationSamples);
+  const estimates = sampledClaimVerification ? { ...workload.estimates, claimVerification: sampledClaimVerification } : workload.estimates;
+  const scenario = { ...workload, candidateClaims, estimates };
+  const hold = estimateIndependentReviewHeadroom(candidateClaims, estimates);
   const independentReviewHeadroom = { ...capacityDiagnostic(hold, budget), requiredByStage: hold.missing.length ? null
     : Object.fromEntries(Object.entries(hold.stages).map(([stage, capacity]) => [stage, addCapacity(capacity)])) };
   const primary = estimatePath(domainPlan, budget, scenario, hold, false);
@@ -162,6 +188,7 @@ export function buildOfflineWholeRunExecutionPlan(run, { budget = new ModelBudge
     limits: { calls: budget.maxCalls, tokens: budget.maxTokens, elapsedMs: budget.maxMs,
       callsByStage: budget.maxCallsByStage, tokensByStage: budget.maxTokensByStage, elapsedMsByStage: budget.maxMsByStage },
     primary, contingency, independentReviewHeadroom,
+    ...(sampledClaimVerification ? { sampledClaimVerification } : {}),
     // These are scenario estimates, not enforced response bounds or runtime reservations.
     authorizesExecution: false
   };

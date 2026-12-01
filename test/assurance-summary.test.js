@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { assessSolution } from "../src/engine.js";
+import { buildTransitionBoundary } from "../src/core/assurance-summary.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { standaloneReportHtml, REPORT_VERSION } from "../public/report.js";
 
@@ -41,6 +42,16 @@ test("deployment targets use the production boundary label", async () => {
   assert.equal(result.transitionBoundary.maximumLifecycleStage, "VERIFICATION_AND_VALIDATION");
   assert.ok(result.hardGates.some((item) => item.code === "SELF_DECLARED_INTAKE_BOUNDARY" && item.outcome === "BLOCK"));
   assert.ok(["PROGRESSION_BLOCKED", "HUMAN_DECISION_REQUIRED", "CURRENT_STAGE_ONLY", "CONDITIONALLY_ALLOWED", "PROGRESSION_ALLOWED"].includes(result.transitionBoundary.status));
+});
+
+test("an unknown target does not define a progression boundary even without gates", () => {
+  const dossier = request({ dossier: { targetStage: "UNKNOWN" } }).dossier;
+  const boundary = buildTransitionBoundary({ dossier, gates: [], domains: [], humanDecisions: [], readiness: { outcome: "READY_FOR_NEXT_STAGE" } });
+  assert.equal(boundary.status, "HUMAN_DECISION_REQUIRED");
+  assert.deepEqual(boundary.permittedUses, []);
+  assert.match(boundary.headline, /does not establish an operating or progression boundary/);
+  assert.ok(boundary.conditions.some(({ statement }) => statement.startsWith("Declare the target lifecycle stage")));
+  assert.ok(!boundary.conditions.some(({ statement }) => /^Declare the (?:intended purpose|current lifecycle stage)/.test(statement)));
 });
 
 test("hard gates expose deterministic clearance and authority contracts", async () => {

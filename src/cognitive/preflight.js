@@ -239,7 +239,8 @@ export async function confirmPreflightDossier(run, input, options = {}) {
     const userEdited = JSON.stringify(comparable(previous)) !== JSON.stringify(comparable(value));
     const resolutionState = input?.resolutions?.[field]?.resolutionState;
     const confirmed = ["USER_CONFIRMED", "USER_EDITED", "USER_ACCEPTED_ACQUIRED_CANDIDATE", "USER_ACCEPTED_PROPOSAL"].includes(resolutionState) && comparable(value) !== null;
-    return [field, { confirmed, userEdited, priorFact, confirmedBy: confirmed ? "USER" : null, confirmedAt: confirmed ? confirmationTime : null }];
+    const selectedUnknown = resolutionState === "USER_SELECTED_UNKNOWN" && ["intendedPurpose", "currentStage", "targetStage"].includes(field);
+    return [field, { confirmed, userEdited, selectedUnknown, priorFact, confirmedBy: confirmed ? "USER" : null, confirmedAt: confirmed ? confirmationTime : null }];
   }));
   const intakeAnswers = Object.fromEntries(INTAKE_QUESTIONNAIRE.questions.map((question) => {
     const submitted = submittedDossier.intakeAnswers?.[question.id] ?? { answerState: "UNKNOWN", values: [] };

@@ -19,9 +19,9 @@ function boundaryItem(statement, valueBasis) {
   return { id: stableId("boundary-item", { statement, basis: valueBasis }), statement, basis: valueBasis };
 }
 
-function boundaryStatus(readiness, gates) {
+function boundaryStatus(readiness, gates, hasDeclaredBoundary) {
   if (gates.some((item) => item.outcome === "BLOCK")) return "PROGRESSION_BLOCKED";
-  if (gates.some((item) => item.outcome === "REVIEW")) return "HUMAN_DECISION_REQUIRED";
+  if (!hasDeclaredBoundary || gates.some((item) => item.outcome === "REVIEW")) return "HUMAN_DECISION_REQUIRED";
   if (readiness.outcome === "REMEDIATE_BEFORE_NEXT_STAGE") return "CURRENT_STAGE_ONLY";
   if (readiness.outcome === "READY_WITH_CONDITIONS") return "CONDITIONALLY_ALLOWED";
   return "PROGRESSION_ALLOWED";
@@ -38,24 +38,32 @@ function boundaryHeadline(status, dossier) {
 }
 
 export function buildTransitionBoundary({ dossier, gates, domains, readiness, humanDecisions, documentationReadiness = null }) {
-  const status = boundaryStatus(readiness, gates);
   const configured = dossier.operatingBoundary;
   const effectiveEnvironment = documentationReadiness?.sandboxRequired ? "ISOLATED_SANDBOX" : configured.environment;
-  const permittedUses = (configured.allowedUses.length ? configured.allowedUses : [
+  const missingDeclarations = [
+    ["intendedPurpose", !dossier.intendedPurpose], ["currentStage", dossier.currentStage === "UNKNOWN"], ["targetStage", dossier.targetStage === "UNKNOWN"]
+  ].filter(([, missing]) => missing).map(([field]) => fieldLabel(field).toLowerCase());
+  const hasDeclaredBoundary = missingDeclarations.length === 0;
+  const status = boundaryStatus(readiness, gates, hasDeclaredBoundary);
+  const missingDeclarationBasis = basis({ ruleIds: ["RULE-BOUNDARY-MISSING-DECLARATION"] });
+  const permittedUses = hasDeclaredBoundary ? (configured.allowedUses.length ? configured.allowedUses : [
     "Continue only within the declared intended purpose and current lifecycle-stage boundary."
-  ]).map((statement) => boundaryItem(statement, basis({ ruleIds: ["RULE-BOUNDARY-DECLARED-PURPOSE"] })));
+  ]).map((statement) => boundaryItem(statement, basis({ ruleIds: ["RULE-BOUNDARY-DECLARED-PURPOSE"] }))) : [];
 
-  if (effectiveEnvironment !== "UNKNOWN") {
+  if (hasDeclaredBoundary && effectiveEnvironment !== "UNKNOWN") {
     permittedUses.push(boundaryItem(`Operating environment: ${label(effectiveEnvironment)}.`, basis({ ruleIds: [documentationReadiness?.sandboxRequired ? "RULE-BOUNDARY-DOCUMENTATION-SANDBOX" : "RULE-BOUNDARY-ENVIRONMENT"] })));
   }
   for (const [key, title] of [
     ["userScope", "User scope"], ["dataScope", "Data scope"], ["integrationScope", "Integration scope"],
     ["permissionScope", "Permission scope"], ["autonomyScope", "Autonomy scope"], ["monitoringOwner", "Monitoring owner"], ["expiresAt", "Boundary expiry"]
   ]) {
-    if (configured[key]) permittedUses.push(boundaryItem(`${title}: ${configured[key]}.`, basis({ ruleIds: [`RULE-BOUNDARY-${key.replace(/[A-Z]/g, (letter) => `-${letter}`).toUpperCase()}`] })));
+    if (hasDeclaredBoundary && configured[key]) permittedUses.push(boundaryItem(`${title}: ${configured[key]}.`, basis({ ruleIds: [`RULE-BOUNDARY-${key.replace(/[A-Z]/g, (letter) => `-${letter}`).toUpperCase()}`] })));
   }
 
   const prohibitedUses = configured.excludedUses.map((statement) => boundaryItem(statement, basis({ ruleIds: ["RULE-BOUNDARY-DECLARED-EXCLUSION"] })));
+  if (!hasDeclaredBoundary) {
+    prohibitedUses.push(boundaryItem("Do not rely on this assessment as permission to operate or progress while the intended purpose or lifecycle stages are unknown.", missingDeclarationBasis));
+  }
   if (documentationReadiness?.sandboxRequired) {
     prohibitedUses.push(boundaryItem("Do not use production access, uncontrolled external users, consequential decisions, or unapproved sensitive data while documentation remains incomplete.", basis({ ruleIds: ["RULE-BOUNDARY-DOCUMENTATION-SANDBOX"] })));
   }
@@ -86,6 +94,9 @@ export function buildTransitionBoundary({ dossier, gates, domains, readiness, hu
       ));
     }
   }
+  for (const name of missingDeclarations) {
+    conditions.push(boundaryItem(`Declare the ${name} and reassess before relying on an operating or progression boundary.`, missingDeclarationBasis));
+  }
   const missingParameters = [
     ["environment", configured.environment === "UNKNOWN"], ["userScope", !configured.userScope], ["dataScope", !configured.dataScope],
     ["integrationScope", !configured.integrationScope], ["permissionScope", !configured.permissionScope], ["autonomyScope", !configured.autonomyScope],
@@ -101,7 +112,7 @@ export function buildTransitionBoundary({ dossier, gates, domains, readiness, hu
     maximumLifecycleStage: documentationReadiness?.maximumLifecycleStage ?? null,
     label: ["DEPLOYMENT", "OPERATION_AND_MONITORING"].includes(dossier.targetStage) ? "Deterministic Production Boundary" : "Deterministic Lifecycle Transition Boundary",
     status,
-    headline: boundaryHeadline(status, dossier),
+    headline: hasDeclaredBoundary ? boundaryHeadline(status, dossier) : "The intended purpose or lifecycle stages are not fully declared. This assessment does not establish an operating or progression boundary.",
     permittedUses,
     prohibitedUses,
     conditions,

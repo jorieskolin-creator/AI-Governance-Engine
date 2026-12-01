@@ -578,7 +578,9 @@ export function discoverSolutionProfile(rawSources, declaredDossier = null, conf
   const contradictions = [];
   const provisionalDefaults = new Set(["currentStage", "targetStage", "operatingBoundary.environment"]);
   for (const [field, value] of Object.entries(flattened)) {
-    const direct = explicitMatches(sources, value, field, searchOverrides);
+    const lifecycleStage = field === "currentStage" || field === "targetStage";
+    // Lifecycle evidence must parse as an exact stage, not merely mention its name.
+    const direct = lifecycleStage ? [] : explicitMatches(sources, value, field, searchOverrides);
     const discovery = detectedByField[field];
     const discoveredIds = discovery && normalizedFieldValue(field, discovery.value) === normalizedFieldValue(field, value) ? discovery.sourceUnitIds : [];
     const sourceUnitIds = unique([...direct, ...discoveredIds]);
@@ -586,17 +588,21 @@ export function discoverSolutionProfile(rawSources, declaredDossier = null, conf
     const userEdited = confirmation[field]?.userEdited === true;
     const priorFact = userEdited ? null : confirmation[field]?.priorFact;
     const hasValue = value !== undefined && value !== null && value !== "" && value !== "UNKNOWN" && (!Array.isArray(value) || value.length > 0);
+    const selectedUnknown = confirmation[field]?.selectedUnknown === true;
     const conflictingCandidates = discovery?.conflict === true;
-    const conflictsWithDetected = conflictingCandidates || Boolean(declaredDossier && !direct.length && discovery && normalizedFieldValue(field, discovery.value) && normalizedFieldValue(field, discovery.value) !== normalizedFieldValue(field, value));
-    const lifecycleUnknown = ["currentStage", "targetStage"].includes(field) && dossier.lifecycleDeclaration?.[field] === "UNKNOWN";
+    const conflictsWithDetected = conflictingCandidates || Boolean(!selectedUnknown && declaredDossier && !direct.length && discovery && normalizedFieldValue(field, discovery.value) && normalizedFieldValue(field, discovery.value) !== normalizedFieldValue(field, value));
+    const lifecycleUnknown = lifecycleStage && dossier.lifecycleDeclaration?.[field] === "UNKNOWN";
     const provisionalUnknown = lifecycleUnknown || (!declaredDossier && provisionalDefaults.has(field) && !sourceUnitIds.length);
     if (conflictsWithDetected) contradictions.push({
       id: stableId("solution-contradiction", { field, declaredValue: value, observedValue: discovery.value, sourceUnitIds: discovery.sourceUnitIds }),
       field, declaredValue: value, observedValue: discovery.value, observedCandidates: discovery.candidates ?? [], sourceUnitIds: discovery.sourceUnitIds,
       severity: criticalFields.has(field) ? "HIGH" : "MEDIUM",
-      statement: `${field} differs between the submitted declaration and source evidence.`
+      statement: selectedUnknown ? `Submitted sources disagree on the ${fieldLabel(field).toLowerCase()}.` : `${field} differs between the submitted declaration and source evidence.`
     });
-    facts[field] = fact(field, value, {
+    facts[field] = selectedUnknown ? fact(field, value, {
+      factClass: "INFERRED", status: "UNKNOWN", supportStrength: "WEAK",
+      limitations: ["The user left this field Unknown. Source candidates do not become approved values."]
+    }) : fact(field, value, {
       factClass: userEdited ? "SELF_DECLARED" : priorFact?.factClass ?? (sourceUnitIds.length ? "OBSERVED" : provisionalUnknown || !hasValue ? "INFERRED" : "SELF_DECLARED"),
       status: conflictsWithDetected ? "CONFLICTING" : provisionalUnknown || !hasValue ? "UNKNOWN" : userEdited ? "CANDIDATE" : userConfirmed && priorFact?.factClass === "OBSERVED" ? "CONFIRMED" : priorFact?.status ?? (sourceUnitIds.length && (declaredDossier || userConfirmed) ? "CONFIRMED" : "CANDIDATE"),
       supportStrength: priorFact?.supportStrength ?? (sourceUnitIds.length ? "EXPLICIT" : hasValue ? "DERIVED" : "WEAK"),

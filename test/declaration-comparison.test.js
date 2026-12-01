@@ -6,7 +6,7 @@ import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { buildDeclarationComparison, createSafeComparisonSummary, validateDeclarationComparison } from "../src/intake/declaration-comparison.js";
 import { assessVerifiedSolution } from "../src/engine.js";
-import { standaloneReportHtml } from "../public/report.js";
+import { renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
 import { serializeDurableRun, deserializeDurableRun } from "../src/cognitive/run-persistence.js";
 
 const goldenHandoff = await readFile(new URL("./fixtures/doc-support-handoff.golden.json", import.meta.url), "utf8");
@@ -44,10 +44,81 @@ test("submitted README and configuration can disagree independently with the app
   }, { provisional: true });
   assert.equal(result.assuranceSummary.documentationAlignment.sourceComparison.comparisonHash, comparison.comparisonHash);
   assert.equal(result.assuranceSummary.documentationAlignment.documentationToCodeAlignment, "CONFLICTING");
+  assert.equal(result.assessmentIntake.intendedUse.intendedPurpose, dossier.intendedPurpose);
+  assert.equal(result.solutionProfile.fields.intendedPurpose.factClass, "SELF_DECLARED");
+  assert.equal(result.assessmentIntake.documentationAlignment.fieldStatuses.intendedPurpose, "CONFLICTING");
   const html = standaloneReportHtml(result);
   assert.match(html, /Approved Intake compared with submitted sources/);
   assert.match(html, /README\.md/);
   assert.match(html, /config\/permissions\.json/);
+});
+
+test("approved purpose and lifecycle distinguish sourced, self-declared, and Unknown values in JSON and both report views", async () => {
+  const sources = [{ path: "README.md", mimeType: "text/markdown", content: [
+    "# Ticket Review Assistant", "Intended purpose: Suggest labels for synthetic tickets.",
+    "Current lifecycle stage: Design and Development", "Target lifecycle stage: not DEPLOYMENT"
+  ].join("\n") }];
+  for (const leaveUnknown of [false, true]) {
+    const run = await createPreflight({ sources: leaveUnknown ? [...sources, {
+      path: "docs/purpose.md", mimeType: "text/markdown", content: "Intended purpose: Route synthetic tickets."
+    }] : sources });
+    const dossier = validateDossier({
+      name: "Ticket Review Assistant", accountableOwner: "Service owner",
+      intendedPurpose: leaveUnknown ? "" : "Suggest labels for synthetic tickets.",
+      currentStage: leaveUnknown ? "UNKNOWN" : "DESIGN_AND_DEVELOPMENT", targetStage: leaveUnknown ? "UNKNOWN" : "DEPLOYMENT",
+      operatingBoundary: { allowedUses: ["Synthetic ticket review"], environment: "ISOLATED_SANDBOX" }
+    });
+    await confirmPreflightDossier(run, {
+      dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile),
+      approval: { confirmed: true, actorRef: "TEST_USER" }
+    });
+    const snapshot = run.approvedIntake;
+    const comparison = buildDeclarationComparison(snapshot, run.localSourceUnits, run.registeredSources);
+    validateDeclarationComparison(comparison, snapshot);
+    const result = await assessVerifiedSolution({
+      dossier: snapshot.effectiveDossier, runId: run.id, registeredSources: run.registeredSources,
+      sourceIngestion: run.sourceIngestion, solutionProfile: snapshot.solutionProfile,
+      solutionModel: { declared: snapshot.effectiveDossier, facts: [] }, declarationComparison: comparison
+    }, { provisional: true });
+    const { assessmentIntake, transitionBoundary, assuranceSummary } = result;
+    const fields = ["intendedPurpose", "currentStage", "targetStage"];
+    const records = fields.map((fieldId) => snapshot.fields.find((field) => field.fieldId === fieldId));
+    const statuses = fields.map((field) => assessmentIntake.documentationAlignment.fieldStatuses[field]);
+    const reportRows = [...assuranceSummary.caseProfile.identityAndIntent, ...assuranceSummary.caseProfile.assessmentScope];
+    const reportValues = fields.map((field) => reportRows.find((row) => row.field === field).value);
+    assert.deepEqual(fields.map((field) => reportRows.find((row) => row.field === field).status), statuses);
+    assert.deepEqual(reportValues, [assessmentIntake.intendedUse.intendedPurpose, assessmentIntake.lifecycle.currentStage, assessmentIntake.lifecycle.targetStage]);
+    assert.deepEqual(assessmentIntake.lifecycle, { currentStage: dossier.currentStage, targetStage: dossier.targetStage });
+    assert.deepEqual([transitionBoundary.currentStage, transitionBoundary.targetStage], reportValues.slice(1));
+    const root = { replaceChildren() {}, innerHTML: "" };
+    renderAssuranceSummary(root, result);
+    const html = standaloneReportHtml(result);
+    assert.ok(html.includes(root.innerHTML));
+    assert.equal(result.recommendation.formalApproval, false);
+    if (leaveUnknown) {
+      assert.deepEqual(records.map(({ valueState, value }) => [valueState, value]), fields.map(() => ["UNKNOWN", null]));
+      assert.deepEqual(reportValues, ["", "UNKNOWN", "UNKNOWN"]);
+      assert.deepEqual(statuses, ["UNKNOWN", "UNKNOWN", "UNKNOWN"]);
+      const conflicts = result.documentationReadiness.contradictions.filter((item) => fields.includes(item.field));
+      assert.deepEqual(conflicts.map(({ field, statement }) => [field, statement]), [["intendedPurpose", "Submitted sources disagree on the intended purpose."]]);
+      assert.deepEqual(new Set(conflicts[0].observedCandidates), new Set(["Suggest labels for synthetic tickets.", "Route synthetic tickets."]));
+      assert.equal(comparison.rows.some((row) => fields.includes(row.field)), false);
+      assert.deepEqual(transitionBoundary.permittedUses, []);
+      assert.equal(transitionBoundary.status, "HUMAN_DECISION_REQUIRED");
+      assert.match(html, /No permitted operation is established by this assessment/);
+      for (const label of ["intended purpose", "current lifecycle stage", "target lifecycle stage"]) assert.match(html, new RegExp(`Declare the ${label} and reassess`));
+      assert.doesNotMatch(html, /Continue only within|Do not enter Unknown/);
+    } else {
+      assert.deepEqual(records.map(({ valueState }) => valueState), ["OBSERVED", "OBSERVED", "DECLARED"]);
+      assert.deepEqual(statuses, ["DOCUMENTED_AND_CONFIRMED", "DOCUMENTED_AND_CONFIRMED", "SELF_DECLARED_ONLY"]);
+      assert.deepEqual(fields.map((field) => comparison.rows.find((row) => row.field === field)?.status), ["ALIGNED", "ALIGNED", undefined]);
+      assert.equal(comparison.rows.find((row) => row.field === "currentStage").observations[0].citations[0].path, "README.md");
+      assert.ok(result.hardGates.some((gate) => gate.code === "DOCUMENTATION_ALIGNMENT_REQUIRED" && gate.outcome === "BLOCK"));
+      assert.equal(transitionBoundary.status, "PROGRESSION_BLOCKED");
+      assert.match(html, /Suggest labels for synthetic tickets\./);
+      assert.match(html, /Self Declared Only/);
+    }
+  }
 });
 
 test("multi-tier comparison verifies additional docs, codebase implementation signals, and Documentation Support mitigation references end to end", async () => {

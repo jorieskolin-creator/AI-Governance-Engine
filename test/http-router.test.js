@@ -252,9 +252,12 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
 
     const browserPreflight = await request(baseUrl, "/api/v2/runs/preflight", {
       method: "POST",
-      body: JSON.stringify({ sources: [{ path: "docs/browser-case.md", mimeType: "text/markdown", content: "# Browser Case" }] })
+      body: JSON.stringify({ sources: [{ path: "README.md", mimeType: "text/markdown", content: "# Browser Case\nIntended purpose: Sort synthetic records.\nCurrent lifecycle stage: Design and Development\nTarget lifecycle stage: Verification and Validation" }] })
     });
     assert.equal(browserPreflight.status, 201);
+    assert.equal(browserPreflight.body.solutionProfile.fields.intendedPurpose.value, "Sort synthetic records.");
+    assert.equal(browserPreflight.body.solutionProfile.fields.currentStage.value, "DESIGN_AND_DEVELOPMENT");
+    assert.equal(browserPreflight.body.solutionProfile.fields.targetStage.value, "VERIFICATION_AND_VALIDATION");
     const missingResolutions = await request(baseUrl, `/api/v2/runs/${encodeURIComponent(browserPreflight.body.runId)}/confirm`, {
       method: "POST",
       body: JSON.stringify({
@@ -307,8 +310,14 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
       body: JSON.stringify({})
     });
     assert.equal(unavailableDomainReread.status, 409);
-    assert.equal(browserConfirm.body.solutionProfile.fields.currentStage.status, "UNKNOWN");
-    assert.equal(browserConfirm.body.solutionProfile.fields.currentStage.value, "UNKNOWN");
+    for (const [field, value] of [["intendedPurpose", null], ["currentStage", "UNKNOWN"], ["targetStage", "UNKNOWN"]]) {
+      const fact = browserConfirm.body.solutionProfile.fields[field];
+      assert.equal(fact.status, "UNKNOWN");
+      assert.equal(fact.value, value);
+      assert.equal(fact.confirmedBy, null);
+      assert.deepEqual(fact.sourceUnitIds, []);
+      assert.equal(browserConfirm.body.solutionProfile.contradictions.some((item) => item.field === field), false);
+    }
   } finally {
     child.kill("SIGTERM");
     if (child.exitCode === null) await once(child, "exit");

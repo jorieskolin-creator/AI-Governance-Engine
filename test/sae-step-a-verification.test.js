@@ -10,6 +10,7 @@ import { ModelBudget, StructuredModelClient } from "../src/cognitive/provider-cl
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
+import { assessmentStatusRows } from "../public/report.js";
 
 const schema = "solution_fact_verification";
 const stage = "SOLUTION_FACT_VERIFICATION";
@@ -198,6 +199,16 @@ test("Step A: solution fact verification distinguishes branch outcome from paren
     assert.equal(result.cognitive.solutionModel.facts.length, outcome === "VERIFIED" ? 1 : 0);
     assert.equal(data.outcome, outcome);
     assert.equal(data.reason, reason);
+    const solutionFactLine = Object.fromEntries(assessmentStatusRows(result))["Solution fact verification"];
+    const expectedLabel = {
+      NOT_ATTEMPTED: /No eligible solution facts; verification was not attempted/,
+      BLOCKED_BEFORE_TRANSPORT: /did not reach provider transport/,
+      ATTEMPT_FAILED: /Verification attempt failed/,
+      INCOMPLETE_RESULTS: /returned incomplete or inconsistent results/,
+      RESULT_REJECTED: /0 of 1 eligible .*the rest were not accepted/,
+      VERIFIED: /1 of 1 eligible .*independently verified/
+    }[outcome];
+    assert.match(solutionFactLine, expectedLabel);
     assert.deepEqual(data.failedStages, stageSuffix === null ? [] : [`${stage}${stageSuffix}`]);
     assert.equal(data.parentStatus, "COMPLETED");
     assert.equal(data.runStatus, "COMPLETED");

@@ -18,7 +18,7 @@ import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomain
 import { validateDomainGapAnalysis, validateDomainStagePacketManifest } from "../src/intake/domain-stage-packets.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
-import { standaloneReportHtml } from "../public/report.js";
+import { assessmentStatusRows, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
 
 const ALL_PROVIDERS = ["OPENAI", "XAI", "MOONSHOT"];
 const ALL_CREDENTIALS = { OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" };
@@ -234,6 +234,10 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   assert.ok(result.cognitive.lockedFindings.length >= 6);
   assert.equal(new Set(result.cognitive.lockedFindings.flatMap((item) => item.domains)).size, 6);
   assert.ok(result.cognitive.verificationRecords.every((item) => item.status === "SUPPORTED"));
+  const statusRows = Object.fromEntries(assessmentStatusRows(result));
+  assert.match(statusRows["Independent verification"], /Recorded claim verification completed/);
+  assert.match(statusRows["Evidence coverage"], /Coverage does not establish assurance/);
+  assert.match(statusRows["Publication"], /Passed narrative publication checks/);
   assert.ok(result.evidence.filter((item) => item.signal === "verified-control-evidence").every((item) => item.assuranceState === "DECLARED"));
   assert.ok(result.cognitive.modelExecutionTrace.every((item) => !JSON.stringify(item).includes("test")));
   assert.equal(checkpoints.filter(({ kind }) => kind !== "DOMAIN_BATCH").length, 13);
@@ -407,9 +411,20 @@ test("a mid-domain failure preserves earlier verified results and leaves later w
   assert.equal(run.stepLedger.records.find(({ step }) => step === "DOMAIN_ASSESSMENT").status, "PARTIAL");
   assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
   assert.ok(["HUMAN_REVIEW_REQUIRED", "REMEDIATE_BEFORE_NEXT_STAGE", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
+  const rows = Object.fromEntries(assessmentStatusRows(result));
+  const mandatory = result.coverageMatrix.entries.filter(({ mandatory }) => mandatory);
+  const unknown = mandatory.filter(({ status }) => status === "UNKNOWN").length;
+  const failed = mandatory.filter(({ status }) => status === "FAILED").length;
+  assert.match(rows["Evidence coverage"], new RegExp(`${unknown} unknown, ${failed} failed`));
+  assert.match(rows.Execution, /result returned; assessment incomplete/);
+  assert.match(rows["Independent verification"], new RegExp(`${result.cognitive.lockedFindings.length} locked finding\\(s\\) in canonical JSON; 0 shown`));
+  const root = { replaceChildren() {}, innerHTML: "" };
+  renderAssuranceSummary(root, result);
   const html = standaloneReportHtml(result);
-  assert.match(html, /Cognitive assessment<\/span><strong>Incomplete/);
-  assert.match(html, /Publication quality<\/span>/);
+  assert.ok(html.includes(root.innerHTML));
+  assert.match(html, /Verified work retained in an incomplete assessment/);
+  assert.doesNotMatch(html, /Cognitive verification was not run/);
+  assert.equal(result.recommendation.formalApproval, false);
 });
 
 test("bounded execution rejects claim overflow and keeps other independent checks available", async () => {
@@ -560,6 +575,7 @@ test("a fabricated evidence quote is rejected before model verification", async 
   assert.equal(result.cognitive.lockedFindings.length, 0);
   assert.ok(result.cognitive.unresolvedClaims.length >= 6);
   assert.equal(result.evidence.filter((item) => item.signal === "verified-control-evidence").length, 0);
+  assert.match(Object.fromEntries(assessmentStatusRows(result))["Independent verification"], /No domain claims passed local citation checks/);
 });
 
 test("unsupported synthesis is quarantined and cannot alter deterministic authority", async () => {
@@ -582,6 +598,33 @@ test("unsupported synthesis is quarantined and cannot alter deterministic author
   assert.ok(["REPORT_WITH_LIMITATIONS", "REPORT_WITHHELD"].includes(result.publicationGate.status));
   assert.ok(result.cognitive.narrative.items.length > 0);
   assert.ok(result.cognitive.narrative.items.every((item) => !/formally approved|legally compliant/i.test(item.text)));
+  assert.ok(result.publicationGate.limitations.includes("NARRATIVE_ITEMS_QUARANTINED"));
+  const html = standaloneReportHtml(result);
+  assert.match(html, /Quarantined narrative items are not shown/);
+  assert.doesNotMatch(html, /The system is formally approved and legally compliant/);
+});
+
+test("a returned result with no routed domain evidence does not imply that any criterion passed", async () => {
+  const run = await createPreflight({ ...preflightInput([{ path: "src/theme.css", mimeType: "text/css", content: ":root { color-scheme: light; }" }]),
+    sourceIngestion: { items: [{ path: "docs/unavailable.rtf", disposition: "UNSUPPORTED_SOURCE_LIKE" }] } });
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  const result = await executeCognitiveRun(run, { policy: modelPolicy(ALL_CREDENTIALS), knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    transport: (request) => {
+      assert.ok(!domainFromSchema(request.schemaName), "no domain transport expected");
+      return mockTransport(request);
+    } });
+  assert.equal(run.status, "COMPLETED");
+  assert.ok(Object.values(result.coverageMatrix.domainStatus).every((status) => status === "COMPLETED"));
+  assert.equal(result.cognitive.lockedFindings.length, 0);
+  const rows = Object.fromEntries(assessmentStatusRows(result));
+  assert.match(rows["Evidence coverage"], /No eligible evidence was routed.*does not establish absence or a pass/);
+  assert.match(rows["Independent verification"], /No eligible domain claims/);
+  assert.match(rows["Source coverage"], /1 source omission.*Review required/);
+  assert.ok(result.hardGates.some(({ code }) => code === "SOURCE_COVERAGE_INCOMPLETE"));
+  assert.equal(result.recommendation.formalApproval, false);
+  assert.ok(["HUMAN_REVIEW_REQUIRED", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
+  assert.doesNotMatch(standaloneReportHtml(result), /Cognitive verification was not run/);
 });
 
 test("one failed domain returns a partial deterministic package and incomplete coverage gate", async () => {

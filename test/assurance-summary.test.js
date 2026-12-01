@@ -72,6 +72,14 @@ test("empty playbook output explains that no approved object-mapped tactic is av
   assert.equal(result.knowledge.playbookStatus, "APPROVED");
   assert.equal(result.knowledge.assessmentObjectsStatus, "NOT_PUBLISHED");
   assert.equal(result.knowledge.counts.tactics, 119);
+  const html = standaloneReportHtml(result);
+  assert.match(html, /Execution<\/span><strong>Deterministic result returned/);
+  assert.match(html, /Independent verification<\/span><strong>Not requested in this deterministic assessment/);
+  assert.match(html, /Publication<\/span><strong>Publication check not run/);
+  assert.match(html, /Knowledge release<\/span><strong>Assessment Objects Not Published/);
+  const playbook = html.match(/<section class="report-section" data-report-section="10">.*?<\/section>/)?.[0];
+  assert.match(playbook, /No locked findings are available to retrieve Playbook tactics/);
+  assert.doesNotMatch(playbook, /not yet published/);
 });
 
 test("standalone report is escaped, offline, lean and case-identifiable", async () => {

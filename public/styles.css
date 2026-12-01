@@ -221,7 +221,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .action ul { padding-left: 18px; }
 .trace-grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; }
 .trace-item { background: #f7f8f4; border: 1px solid var(--line); padding: 13px; border-radius: 11px; }
-.trace-item span { color: var(--muted); font-size: .65rem; text-transform: uppercase; }
+.trace-item span, .trace-item dt { color: var(--muted); font-size: .65rem; text-transform: uppercase; }
+.trace-item dd { margin: 6px 0 0; overflow-wrap: anywhere; }
 .trace-item code { display: block; word-break: break-all; margin-top: 6px; color: var(--blue-ink); font-size: .7rem; }
 .error-panel { border: 1px solid #dda6ac; color: var(--red-ink); background: var(--red-soft); border-radius: 14px; padding: 18px; margin-top: 20px; }
 footer { border-top: 1px solid var(--line); padding: 24px 4vw; color: var(--muted); text-align: center; font-size: .75rem; }

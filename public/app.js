@@ -1,4 +1,4 @@
-import { renderAssuranceSummary, standaloneReportHtml } from "/report.js";
+import { assessmentStatusRows, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1398,7 +1398,11 @@ function skipAiProposals() {
 function renderRecommendation(pkg) {
   const root = $("recommendation"); root.className = `recommendation ${pkg.recommendation.outcome}`; root.replaceChildren();
   root.append(el("p", "eyebrow", "Readiness recommendation"), el("h2", "", label(pkg.recommendation.outcome)), el("p", "", pkg.recommendation.rationale));
-  if (pkg.publicationGate?.status) root.append(el("p", "recommendation-boundary", `Report quality: ${label(pkg.publicationGate.status)}. This status is independent from lifecycle readiness.`));
+  const statuses = el("dl", "trace-grid");
+  for (const [name, value] of assessmentStatusRows(pkg)) {
+    const row = el("div", "trace-item"); row.append(el("dt", "", name), el("dd", "", value)); statuses.append(row);
+  }
+  root.append(statuses);
   const boundary = el("p", "recommendation-boundary", pkg.recommendation.boundary); root.append(boundary);
 }
 
@@ -1462,7 +1466,7 @@ function renderActions(pkg) {
     item.append(el("p", "", `Owners: ${action.ownerRoles.map(label).join(", ")} · Blocks: ${label(action.blocksTransition)}`), el("p", "", `Acceptance: ${action.acceptanceCriteria.join(" · ")}`));
     return item;
   });
-  const emptyMessage = pkg.assuranceSummary?.actionAvailability?.message ?? "No playbook action was activated.";
+  const emptyMessage = playbookAvailabilityMessage(pkg);
   $("actions").replaceChildren(...(nodes.length ? nodes : [el("p", "", emptyMessage)]));
 }
 
@@ -1548,7 +1552,7 @@ function progressText(run) {
     EVIDENCE_VERIFICATION: "Independently verifying candidate claims.",
     CONTROLLED_SYNTHESIS: "Writing a summary from locked findings only.",
     FINAL_FACT_CHECK: "Fact-checking the decision-ready narrative.",
-    COMPLETED: "Cognitive assessment completed."
+    COMPLETED: "Assessment result available. See the report for coverage and verification status."
   }[run.stage] ?? "Processing the evidence-gated assessment.";
 }
 

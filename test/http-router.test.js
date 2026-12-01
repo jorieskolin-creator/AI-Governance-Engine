@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
+import { describeAnalysisAdmissionRejection } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -386,12 +387,24 @@ async function assertHttpReviewShortfall(adaptive) {
     assert.deepEqual(protectedHeadroomByStage, headroom);
     assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: minimumCalls.SOLUTION_UNDERSTANDING + minimumCalls.DOMAIN_ASSESSMENT + 48, limit: 48 }]);
     assert.match(execute.body.error, /narrower assessment scope/);
-    assert.doesNotMatch(JSON.stringify(execute.body), new RegExp(`${sourceMarker}|SOURCE_PACKET|chat_sessions`));
+    const message = describeAnalysisAdmissionRejection(execute.body, execute.status);
+    assert.match(message, /Analysis was not queued.*did not send assessment evidence.*or produce a readiness recommendation/);
+    assert.match(message, new RegExp(`Whole run: the admission check requires capacity for at least ${violations[0].required} calls; limit 48`));
+    assert.match(message, new RegExp(`The modeled primary plan lists ${minimumCalls.RUN} calls on its own\\. The admission requirement also protects capacity for independent review`));
+    assert.match(message, /Keep relevant evidence in scope/);
+    assert.doesNotMatch(message, /narrower assessment scope/);
+    const unsafe = new RegExp(`${sourceMarker}|SOURCE_PACKET|chat_sessions`);
+    assert.doesNotMatch(JSON.stringify(execute.body), unsafe);
+    assert.doesNotMatch(message, unsafe);
     const unchanged = await request(baseUrl, runPath);
     assert.equal(unchanged.body.stage, "INTAKE_CONFIRMED");
     assert.equal(unchanged.body.queueAttempt, 0);
     assert.equal(unchanged.body.approvedIntake.snapshotHash, confirmed.body.approvedIntake.snapshotHash);
+    assert.equal(unchanged.body.executionPacketManifest.acquisitionManifestHash, preflight.body.sourceIngestion.manifestHash);
     assert.ok(unchanged.body.packets.every(({ transmissionState }) => transmissionState === "PENDING_APPROVAL"));
+    const result = await request(baseUrl, `${runPath}/result`);
+    assert.equal(result.status, 409);
+    assert.equal(result.body.recommendation, undefined);
   } finally {
     child.kill("SIGTERM");
     await exited;

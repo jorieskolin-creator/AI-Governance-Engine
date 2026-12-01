@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "../public/intake-controls.js";
+import { describeAnalysisAdmissionRejection, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
 
@@ -19,6 +19,34 @@ test("the browser assessment workflow starts and waits for the cognitive run", (
   assert.match(app, /\/api\/v2\/runs\/\$\{encodeURIComponent\(runId\)\}\/execute/);
   assert.match(app, /waitForRun\(runId\)/);
   assert.doesNotMatch(app, /fetch\("\/api\/assess"/);
+});
+
+test("the browser leaves assessment inactive until the execute request is accepted", () => {
+  const assessment = app.slice(app.indexOf("async function runAssessment()"), app.indexOf("function download("));
+  assert.match(assessment, /await postJson\([^\n]+\/execute[^\n]+expectedSnapshotHash: snapshotHash[^\n]*\n\s*if \(runId !== activeRunId\) return;\s*}\s*setIntakeFlow\("ASSESSMENT"\);\s*await waitForRun\(runId\);/);
+  assert.equal((assessment.match(/setIntakeFlow\("ASSESSMENT"\)/g) ?? []).length, 1);
+  assert.match(app, /if \(!response\.ok\) throw new Error\(requestFailureMessage\(value, response\.status\)\)/);
+  assert.match(app, /const admissionRejection = describeAnalysisAdmissionRejection\(value, httpStatus\);\s*if \(admissionRejection\) return admissionRejection/);
+});
+
+test("prequeue wording distinguishes planned limits from attempts, preserves scope, and ignores unrecognized diagnostics", () => {
+  const value = { failureCode: "COGNITIVE_PLAN_INFEASIBLE", detail: "Fixture-only raw error", feasibility: { status: "DOES_NOT_FIT", violations: [
+    { stage: "DOMAIN_ASSESSMENT", metric: "CALLS", required: 62, limit: 48 },
+    { stage: "VERIFICATION", metric: "PROTECTED_REVIEW_TOKENS", required: 1, limit: 0 },
+    { stage: "RUN", metric: "CALLS", required: "Fixture-only value", limit: 1 },
+    { stage: "Fixture-only stage", metric: "CALLS", required: 2, limit: 1 },
+    { stage: "RUN", metric: "Fixture-only metric", required: 2, limit: 1 }
+  ], adaptiveDomain: { blockedPlanReasons: ["DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE", "Fixture-only reason"] } } };
+  const message = describeAnalysisAdmissionRejection(value, 409);
+  assert.match(message, /^Analysis was not queued\. This request did not send assessment evidence to providers or produce a readiness recommendation\./);
+  assert.match(message, /Domain assessment: the admission check requires capacity for at least 62 calls; limit 48/);
+  assert.match(message, /Independent verification: no tokens are reserved for independent review/);
+  assert.match(message, /no approved route with independent verification/);
+  assert.match(message, /approved Intake and reviewed evidence scope are unchanged\. Keep relevant evidence in scope/);
+  assert.doesNotMatch(message, /Fixture-only|at least 1 reserved token|narrower|remove/i);
+  assert.match(describeAnalysisAdmissionRejection({ failureCode: value.failureCode, detail: value.detail }, 409), /did not pass the admission check/);
+  assert.equal(describeAnalysisAdmissionRejection({ ...value, failureCode: "OTHER_CONFLICT" }, 409), null);
+  assert.equal(describeAnalysisAdmissionRejection(value, 503), null);
 });
 
 test("GenAI Intake proposals are optional and require an explicit safe-summary request", () => {

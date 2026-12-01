@@ -3,7 +3,7 @@ import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { sha256 } from "../src/core/hash.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -62,6 +62,9 @@ test("Landing-style offline plan accounts for every work item and preserves link
   });
   const planned = plan.batches.filter(({ status }) => status === "PLANNED");
   assert.ok(planned.some(({ domain, workItemIds, sourceUnitIds }) => domain === "B" && workItemIds.includes("CTRL-B2") && linkedIds.every((id) => sourceUnitIds.includes(id))));
+  const audit = auditOfflineDomainBindings(run, options);
+  const retention = audit.groups.find(({ domain, workItemIds }) => domain === "B" && workItemIds.includes("CTRL-B2"));
+  assert.ok(linkedIds.every((id) => retention.bindings.some(({ sourceUnitId, binding }) => sourceUnitId === id && binding === "CRITERION_TARGETED")));
   assert.ok(planned.some(({ workItemIds }) => workItemIds.length > 12));
   assert.ok(planned.some(({ sourceUnitIds }) => linkedIds.every((id) => !sourceUnitIds.includes(id))));
   assert.ok(plan.batches.some(({ status, routes }) => status === "NO_ROUTED_EVIDENCE" && routes.length === 0));

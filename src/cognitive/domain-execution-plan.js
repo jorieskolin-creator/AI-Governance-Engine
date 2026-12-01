@@ -88,6 +88,55 @@ function workGroups(workItems, criterionObjects) {
   return [...groups.values()];
 }
 
+function domainBindingInputs(run, knowledge) {
+  const allUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+  const declaration = allUnits.find(({ evidenceKind }) => evidenceKind === "DECLARATION");
+  const evidence = allUnits.filter((unit) => unit !== declaration && !deniesProviderClaims(unit)).map((unit) => {
+    const derived = bindDerivedUnitToDomains(unit);
+    return {
+      unit, origin: derived ? "DERIVED_UNIT_SIGNALS" : "LOCAL_TEXT_FALLBACK",
+      domains: derived ?? scoreTextForDomains(`${unit.path}\n${unit.content.slice(0, 1200)}`)
+    };
+  });
+  const criterionObjects = new Map([...knowledge.controls, ...knowledge.requirements].filter(({ authoringObjectId }) => authoringObjectId)
+    .map(({ id, authoringObjectId }) => [id, authoringObjectId]));
+  return { declaration, evidence, criterionObjects };
+}
+
+function selectGroupEvidence(domain, workItems, evidence, criterionObjects) {
+  const ids = new Set(workItems.flatMap(({ objectId, parentId }) => [objectId, parentId])
+    .flatMap((id) => [id, objectFamily(id), criterionObjects.get(id)]));
+  const selected = [];
+  for (const { unit, domains } of evidence) {
+    const signal = domains.get(domain);
+    if (!signal) continue;
+    if (!signal.targetObjectIds.length) selected.push({ sourceUnitId: unit.id, binding: "DOMAIN_ONLY" });
+    else if (signal.targetObjectIds.some((id) => ids.has(id) || ids.has(objectFamily(id)))) {
+      selected.push({ sourceUnitId: unit.id, binding: "CRITERION_TARGETED" });
+    }
+  }
+  return selected;
+}
+
+// Offline diagnostic of the current routing rules, before work groups are merged into batches.
+// A routing signal is not verified relevance, a claim, or approval to send evidence.
+export function auditOfflineDomainBindings(run, { knowledge }) {
+  validateExecutionPacketManifest(run);
+  const { evidence, criterionObjects } = domainBindingInputs(run, knowledge);
+  return {
+    units: evidence.map(({ unit, origin, domains }) => ({
+      sourceUnitId: unit.id, origin,
+      signals: [...domains.values()].map(({ domain, targetObjectIds }) => ({ domain, targetObjectIds }))
+    })),
+    groups: Object.keys(DOMAINS).flatMap((domain) => workGroups(
+      assessmentWorkItems(knowledge, run.approvedIntake.effectiveDossier, domain), criterionObjects
+    ).map((group) => ({
+      domain, workItemIds: group.map(({ objectId }) => objectId),
+      bindings: selectGroupEvidence(domain, group, evidence, criterionObjects)
+    })))
+  };
+}
+
 export function domainScheduleMs(batches, domainConcurrency, attemptTime = () => TARGET_ATTEMPT_MS) {
   const lanes = Array.from({ length: domainConcurrency }, () => 0);
   for (const domain of Object.keys(DOMAINS)) {
@@ -141,22 +190,8 @@ export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget
     && maxDomainClaimsPerBatch < Number.MAX_SAFE_INTEGER), "Invalid domain batch claim bound");
   validateExecutionPacketManifest(run);
   const approval = new Map(validateExecutionApproval(run.approval, run).approvedPackets.map(({ packetId, providers }) => [packetId, new Set(providers)]));
-  const allUnits = run.packets.flatMap((packet) => packet.sourceUnits);
-  const declaration = allUnits.find((unit) => unit.evidenceKind === "DECLARATION");
-  const evidence = allUnits.filter((unit) => unit !== declaration && !deniesProviderClaims(unit)).map((unit) => ({
-    unit, domains: bindDerivedUnitToDomains(unit) ?? scoreTextForDomains(`${unit.path}\n${unit.content.slice(0, 1200)}`)
-  }));
+  const { declaration, evidence, criterionObjects } = domainBindingInputs(run, knowledge);
   const batches = []; const workItemsByDomain = {};
-  const criterionObjects = new Map([...knowledge.controls, ...knowledge.requirements].filter(({ authoringObjectId }) => authoringObjectId)
-    .map(({ id, authoringObjectId }) => [id, authoringObjectId]));
-  const selectGroupEvidence = (domain, workItems) => {
-    const ids = new Set(workItems.flatMap(({ objectId, parentId }) => [objectId, parentId])
-      .flatMap((id) => [id, objectFamily(id), criterionObjects.get(id)]));
-    return evidence.filter(({ domains }) => {
-      const binding = domains.get(domain);
-      return binding && (!binding.targetObjectIds.length || binding.targetObjectIds.some((id) => ids.has(id) || ids.has(objectFamily(id))));
-    }).map(({ unit }) => unit.id);
-  };
   const createBatch = (domain, workItems, selection) => {
     const selectedIds = new Set(selection);
     const workItemIds = workItems.map(({ objectId }) => objectId);
@@ -182,7 +217,7 @@ export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget
     workItemsByDomain[domain] = items;
     let pending = []; let pendingSelection = []; let pendingBatch = null;
     for (const group of workGroups(items, criterionObjects)) {
-      const selection = selectGroupEvidence(domain, group);
+      const selection = selectGroupEvidence(domain, group, evidence, criterionObjects).map(({ sourceUnitId }) => sourceUnitId);
       const canCombine = pendingBatch?.status === "PLANNED" && selection.length && pending.length + group.length <= MAX_WORK_ITEMS;
       const combined = canCombine ? createBatch(domain, [...pending, ...group], [...pendingSelection, ...selection]) : null;
       if (combined?.status === "PLANNED" && combined.routes.every(({ repair }) => repair.estimatedInputTokens <= TARGET_INPUT_TOKENS)) {

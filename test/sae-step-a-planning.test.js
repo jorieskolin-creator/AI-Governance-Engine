@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DOMAINS } from "../src/contracts.js";
+import { validateExecutionApproval } from "../src/cognitive/contracts.js";
+import { buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { assessmentWorkItems } from "../src/cognitive/integrity.js";
+import { modelPolicy } from "../src/cognitive/model-policy.js";
+import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
+import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
+import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
+import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
+import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
+import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
+import { deniesProviderClaims } from "../src/intake/evidence-qualification.js";
+import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
+import { SAMPLE_REQUEST } from "../src/sample.js";
+import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
+
+// Minimal synthetic WordprocessingML archive, not a captured upload. Three paragraphs
+// identify Juniper, describe its visitor-facing purpose and exclude applicant ranking.
+const purposeDocx = `
+UEsDBBQAAAAIAAAAIQB0JJxTuwAAAD4BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbJWQuQ7CMAyGX6XKiqgRAwNquwArMPACVuq2
+EbkUuxxvT8o1sDHa//FZrk73SFzcnPVcq0EkrgFYD+SQyxDJZ6ULyaHkMfUQUZ+xJ1guFivQwQt5mcvUoZpqSx2OVordLa/ZBF+r
+RJZVsXkZJ1atMEZrNErW4eLbH8r8TShz8unhwUSeZYOCpjpcKCXTUnHEJHt0uQ6uIbXQBj26jCgn41+80HVG0zc/tcUUNDEb3ztb
+fhWHxn/ugOfbmgdQSwMEFAAAAAgAAAAhAGF7L0OJAAAA8gAAAAsAAABfcmVscy8ucmVsc43POw4CIRAG4KsQDrCzWlgYoLLZ1ngB
+AsMjLo8MGPX2UlisxsJy5p98f0accdU9ltxCrI090pqb5KH3egRoJmDSbSoV80hcoaT7GMlD1eaqPcJ+ng9AW4MrsTXZYiWnxe44
+uzwr/mMX56LBUzG3hLn/qPi6GLImj13yeyEL9r2eBstBCfh4Ub0AUEsDBBQAAAAIAAAAIQAYpYrAygAAAFMBAAARAAAAd29yZC9k
+b2N1bWVudC54bWyFkEFOAzEMRa9i9QBNxYJFNMyODauKniAkbicwsSPbYdqevhNEhYSQ2DzLsr/+t4fFJ46tIBmcy0zql6fNZFa9
+cxonLEG3XJHW2ZGlBFtbObmFJVXhiKqZTmV2D7vdoysh02YcFv/G6dJr7ZAOG18a5YoCexY78pzZQyZDSpigKQ6uL3XKF+tv/b5J
+ZUUPh1ZKkHxF0AvZhJYjrFneMRrEIElhTQr1bgOfWbOx6PZfi+dznNt3Hg+vgT4g1DrnGMj+lLv7qe7njeMNUEsBAhQDFAAAAAgA
+AAAhAHQknFO7AAAAPgEAABMAAAAAAAAAAAAAAIABAAAAAFtDb250ZW50X1R5cGVzXS54bWxQSwECFAMUAAAACAAAACEAYXsvQ4kA
+AADyAAAACwAAAAAAAAAAAAAAgAHsAAAAX3JlbHMvLnJlbHNQSwECFAMUAAAACAAAACEAGKWKwMoAAABTAQAAEQAAAAAAAAAAAAAA
+gAGeAQAAd29yZC9kb2N1bWVudC54bWxQSwUGAAAAAAMAAwC5AAAAlwIAAAAA`.replace(/\s/g, "");
+const purpose = "Summarize synthetic project cards for portfolio visitors.";
+const fixture = {
+  readme: ["README.md", "text/markdown", `# Juniper Portfolio\n\nIntended purpose: ${purpose}`],
+  manifest: ["package.json", "application/json", '{"name":"juniper-portfolio","version":"1.0.0"}'],
+  brief: ["briefs/portfolio-purpose.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", purposeDocx, "base64"],
+  addendum: ["governance/purpose-addendum.md", "text/markdown", "# Juniper Portfolio scope addendum\n\nIntended purpose: Rank applicants for hiring.\nAn audit and monitoring review is required."],
+  store: ["src/session-store.js", "application/javascript", "export function save(pool, input) { return pool.query('INSERT INTO chat_sessions VALUES ($1)', [input]); }"],
+  cleanup: ["src/session-cleanup.js", "application/javascript", "export function purge(pool) { return pool.query('DELETE FROM chat_sessions WHERE expires_at <= NOW()'); }"],
+  counter: ["src/archive-store.js", "application/javascript", "export function archive(pool, input) { return pool.query('INSERT INTO audit_transcripts VALUES ($1)', [input]); }"],
+  testCode: ["test/retention.test.js", "application/javascript", "export const retentionTest = () => assert.equal(purgeExpired(), 1);"],
+  executed: ["evidence/test-results.md", "text/markdown", "Execution status: Passed\nScope: Juniper Portfolio expiry in the isolated test harness\nMethod: Retention evaluation with a synthetic clock\nDate: 2026-08-05\nVersion: 1.0.0\nLimitations: No live operation tested."],
+  reference: ["test/fixtures/copied-purpose.md", "text/markdown", "Solution name: Irrelevant Template\nIntended purpose: Import sample records.\nRetention: None."],
+  generic: ["briefs/install-notes.md", "text/markdown", "# Getting started\n\nOpen a terminal and follow the numbered instructions."]
+};
+const outsideApp = new Set(["brief", "addendum", "generic"]);
+const reducedLabels = new Set(["brief", "addendum", "counter", "executed"]);
+const expectedRoles = {
+  readme: "SOLUTION_DECLARATION", manifest: "IMPLEMENTATION", brief: "SOLUTION_DECLARATION",
+  addendum: "SOLUTION_DECLARATION", store: "IMPLEMENTATION", cleanup: "IMPLEMENTATION", counter: "IMPLEMENTATION",
+  testCode: "TEST_IMPLEMENTATION", executed: "EXECUTED_TEST_RECORD", reference: "REFERENCE_ONLY", generic: "CONTEXT_ONLY"
+};
+// Hand-labeled using fixture content and criterion definitions, not router output.
+// These are minimum material packet/criterion pairs, not assertions of compliance.
+const materialPairs = [["readme", "CTRL-A1"], ["brief", "CTRL-A1"], ["addendum", "CTRL-A1"],
+  ["store", "CTRL-B2"], ["cleanup", "CTRL-B2"], ["counter", "CTRL-B2"], ["executed", "CTRL-D2"]];
+const unrelatedPairs = [["store", "CTRL-B4"], ["executed", "CTRL-D1"]];
+const unknownCriteria = { "CTRL-E2": "No user recourse or impact record", "CTRL-D5": "No recovery or rollback record" };
+const providers = ["OPENAI", "MOONSHOT", "XAI"];
+const policy = modelPolicy({ OPENAI_API_KEY: "offline-test", MOONSHOT_API_KEY: "offline-test", XAI_API_KEY: "offline-test" });
+const budgetOptions = { protectedHeadroomByStage: { VERIFICATION: { calls: 32, tokens: 240000 }, ADJUDICATION: { calls: 32, tokens: 200000 } } };
+const maxDomainClaimsPerBatch = 1;
+const domainConcurrency = 3;
+const now = new Date("2026-08-05T08:00:00Z");
+const sorted = (values) => [...new Set(values)].sort();
+const p95 = (samples) => [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1] ?? null;
+
+async function acquire(rooted, reduced = false) {
+  const entries = Object.entries(fixture).map(([label, [name, mimeType, content, encoding]]) => [label, {
+    path: !rooted && !outsideApp.has(label) ? `applications/juniper/${name}` : name, mimeType, content, encoding
+  }]);
+  const excluded = (label) => reduced && reducedLabels.has(label);
+  const run = await createPreflight({ sources: entries.filter(([label]) => !excluded(label)).map(([, source]) => source),
+    repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true, assessedRoot: rooted ? "Juniper" : "Portfolio bundle",
+      inventory: entries.map(([, { path }]) => ({ path })),
+      exclusions: entries.filter(([label]) => excluded(label)).map(([, { path }]) => ({ path, reason: "Deliberate Step A comparison" })) }
+  }, { now });
+  return { run, labels: new Map(entries.map(([label, { path }]) => [path, label])) };
+}
+
+function qualification({ run, labels }) {
+  const sources = Object.fromEntries(run.sourceIngestion.items.map(({ path, disposition }) => {
+    const unit = run.localSourceUnits.find((item) => item.path === path);
+    return [labels.get(path), { disposition, role: unit?.evidenceRole ?? null, ceiling: unit?.assuranceCeiling ?? null, extracted: Boolean(unit) }];
+  }));
+  const bySourceId = new Map(run.registeredSources.map(({ id, path }) => [id, labels.get(path)]));
+  const fields = Object.fromEntries(run.intakeCandidates.candidates.filter(({ fieldId }) => ["name", "intendedPurpose"].includes(fieldId))
+    .map(({ fieldId, acquisitionState, sourceRefs, conflicts }) => [fieldId, { acquisitionState, conflictCount: conflicts.length,
+      sources: sorted(sourceRefs.map(({ sourceId }) => bySourceId.get(sourceId))) }]));
+  return { sources, fields };
+}
+
+async function approve({ run, labels }) {
+  const dossier = { ...structuredClone(SAMPLE_REQUEST.dossier), name: "Juniper Portfolio", intendedPurpose: purpose, accountableOwner: "Portfolio team" };
+  await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier), approval: { confirmed: true, actorRef: "TEST_USER" } }, { now });
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers })) }, run);
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  const sourceLabels = new Map(run.registeredSources.map(({ id, path }) => [id, labels.get(path)]));
+  const units = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+  const unitLabels = new Map(units.map(({ id, sourceId, evidenceKind }) =>
+    [id, evidenceKind === "DECLARATION" ? "approved-intake" : sourceLabels.get(sourceId)]));
+  const unitKinds = new Map(units.map(({ id, evidenceKind }) => [id, evidenceKind]));
+  assert.ok([...unitLabels.values()].every(Boolean));
+  const claimLabels = new Set(units
+    .filter((unit) => !deniesProviderClaims(unit) && unit.evidenceKind !== "DECLARATION").map(({ id }) => unitLabels.get(id)));
+  for (const label of ["reference", "generic", "readme", "brief", "testCode"]) assert.ok(!claimLabels.has(label), `${label}: no claim-eligible unit`);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  assert.equal(run.localSourceUnits.length, 0);
+  return { unitLabels, unitKinds, claimLabels };
+}
+
+class PlanningClient extends StructuredModelClient {
+  requests = [];
+
+  async generate(request) {
+    const { schemaName, prompt, profile, fallbackProfiles = [] } = request;
+    const domain = /^domain_([a-f])_claims$/.exec(schemaName)?.[1]?.toUpperCase();
+    const routes = [profile, ...fallbackProfiles].map((route) => ({ provider: route.provider, model: route.model,
+      normal: renderProviderAttempt({ ...request, profile: route, preserveEvidence: true }).size,
+      repair: renderProviderAttempt({ ...request, profile: route, preserveEvidence: true, repair: true }).size
+    }));
+    this.requests.push({ schemaName, domain, routes, ...(domain ? { status: "PLANNED",
+      sourceUnitIds: Array.from(prompt.matchAll(/^SOURCE_UNIT (unit-[a-f0-9]+)$/gm), ([, id]) => id).sort(),
+      workItemIds: JSON.parse(prompt.split("\nASSESSMENT_WORK_ITEMS\n")[1].split("\n")[0]).map(({ objectId }) => objectId)
+    } : {}) });
+    return super.generate(request);
+  }
+}
+
+// Keep the fixed-mode empty semantic-routing response explicit. No candidate claims or narrative.
+function emptyTransport({ schemaName, profile }) {
+  const values = { solution_model: { facts: [], contradictions: [], unknowns: [] }, semantic_packet_routing: { routes: [] },
+    readiness_synthesis: { items: [] }, narrative_fact_check: { supported: true, itemResults: [] } };
+  const value = /^domain_[a-f]_claims$/.test(schemaName) ? { claims: [] } : values[schemaName];
+  assert.ok(value, "unexpected transport stage in empty-response workload");
+  return { value, responseModel: profile.model, usage: { inputTokens: 100, outputTokens: 25, totalTokens: 125 } };
+}
+
+async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, mode, scope }) {
+  const budget = new ModelBudget(budgetOptions);
+  const adaptiveDomainBatching = mode === "adaptive";
+  const options = { budget, knowledge, policy, adaptiveDomainBatching, maxDomainClaimsPerBatch, domainConcurrency };
+  const samples = Array.from({ length: 10 }, () => {
+    const start = performance.now();
+    checkCognitiveAdmission(run, options);
+    return Math.round(performance.now() - start);
+  });
+  const admission = checkCognitiveAdmission(run, options);
+  const plan = adaptiveDomainBatching ? buildOfflineDomainExecutionPlan(run, { ...options, budget: budget.view() }) : null;
+  const whole = plan ? buildOfflineWholeRunExecutionPlan(run, { ...options, budget: budget.view(), workload: { maxDomainClaimsPerBatch, ambiguousRouting: false } }) : null;
+  const client = new PlanningClient({ policy, budget, transport: emptyTransport });
+  assert.equal(admission.status, "NOT_RULED_OUT");
+  const result = await executeCognitiveRun(structuredClone(run), { ...options, client });
+  const requests = client.requests.filter(({ domain }) => domain);
+  assert.equal(requests.length, admission.minimumCalls.DOMAIN_ASSESSMENT);
+  assert.equal(result.cognitive.lockedFindings.length, 0);
+  assert.notEqual(result.recommendation.outcome, "READY_WITH_CONDITIONS");
+  assert.equal(result.recommendation.formalApproval, false);
+  if (scope === "reduced") assert.ok(result.hardGates.some(({ code }) => code === "SOURCE_COVERAGE_INCOMPLETE"));
+  assert.ok(result.cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
+  const key = ({ domain, workItemIds, sourceUnitIds }) => JSON.stringify([domain, workItemIds, sorted(sourceUnitIds)]);
+  if (plan) assert.deepEqual(requests.map(key).sort(), plan.batches.filter(({ status }) => status === "PLANNED").map(key).sort());
+  const sent = result.cognitive.transmissionManifest.filter(({ stage }) => /^DOMAIN_[A-F]$/.test(stage));
+  const packetKey = (domain, ids) => JSON.stringify([domain, sorted(ids)]);
+  assert.deepEqual(sent.map(({ stage, sourceUnitIds }) => packetKey(stage.at(-1), sourceUnitIds)).sort(),
+    requests.map(({ domain, sourceUnitIds }) => packetKey(domain, sourceUnitIds)).sort());
+  const byLabel = (ids) => sorted(ids.map((id) => unitLabels.get(id)));
+  const describeUnit = (id) => ({ id, label: unitLabels.get(id), kind: unitKinds.get(id) });
+  const eligible = sorted(claimLabels);
+  const compare = (pairs) => pairs.map(([label, id]) => ({ label, id,
+    status: requests.some(({ workItemIds, sourceUnitIds }) => workItemIds.includes(id) && byLabel(sourceUnitIds).includes(label)) ? "CO_SELECTED"
+      : scope === "reduced" && reducedLabels.has(label) ? "EXCLUDED_BY_SCOPE" : eligible.includes(label) ? "NOT_CO_SELECTED" : "NO_ELIGIBLE_PACKET" }));
+  const coverageById = new Map(result.cognitive.coverageMatrix.entries.map((entry) => [entry.objectId, entry]));
+  const domains = Object.fromEntries(Object.keys(DOMAINS).map((domain) => {
+    const expected = assessmentWorkItems(knowledge, run.dossier, domain).map(({ objectId }) => objectId);
+    const batches = requests.filter((item) => item.domain === domain);
+    const listed = batches.flatMap(({ workItemIds }) => workItemIds);
+    assert.equal(listed.length, new Set(listed).size);
+    assert.ok(listed.every((id) => expected.includes(id)));
+    const absent = expected.filter((id) => !listed.includes(id));
+    for (const id of listed) assert.equal(coverageById.get(id)?.evidenceStatus, "NO_EVIDENCE_FOUND", id);
+    for (const id of absent) assert.equal(coverageById.get(id)?.evidenceStatus,
+      plan ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NO_EVIDENCE_FOUND", id);
+    if (plan) assert.deepEqual(sorted(absent), sorted(plan.batches.filter((batch) => batch.domain === domain && batch.status === "NO_ROUTED_EVIDENCE").flatMap(({ workItemIds }) => workItemIds)));
+    const inputSizes = batches.map(({ routes }) => Math.max(...routes.map(({ repair }) => repair.estimatedInputTokens)));
+    const labels = byLabel(batches.flatMap(({ sourceUnitIds }) => sourceUnitIds));
+    return [domain, { calls: batches.length, listed: listed.length, withoutRequest: absent.length, total: expected.length,
+      reserved: batches.reduce((total, { routes: [{ normal }] }) => total + normal.estimatedInputTokens + normal.reservedOutputTokens, 0),
+      worstRouteInput: inputSizes.length ? { p95: p95(inputSizes), max: Math.max(...inputSizes) } : null,
+      labels, notSelectedInDomain: eligible.filter((label) => !labels.includes(label)),
+      ...(process.env.SAE_STEP_A_DETAILS === "1" ? { notRequestedIds: absent,
+        batches: batches.map(({ workItemIds, sourceUnitIds, routes }) => ({ workItemIds, units: sourceUnitIds.map(describeUnit), routes })) } : {}) }];
+  }));
+  const material = compare(materialPairs);
+  const unrelated = compare(unrelatedPairs);
+  const unknown = Object.entries(unknownCriteria).map(([id, reason]) => {
+    const requested = requests.some(({ workItemIds }) => workItemIds.includes(id));
+    const { status, evidenceStatus } = coverageById.get(id);
+    assert.ok(status === "UNKNOWN" || status === "ASSESSED" && evidenceStatus === "NO_EVIDENCE_FOUND");
+    return { id, reason, work: requested ? "REQUESTED_NO_CLAIM" : "NO_REQUEST", status, evidenceStatus };
+  });
+  const reserve = ({ routes: [{ normal }] }) => normal.estimatedInputTokens + normal.reservedOutputTokens;
+  const stageCounts = Object.fromEntries(sorted(client.requests.map(({ schemaName }) => schemaName)).map((name) => {
+    const work = client.requests.filter(({ schemaName }) => schemaName === name);
+    const attempts = client.traces.filter(({ schemaName }) => schemaName === name);
+    return [name, { requests: work.length, reserved: work.reduce((sum, request) => sum + reserve(request), 0),
+      transportAttempts: attempts.length, timelyCompleted: attempts.filter(({ status }) => status === "COMPLETED").length,
+      failed: attempts.filter(({ status }) => status === "FAILED").length,
+      withReportedUsage: attempts.filter(({ usage }) => usage?.totalTokens != null).length,
+      attemptElapsedMs: attempts.reduce((sum, { latencyMs }) => sum + latencyMs, 0) }];
+  }));
+  const feasibility = evaluateDomainFeasibility(requests, new ModelBudget(budgetOptions).view(), { domainConcurrency });
+  const beforeReview = client.requests.filter(({ schemaName }) => !["readiness_synthesis", "narrative_fact_check"].includes(schemaName));
+  const hold = Object.values(budgetOptions.protectedHeadroomByStage);
+  const emptyResponseBeforeReview = { callsWithHolds: beforeReview.length + hold.reduce((sum, item) => sum + item.calls, 0),
+    reservedTokensWithHolds: beforeReview.reduce((sum, request) => sum + reserve(request), 0) + hold.reduce((sum, item) => sum + item.tokens, 0),
+    possibleDomainClaims: requests.length * maxDomainClaimsPerBatch, validatesWholeRun: false };
+  t.diagnostic(JSON.stringify({ scope, mode, admission, domains, material, unrelated, unknown, stageCounts,
+    planOmissions: plan?.omissions.map(({ sourceUnitId, reason }) => ({ ...describeUnit(sourceUnitId), reason })) ?? null,
+    feasibility, exceedsRequestSizeHardTarget: feasibility.maxInputTokens > feasibility.limits.inputHardLimit,
+    admissionTimingMs: { samples: samples.length, p95: p95(samples) },
+    wholeRun: { protectedReview: budgetOptions.protectedHeadroomByStage, emptyResponseBeforeReview,
+      ...(whole ? { status: whole.status, primaryGaps: whole.primary.missing, contingencyGaps: whole.contingency.missing,
+        contingencyViolations: whole.contingency.violations, requiredReview: whole.independentReviewHeadroom }
+        : { status: "WORKLOAD_BOUNDS_REQUIRED", reason: "FIXED_ADMISSION_IS_CALL_FLOOR_ONLY",
+          gaps: ["semantic route expansion", "solution fact review", "claim review/adjudication", "rescans and repair/fallback", "publication requests under non-empty context", "provider time and usage"] }) }
+  }));
+  return { material, unrelated, calls: Object.values(domains).map(({ calls }) => calls) };
+}
+
+test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive baseline", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline only"); });
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  t.diagnostic(JSON.stringify({ knowledge: { version: knowledge.version, release: knowledge.releaseStatus, hash: knowledge.manifestHash },
+    routes: policy.profiles.map(({ role, provider, model, routePriority }) => [role, provider, model, routePriority]), maxDomainClaimsPerBatch }));
+  const rooted = qualification(await acquire(true));
+  const full = await acquire(false);
+  const nested = qualification(full);
+  const reduced = await acquire(false, true);
+  const reducedQualification = qualification(reduced);
+  t.diagnostic(JSON.stringify({ rooted, nested, reduced: reducedQualification, expectedRoles }));
+  for (const [label, role] of Object.entries(expectedRoles)) {
+    assert.equal(rooted.sources[label].disposition, "PARSED", label);
+    assert.equal(nested.sources[label].disposition, "PARSED", label);
+    assert.equal(rooted.sources[label].role, label === "brief" ? "CONTEXT_ONLY" : role, label);
+    assert.equal(nested.sources[label].role, ["readme", "brief"].includes(label) ? "CONTEXT_ONLY" : role, label);
+  }
+  assert.equal(nested.sources.executed.ceiling, "TESTED");
+  assert.equal(nested.sources.testCode.ceiling, "IMPLEMENTED");
+  assert.deepEqual(rooted.fields.name.sources, ["manifest", "readme"]);
+  assert.equal(nested.fields.name.acquisitionState, "UNKNOWN");
+  assert.equal(rooted.fields.intendedPurpose.acquisitionState, "CONFLICTING");
+  assert.deepEqual(rooted.fields.intendedPurpose.sources, ["addendum", "readme"]);
+  assert.deepEqual(nested.fields.intendedPurpose.sources, ["addendum"]);
+  for (const label of reducedLabels) assert.equal(reducedQualification.sources[label].disposition, "EXCLUDED_BY_SCOPE");
+  const fullLabels = await approve(full);
+  const smallerLabels = await approve(reduced);
+  // The confirmed field values and decisions are identical; source provenance must not be.
+  const decisions = ({ approvedIntake }) => approvedIntake.fields.map(({ fieldId, value, valueState, origin, resolutionState, explanation }) =>
+    ({ fieldId, value, valueState, origin, resolutionState, explanation }));
+  assert.deepEqual(decisions(full.run), decisions(reduced.run));
+  assert.deepEqual(full.run.approvedIntake.effectiveDossier, reduced.run.approvedIntake.effectiveDossier);
+  assert.notEqual(full.run.approvedIntake.snapshotHash, reduced.run.approvedIntake.snapshotHash);
+  // Observed baseline, separate from the hand labels above. Deliberate changes should explain the delta.
+  const baselineCalls = { full: { fixed: [4, 4, 4, 4, 0, 4], adaptive: [3, 5, 3, 5, 0, 3] },
+    reduced: { fixed: [0, 4, 0, 4, 0, 4], adaptive: [0, 4, 0, 2, 0, 1] } };
+  for (const [scope, { run }, labels] of [["full", full, fullLabels], ["reduced", reduced, smallerLabels]]) {
+    for (const mode of ["fixed", "adaptive"]) {
+      const { calls, material, unrelated } = await measure(t, { run, ...labels, knowledge, mode, scope });
+      assert.deepEqual(calls, baselineCalls[scope][mode]);
+      for (const { label, status } of material) {
+        const expected = scope === "reduced" && reducedLabels.has(label) ? "EXCLUDED_BY_SCOPE"
+          : ["readme", "brief"].includes(label) ? "NO_ELIGIBLE_PACKET" : "CO_SELECTED";
+        assert.equal(status, expected, `${scope} ${mode}: ${label}`);
+      }
+      assert.equal(unrelated[0].status, "CO_SELECTED"); // Both modes overselect this packet for an unrelated criterion.
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});

@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { sha256 } from "../src/core/hash.js";
 import { confirmPreflightDossier, createPreflight, publicPreflightView, validateExecutionPacketManifest } from "../src/cognitive/preflight.js";
 import { validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
+import { checkCognitiveAdmission, executeCognitiveRun, measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
 import { modelPolicy as createModelPolicy } from "../src/cognitive/model-policy.js";
-import { StructuredModelClient, ModelBudget } from "../src/cognitive/provider-client.js";
+import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
+import { StructuredModelClient, ModelBudget, PROVIDER_TIMEOUT_MS } from "../src/cognitive/provider-client.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { recheckDiscovery } from "../src/cognitive/discovery-recheck.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
@@ -238,6 +240,57 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   assert.equal(checkpoints.filter(({ kind }) => kind === "DOMAIN_BATCH").length, run.domainBatchProgress.length);
   assert.ok(run.domainBatchProgress.length > 6);
   assert.ok(run.stepLedger.records.every((item) => ["COMPLETED", "PARTIAL", "FAILED", "SKIPPED"].includes(item.status)));
+});
+
+test("offline claim verification measures the actual primary, repair and fallback request bodies without sending them", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline verification test forbids network access"); });
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  const approve = (providers) => validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers })) }, run);
+  run.approval = approve(ALL_PROVIDERS);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const policy = modelPolicy(ALL_CREDENTIALS);
+  const attempts = [];
+  const client = new StructuredModelClient({ policy, transport: async (request) => {
+    if (request.schemaName === "claim_verification") {
+      const claim = jsonBetween(request.prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET");
+      if (claim.controlIds.includes("CTRL-A1")) {
+        const { profile, prompt, schemaName, schema, routeAttempt, retry } = request;
+        const bodyHash = sha256(JSON.stringify(serializeProviderRequest(profile, prompt, schemaName, schema).body));
+        attempts.push({ claimId: claim.id, profileId: profile.id, routeAttempt, retry, bodyHash, traceIndex: client.traces.length });
+        if (routeAttempt === 0) {
+          if (retry === 0) return { value: {}, responseModel: profile.model, usage: { totalTokens: 1 } };
+          throw Object.assign(new Error("Synthetic primary verifier unavailable"), { statusCode: 503 });
+        }
+      }
+    }
+    return mockTransport(request);
+  } });
+  const result = await executeCognitiveRun(run, { client, policy, knowledge: await loadKnowledgeSnapshot({ env: {} }) });
+  assert.deepEqual(attempts.map(({ routeAttempt, retry }) => [routeAttempt, retry]), [[0, 0], [0, 1], [1, 0]]);
+  const claim = result.cognitive.claimLedger.find(({ id }) => id === attempts[0].claimId);
+  const transmissions = run.transmissionManifest.length;
+  const measured = measureOfflineClaimVerification(run, claim, { policy });
+  assert.equal(measured.routes.length, 2);
+  assert.ok(measured.routes.every(({ provider }) => provider !== claim.extractor.provider));
+  for (const { routeAttempt, retry, bodyHash, profileId, traceIndex } of attempts) {
+    const route = measured.routes[routeAttempt];
+    const { bodyHash: measuredHash, timeoutMs, ...measuredSize } = retry ? route.repair : route.normal;
+    assert.equal(route.profileId, profileId);
+    assert.equal(measuredHash, bodyHash);
+    assert.equal(timeoutMs, PROVIDER_TIMEOUT_MS);
+    assert.deepEqual(measuredSize, result.cognitive.modelExecutionTrace[traceIndex].requestSize);
+  }
+  assert.ok(measured.routes.every(({ normal, repair }) => repair.serializedBytes > normal.serializedBytes));
+  assert.doesNotMatch(JSON.stringify(measured), /SOURCE_PACKET|Candidate evidence for domain A/);
+  const fallbackOnly = { ...run, approval: approve([claim.extractor.provider, measured.routes[1].provider]) };
+  assert.deepEqual(measureOfflineClaimVerification(fallbackOnly, claim, { policy }).routes, [measured.routes[1]]);
+  assert.throws(() => measureOfflineClaimVerification({ ...run, approval: approve([claim.extractor.provider]) }, claim, { policy }), /provider route.*unavailable/);
+  const invalid = { ...claim, evidenceQuotes: [{ sourceUnitId: claim.sourceUnitIds[0], quote: "Nonexistent fixture citation." }] };
+  assert.throws(() => measureOfflineClaimVerification(run, invalid, { policy }), /valid citations in approved evidence/);
+  assert.throws(() => measureOfflineClaimVerification({ ...run, executionPacketManifest: null }, claim, { policy }), /execution packets are unbound/i);
+  assert.equal(run.transmissionManifest.length, transmissions);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("admission uses the fixed-batch call floor and the exact opening reservation on durable safe evidence", async () => {

@@ -4,9 +4,10 @@ import { sha256, stableId } from "../core/hash.js";
 import {
   COGNITIVE_CONTRACT_VERSION, createGovernanceClaim, DOMAIN_CLAIMS_SCHEMA, FACT_CHECK_SCHEMA,
   ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA, SOLUTION_MODEL_SCHEMA,
-  SYNTHESIS_SCHEMA, VERIFICATION_SCHEMA
+  SYNTHESIS_SCHEMA, validateExecutionApproval, VERIFICATION_SCHEMA
 } from "./contracts.js";
-import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
+import { COGNITIVE_PROVIDERS } from "./provider-adapters.js";
+import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
 import { modelPolicy } from "./model-policy.js";
 import {
   adjudicationPrompt, domainPrompt, factCheckPrompt, packetHash, PROMPT_VERSIONS,
@@ -94,16 +95,18 @@ function profilesForPackets(policy, role, run, packets, options = {}) {
   return candidates.filter((profile, index) => index === 0 || transmittedPackets(run, profile.provider, primaryPackets).length === primaryPackets.length);
 }
 
+function validateEvidenceRoute(run, packets, profile) {
+  if (run.executionPacketManifest && run.executionPacketManifest.qualificationHash !== qualificationHash(run.packets)) {
+    throw Object.assign(new Error("Approved evidence changed after packet qualification"), { fatal: true });
+  }
+  try { validateProviderEvidence(run, packets, profile.provider); }
+  catch (error) { throw Object.assign(error, { fatal: true }); }
+}
+
 function generateWithEvidence(client, run, stage, packets, request) {
   return client.generate({
     ...request,
-    validateRoute: (profile) => {
-      if (run.executionPacketManifest && run.executionPacketManifest.qualificationHash !== qualificationHash(run.packets)) {
-        throw Object.assign(new Error("Approved evidence changed after packet qualification"), { fatal: true });
-      }
-      try { validateProviderEvidence(run, packets, profile.provider); }
-      catch (error) { throw Object.assign(error, { fatal: true }); }
-    },
+    validateRoute: (profile) => validateEvidenceRoute(run, packets, profile),
     onTransmission: (profile) => recordTransmission(run, stage, profile, packets)
   });
 }
@@ -499,6 +502,32 @@ function localInvalidVerification(claim, sourceUnits) {
     checkedSourceUnitIds: claim.sourceUnitIds.filter((id) => !unknown.includes(id)), conflictingSourceUnitIds: [],
     quoteStatus: "UNSUPPORTED", mappingStatus: "NOT_CHECKED", scopeStatus: "NOT_CHECKED"
   };
+}
+
+function primaryClaimVerificationRequest(run, policy, claim, claimPackets) {
+  const [profile, ...fallbackProfiles] = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] });
+  return { profile, fallbackProfiles, prompt: verificationPrompt(claim, allUnits(claimPackets)), schemaName: "claim_verification",
+    schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification, useProtectedHeadroom: true };
+}
+
+// This measures a supplied candidate, not an upper bound on claims a provider could generate later.
+export function measureOfflineClaimVerification(run, claim, { policy } = {}) {
+  validateExecutionPacketManifest(run);
+  validateExecutionApproval(run.approval, run);
+  if (!COGNITIVE_PROVIDERS.includes(claim?.extractor?.provider) || !Array.isArray(claim.sourceUnitIds) || !claim.sourceUnitIds.length
+    || !Array.isArray(claim.evidenceQuotes) || !claim.evidenceQuotes.length || localInvalidVerification(claim, allUnits(run.packets))) {
+    throw new Error("Offline claim verification requires a candidate with valid citations in approved evidence");
+  }
+  const packets = selectPacketUnits(run.packets, claim.sourceUnitIds);
+  const { profile, fallbackProfiles, prompt, schemaName, schema, promptVersion } = primaryClaimVerificationRequest(run, policy, claim, packets);
+  const routes = [profile, ...fallbackProfiles].map((route) => {
+    validateEvidenceRoute(run, packets, route);
+    const attempt = { profile: route, prompt, schemaName, schema, preserveEvidence: true };
+    return { profileId: route.id, provider: route.provider, model: route.model,
+      normal: describeRenderedAttempt(renderProviderAttempt(attempt)),
+      repair: describeRenderedAttempt(renderProviderAttempt({ ...attempt, repair: true })) };
+  });
+  return { schemaName, promptVersion, routes };
 }
 
 function verificationRecord(claim, profile, result, attempt, allowedSourceUnitIds = claim.sourceUnitIds) {
@@ -1065,8 +1094,8 @@ export async function executeCognitiveRun(run, options = {}) {
       const claimPackets = citedPackets();
       let checked;
       try {
-        const verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, claimPackets, { excludeProviders: [claim.extractor.provider] });
-        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, { profile: verifierProfiles[0], fallbackProfiles: verifierProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.verification, useProtectedHeadroom: true });
+        const request = primaryClaimVerificationRequest(run, policy, claim, claimPackets);
+        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, request);
       } catch (error) {
         rethrowFatal(error);
         history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Independent verification unavailable: ${classifyCognitiveFailure(error).code}.`, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY"));

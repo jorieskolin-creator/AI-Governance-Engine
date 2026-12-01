@@ -3,6 +3,7 @@ const FAILURE_RULES = Object.freeze([
   { code: "ORCHESTRATION_LEASE_LOST", retryDisposition: "DO_NOT_RETRY", test: (error) => error?.failureCode === "ORCHESTRATION_LEASE_LOST" },
   { code: "ORCHESTRATION_CHECKPOINT_FAILED", retryDisposition: "DO_NOT_RETRY", test: (error) => error?.failureCode === "ORCHESTRATION_CHECKPOINT_FAILED" },
   { code: "EXECUTION_PLAN_ATTEMPT_MISMATCH", retryDisposition: "REQUIRES_REPLAN", test: (error) => error?.failureCode === "EXECUTION_PLAN_ATTEMPT_MISMATCH" },
+  { code: "COGNITIVE_PLAN_INFEASIBLE", retryDisposition: "REQUIRES_REPLAN", test: (error) => error?.failureCode === "COGNITIVE_PLAN_INFEASIBLE" },
   { code: "PROVIDER_TIMEOUT", retryDisposition: "RETRY_WITH_NEW_REQUEST", test: (error) => error?.name === "TimeoutError" || /timed out|timeout/i.test(String(error?.message ?? "")) },
   { code: "MODEL_ROUTE_UNAVAILABLE", retryDisposition: "REQUIRES_CONFIGURATION", test: (error) => /credential|approved model profile|required .*route|governance route/i.test(String(error?.message ?? "")) },
   { code: "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED", retryDisposition: "REQUIRES_NEW_BUDGET", test: (error) => error?.failureCode === "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED" },

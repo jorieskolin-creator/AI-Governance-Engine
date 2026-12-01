@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { confirmPreflightDossier, createPreflight, publicPreflightView, validateExecutionPacketManifest } from "../src/cognitive/preflight.js";
 import { validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { executeCognitiveRun } from "../src/cognitive/pipeline.js";
+import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
 import { modelPolicy as createModelPolicy } from "../src/cognitive/model-policy.js";
 import { StructuredModelClient, ModelBudget } from "../src/cognitive/provider-client.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
@@ -238,6 +238,32 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   assert.equal(checkpoints.filter(({ kind }) => kind === "DOMAIN_BATCH").length, run.domainBatchProgress.length);
   assert.ok(run.domainBatchProgress.length > 6);
   assert.ok(run.stepLedger.records.every((item) => ["COMPLETED", "PARTIAL", "FAILED", "SKIPPED"].includes(item.status)));
+});
+
+test("admission uses the fixed-batch call floor and the exact opening reservation on durable safe evidence", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
+  releaseLocalEvidenceForCognitiveExecution(run);
+  run.status = "QUEUED";
+  const recovered = deserializeDurableRun(serializeDurableRun(run));
+  assert.equal(recovered.status, "QUEUED");
+  const options = { policy: modelPolicy(ALL_CREDENTIALS), knowledge: await loadKnowledgeSnapshot({ env: {} }) };
+  const plan = (budgetOptions) => checkCognitiveAdmission(recovered, { ...options, budget: new ModelBudget(budgetOptions) });
+  const allowed = plan({});
+  assert.equal(allowed.status, "NOT_RULED_OUT");
+  const domainCalls = allowed.minimumCalls.DOMAIN_ASSESSMENT;
+  assert.ok(domainCalls > 6);
+  const stageShortfall = plan({ maxCallsByStage: { DOMAIN_ASSESSMENT: domainCalls - 1 } });
+  assert.deepEqual(stageShortfall.violations, [{ stage: "DOMAIN_ASSESSMENT", metric: "CALLS", required: domainCalls, limit: domainCalls - 1 }]);
+  const lowTokens = plan({ maxTokens: 100 });
+  const result = await executeCognitiveRun(recovered, { ...options, transport: mockTransport });
+  const trace = result.cognitive.modelExecutionTrace[0];
+  assert.equal(trace.schemaName, "solution_model");
+  const required = trace.requestSize.estimatedInputTokens + trace.requestSize.reservedOutputTokens;
+  assert.deepEqual(lowTokens.violations, [{ stage: "SOLUTION_UNDERSTANDING", metric: "SINGLE_REQUEST_RESERVED_TOKENS", required, limit: 100 }]);
+  assert.equal(result.cognitive.budget.callsByStage.DOMAIN_ASSESSMENT, domainCalls);
 });
 
 test("a mid-domain failure preserves earlier verified results and leaves later work unassessed", async () => {

@@ -7,7 +7,8 @@ import { loadKnowledgeSnapshot, knowledgeManifestView } from "./knowledge/provid
 import { SAMPLE_REQUEST } from "./sample.js";
 import { validateExecutionApproval } from "./cognitive/contracts.js";
 import { confirmPreflightDossier, createPreflight, publicDiscoveryView, publicPreflightView, validateExecutionPacketManifest } from "./cognitive/preflight.js";
-import { executeCognitiveRun } from "./cognitive/pipeline.js";
+import { checkCognitiveAdmission, executeCognitiveRun } from "./cognitive/pipeline.js";
+import { ModelBudget } from "./cognitive/provider-client.js";
 import { acquisitionAssistancePolicy, MODEL_POLICY_VIEW_VERSION, modelPolicy, modelPolicyReadiness, publicModelPolicy, publicModelRoleSlots, requiredGovernanceProviders } from "./cognitive/model-policy.js";
 import { createRunStore } from "./cognitive/run-persistence.js";
 import { recheckDiscovery } from "./cognitive/discovery-recheck.js";
@@ -164,6 +165,30 @@ async function withIntakeMutation(run, operation) {
   finally { intakeMutations.delete(run.id); }
 }
 
+function newExecutionBudget() {
+  return new ModelBudget({
+    maxCalls: positiveEnvNumber("COGNITIVE_MAX_CALLS_PER_RUN", 180),
+    maxTokens: positiveEnvNumber("COGNITIVE_MAX_TOKENS_PER_RUN", 1500000),
+    maxMs: positiveEnvNumber("COGNITIVE_MAX_RUN_MS", 900000)
+  });
+}
+
+function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
+  let feasibility;
+  try { feasibility = checkCognitiveAdmission(run, { knowledge, policy, budget }); }
+  catch (error) {
+    if (safeFailureCode(error) === "MODEL_ROUTE_UNAVAILABLE") error.statusCode ??= 503;
+    throw error;
+  }
+  if (feasibility.status === "NOT_RULED_OUT") return;
+  const { stage, metric, required, limit } = feasibility.violations[0];
+  const scope = stage === "RUN" ? "Whole run" : stage.replaceAll("_", " ").toLowerCase();
+  const resource = metric === "CALLS" ? "calls" : "reserved request tokens";
+  throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${scope}: requires at least ${required} ${resource}; limit ${limit}. Review a narrower assessment scope or request a separately approved allowance.`), {
+    statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE", feasibility
+  });
+}
+
 async function enqueueCognitiveRun(run, request, expectedSnapshotHash) {
   if (!rateAllowed(request)) throw Object.assign(new Error("Cognitive assessment rate limit exceeded"), { statusCode: 429 });
   if (run.status !== "AWAITING_TRANSMISSION_APPROVAL") throw Object.assign(new Error(`Run cannot execute from status ${run.status}`), { statusCode: 409 });
@@ -185,10 +210,13 @@ async function enqueueCognitiveRun(run, request, expectedSnapshotHash) {
   }
   if (!await runStore.acquireLease(run.id)) throw Object.assign(new Error("Run execution is already owned by another worker"), { statusCode: 409 });
   try {
-    run.declarationComparison = validateDeclarationComparison(
+    const declarationComparison = validateDeclarationComparison(
       buildDeclarationComparison(run.approvedIntake, run.localSourceUnits ?? [], run.registeredSources), run.approvedIntake
     );
-    run.dossier = structuredClone(run.approvedIntake.effectiveDossier);
+    const dossier = structuredClone(run.approvedIntake.effectiveDossier);
+    assertCognitiveAdmission({ ...run, dossier, approval, declarationComparison }, policy);
+    run.declarationComparison = declarationComparison;
+    run.dossier = dossier;
     run.solutionProfile = structuredClone(run.approvedIntake.solutionProfile);
     run.approval = approval;
     run.stepLedger = createCognitiveStepLedger();
@@ -227,9 +255,13 @@ async function startClaimedCognitiveRun(run) {
   void (async () => {
     let cancelled = false;
     try {
+      // Recheck against this worker's actual limits, including jobs queued before admission checks existed.
+      const budget = newExecutionBudget();
+      assertCognitiveAdmission(run, policy, budget);
       await executeCognitiveRun(run, {
         knowledge,
         policy,
+        budget,
         signal: controller.signal,
         onCheckpoint: async ({ step, status, kind }) => {
           if (!await runStore.renewLease(run.id)) throw Object.assign(new Error("Cognitive execution lease could not be renewed"), { failureCode: "ORCHESTRATION_LEASE_LOST", fatal: true });
@@ -237,12 +269,7 @@ async function startClaimedCognitiveRun(run) {
           const event = kind === "DOMAIN_BATCH" ? "cognitive_batch_checkpoint" : "cognitive_step_checkpoint";
           logOperational(status === "FAILED" ? "ERROR" : status === "PARTIAL" ? "WARN" : "INFO", event, { runId: run.id, runStatus: run.status, runStage: run.stage, step, stepStatus: status });
         },
-        domainConcurrency: positiveEnvNumber("COGNITIVE_MAX_CONCURRENCY", 3),
-        budgets: {
-          maxCalls: positiveEnvNumber("COGNITIVE_MAX_CALLS_PER_RUN", 180),
-          maxTokens: positiveEnvNumber("COGNITIVE_MAX_TOKENS_PER_RUN", 1500000),
-          maxMs: positiveEnvNumber("COGNITIVE_MAX_RUN_MS", 900000)
-        }
+        domainConcurrency: positiveEnvNumber("COGNITIVE_MAX_CONCURRENCY", 3)
       });
     } catch (error) {
       const failure = classifyCognitiveFailure(error);
@@ -251,7 +278,8 @@ async function startClaimedCognitiveRun(run) {
       run.stage = run.status;
       run.failureCode = failure.code;
       run.retryDisposition = failure.retryDisposition;
-      run.error = cancelled ? "Cognitive analysis was cancelled." : "Cognitive analysis could not complete safely.";
+      run.error = cancelled ? "Cognitive analysis was cancelled."
+        : failure.code === "COGNITIVE_PLAN_INFEASIBLE" ? error.message : "Cognitive analysis could not complete safely.";
       run.trace.push({ stage: run.stage, status: run.status, at: new Date().toISOString(), failureCode: run.failureCode, retryDisposition: run.retryDisposition, error: run.error });
     }
     try { await runStore.releaseRawEvidence(run, cancelled ? { checkpoint: false } : { leaseOwner: runStore.instanceId }); }
@@ -720,6 +748,7 @@ const server = http.createServer(async (request, response) => {
       try {
         try { validateExecutionPacketManifest(run); }
         catch (error) { throw Object.assign(error, { statusCode: 409 }); }
+        assertCognitiveAdmission(run, modelPolicy());
         prepareInterruptedRunRestart(run, input);
         await runStore.checkpoint(run, { leaseOwner: runStore.instanceId });
       } finally { await runStore.releaseLease(run.id); }
@@ -758,7 +787,8 @@ const server = http.createServer(async (request, response) => {
       error: status === 500 ? "Assessment failed safely" : error.message,
       failureCode,
       detail: process.env.NODE_ENV === "production" ? undefined : error.message,
-      readiness: failureCode === "MODEL_ROUTE_UNAVAILABLE" ? modelPolicyReadiness(modelPolicy()) : undefined
+      readiness: failureCode === "MODEL_ROUTE_UNAVAILABLE" ? modelPolicyReadiness(modelPolicy()) : undefined,
+      feasibility: failureCode === "COGNITIVE_PLAN_INFEASIBLE" ? error.feasibility : undefined
     });
   }
 });

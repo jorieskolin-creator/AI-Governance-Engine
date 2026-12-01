@@ -6,7 +6,7 @@ import {
   ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA, SOLUTION_MODEL_SCHEMA,
   SYNTHESIS_SCHEMA, VERIFICATION_SCHEMA
 } from "./contracts.js";
-import { ModelBudget, StructuredModelClient } from "./provider-client.js";
+import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
 import { modelPolicy } from "./model-policy.js";
 import {
   adjudicationPrompt, domainPrompt, factCheckPrompt, packetHash, PROMPT_VERSIONS,
@@ -796,20 +796,9 @@ async function runFactCheck({ client, policy, run, synthesis, lockedFindings, pr
   return { profile: checked.profile, value: checked.value };
 }
 
-export async function executeCognitiveRun(run, options = {}) {
-  const { maxDomainClaimsPerBatch } = options;
-  if (maxDomainClaimsPerBatch !== undefined && (!Number.isSafeInteger(maxDomainClaimsPerBatch) || maxDomainClaimsPerBatch < 1 || maxDomainClaimsPerBatch === Number.MAX_SAFE_INTEGER)) {
-    throw new Error("Invalid domain batch claim bound");
-  }
-  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
-  const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
-  const failedStages = []; const verificationRecords = []; const findingLockRecords = []; const adjudicatedClaims = []; const unresolvedClaims = []; const reanalysisTrace = []; const integrityIncidents = [];
-  const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
+function assessmentPromptContext(run, sourceUnits) {
   const declaredDocumentation = run.approvedIntake?.declaredDocumentation ?? null;
   const declarationComparison = run.declarationComparison ? validateDeclarationComparison(run.declarationComparison, run.approvedIntake) : null;
-  if (run.approvedIntake) validateExecutionPacketManifest(run);
-  else validatePacketEvidence(run);
-  const sourceUnits = allUnits(run.packets);
   const comparisonSummary = createSafeComparisonSummary(declarationComparison, {
     registeredSources: run.registeredSources,
     packetSourceUnits: sourceUnits
@@ -835,6 +824,68 @@ export async function executeCognitiveRun(run, options = {}) {
     dataSources: declaredDocumentation.dataSources.map(({ categories, usageRights, quality, restrictions }) => ({ categories, usageRights, quality, restrictions })),
     riskScenarios: declaredRisks
   } : null;
+  return { declaredDocumentation, declarationComparison, declaredRisks, declarationContext, comparisonSummary };
+}
+
+function openingSolutionRequest(run, policy, { declarationContext, comparisonSummary }) {
+  const [profile, ...fallbackProfiles] = profilesForPackets(policy, "SOLUTION_UNDERSTANDING", run, run.packets, { requireAll: false });
+  const packets = transmittedPackets(run, profile.provider);
+  const request = { profile, fallbackProfiles, prompt: solutionPrompt(run.dossier, packets, declarationContext, comparisonSummary),
+    schemaName: "solution_model", schema: SOLUTION_MODEL_SCHEMA, packetHash: packetHash(packets), promptVersion: PROMPT_VERSIONS.solution };
+  return { packets, request };
+}
+
+function assessmentStagePackets(run) {
+  return run.domainStagePackets ? validateDomainStagePacketManifest(run.domainStagePackets)
+    : buildDomainStagePackets({ packets: run.packets, dlpFindings: run.dlpFindings, sourceIngestion: run.sourceIngestion });
+}
+
+// Check necessary conditions for the fixed-batch pipeline that will actually run. A passing check
+// is not a reservation or a proof: verification, adjudication and final prompts depend on responses.
+export function checkCognitiveAdmission(run, { knowledge, policy, budget }) {
+  validateExecutionPacketManifest(run);
+  const sourceUnits = allUnits(run.packets);
+  const { routes } = localRouting(sourceUnits);
+  const { domains } = assessmentStagePackets(run);
+  const domainBatches = Object.keys(DOMAINS).reduce((total, domain) => {
+    if (!rawPacketsForDomain(run, routes, domain, domains[domain]).length) return total;
+    return total + batches(assessmentWorkItems(knowledge, run.dossier, domain)).length;
+  }, 0);
+  // Semantic routing can degrade to local routing, so it is not counted as mandatory.
+  const minimumCalls = { SOLUTION_UNDERSTANDING: 1, DOMAIN_ASSESSMENT: domainBatches, SYNTHESIS: 1, FACT_CHECK: 1 };
+  const violations = [];
+  const check = (stage, metric, required, limit) => {
+    if (limit != null && required > limit) violations.push({ stage, metric, required, limit });
+  };
+  const total = Object.values(minimumCalls).reduce((sum, calls) => sum + calls, 0);
+  // reserve() admits the next integer call while the pre-attempt count is below the configured cap.
+  const callLimit = (cap) => cap == null ? undefined : Math.ceil(cap);
+  check("RUN", "CALLS", total, callLimit(budget.maxCalls));
+  for (const [stage, count] of Object.entries(minimumCalls)) check(stage, "CALLS", count, callLimit(budget.maxCallsByStage[stage]));
+  if (!violations.length) {
+    const { request } = openingSolutionRequest(run, policy, assessmentPromptContext(run, sourceUnits));
+    const { estimatedInputTokens, reservedOutputTokens } = renderProviderAttempt({ ...request, preserveEvidence: true }).size;
+    // Actual usage may release tokens between attempts. Check the mandatory opening reservation against its hard cap.
+    check(request.profile.role, "SINGLE_REQUEST_RESERVED_TOKENS", estimatedInputTokens + reservedOutputTokens,
+      Math.min(budget.maxTokens, budget.maxTokensByStage[request.profile.role] ?? Infinity));
+  }
+  return { status: violations.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT", minimumCalls: { RUN: total, ...minimumCalls }, violations };
+}
+
+export async function executeCognitiveRun(run, options = {}) {
+  const { maxDomainClaimsPerBatch } = options;
+  if (maxDomainClaimsPerBatch !== undefined && (!Number.isSafeInteger(maxDomainClaimsPerBatch) || maxDomainClaimsPerBatch < 1 || maxDomainClaimsPerBatch === Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Invalid domain batch claim bound");
+  }
+  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
+  const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
+  const failedStages = []; const verificationRecords = []; const findingLockRecords = []; const adjudicatedClaims = []; const unresolvedClaims = []; const reanalysisTrace = []; const integrityIncidents = [];
+  const claimRecords = new Map(); let claims = []; let lockedFindings = []; const derivedSourceUnits = [];
+  if (run.approvedIntake) validateExecutionPacketManifest(run);
+  else validatePacketEvidence(run);
+  const sourceUnits = allUnits(run.packets);
+  const promptContext = assessmentPromptContext(run, sourceUnits);
+  const { declaredDocumentation, declarationComparison, declaredRisks, comparisonSummary } = promptContext;
   run.status = "RUNNING"; run.transmissionManifest = [];
   run.stepLedger ??= createCognitiveStepLedger();
   const onCheckpoint = options.onCheckpoint ?? (async () => {});
@@ -848,11 +899,9 @@ export async function executeCognitiveRun(run, options = {}) {
   let solutionModel;
   let solutionStepStatus;
   try {
-    const solutionProfiles = profilesForPackets(policy, "SOLUTION_UNDERSTANDING", run, run.packets, { requireAll: false });
-    let solutionProfile = solutionProfiles[0];
-    const solutionPackets = transmittedPackets(run, solutionProfile.provider);
-    const generated = await generateWithEvidence(client, run, "SOLUTION_UNDERSTANDING", solutionPackets, { profile: solutionProfile, fallbackProfiles: solutionProfiles.slice(1), prompt: solutionPrompt(run.dossier, solutionPackets, declarationContext, comparisonSummary), schemaName: "solution_model", schema: SOLUTION_MODEL_SCHEMA, packetHash: packetHash(solutionPackets), promptVersion: PROMPT_VERSIONS.solution });
-    solutionProfile = generated.profile;
+    const { packets: solutionPackets, request } = openingSolutionRequest(run, policy, promptContext);
+    const generated = await generateWithEvidence(client, run, "SOLUTION_UNDERSTANDING", solutionPackets, request);
+    const solutionProfile = generated.profile;
     const candidate = normalizeSolutionCandidates(run.dossier, generated.value, allUnits(solutionPackets));
     const observed = candidate.candidateFacts.filter((item) => item.status === "CANDIDATE");
     if (observed.length) {
@@ -882,9 +931,7 @@ export async function executeCognitiveRun(run, options = {}) {
   await finishOrchestrationStep(run, "SOLUTION_UNDERSTANDING", solutionStepStatus, { outputHash: solutionModel.hash }, onCheckpoint);
 
   stage(run, "PACKET_ROUTING", "RUNNING"); const routing = localRouting(sourceUnits);
-  const stagePacketManifest = run.domainStagePackets
-    ? validateDomainStagePacketManifest(run.domainStagePackets)
-    : buildDomainStagePackets({ packets: run.packets, dlpFindings: run.dlpFindings, sourceIngestion: run.sourceIngestion });
+  const stagePacketManifest = assessmentStagePackets(run);
   run.domainStagePackets = stagePacketManifest;
   await beginOrchestrationStep(run, "PACKET_ROUTING", onCheckpoint);
   if (routing.ambiguous.length) {

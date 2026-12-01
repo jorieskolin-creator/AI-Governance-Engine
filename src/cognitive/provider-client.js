@@ -1,7 +1,7 @@
 import { sha256, stableStringify } from "../core/hash.js";
 import { redactText, screenSensitiveValue } from "../core/privacy.js";
 import { classifyCognitiveFailure } from "./failure-policy.js";
-import { assertStrictSchema, normalizeProviderResponse, providerHeaders, readProviderUsage, serializeProviderRequest } from "./provider-adapters.js";
+import { assertStrictSchema, normalizeProviderResponse, providerHeaders, readProviderResponseModel, readProviderUsage, serializeProviderRequest } from "./provider-adapters.js";
 
 function parseJson(value, label) {
   try { return JSON.parse(value); }
@@ -63,12 +63,12 @@ async function providerRequest(profile, credential, request, signal) {
   }) ?? {};
   const usage = readProviderUsage(profile.provider, body);
   if (!response.ok) throw Object.assign(new Error(`Provider request failed with HTTP ${response.status}`), { statusCode: response.status, usage });
-  let normalized;
   try {
-    normalized = normalizeProviderResponse(profile.provider, body);
+    const normalized = normalizeProviderResponse(profile.provider, body);
     return { ...normalized, value: parseJson(normalized.text, profile.provider) };
   } catch (error) {
-    throw Object.assign(error, { usage, responseModel: normalized?.responseModel });
+    const responseModel = readProviderResponseModel(profile.provider, body);
+    throw Object.assign(error, { usage, responseModel: responseModelMatches(profile.model, responseModel) ? responseModel : null });
   }
 }
 

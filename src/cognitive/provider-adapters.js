@@ -158,6 +158,12 @@ export function readProviderUsage(provider, body) {
   return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
 }
 
+export function readProviderResponseModel(provider, body) {
+  const generateContent = providerAdapter(provider).protocol === "GENERATE_CONTENT";
+  const model = generateContent ? body?.modelVersion : body?.model;
+  return typeof model === "string" ? (generateContent ? model.replace(/^models\//, "") : model) : null;
+}
+
 function responsesOutput(provider, body) {
   if (body.status === "incomplete") throw new Error(`${provider} returned incomplete structured output`);
   const content = (body.output ?? []).flatMap((item) => item.content ?? []);
@@ -167,7 +173,7 @@ function responsesOutput(provider, body) {
     : content.filter((item) => item.type === "output_text").map((item) => item.text).join("");
   return {
     text,
-    responseModel: body.model,
+    responseModel: readProviderResponseModel(provider, body),
     usage: readProviderUsage(provider, body)
   };
 }
@@ -178,7 +184,7 @@ function chatCompletionsOutput(provider, body) {
   if (choice?.message?.refusal) throw Object.assign(new Error(`${provider} refused the structured assessment request`), { refusal: true });
   return {
     text: choice?.message?.content ?? "",
-    responseModel: body.model,
+    responseModel: readProviderResponseModel(provider, body),
     usage: readProviderUsage(provider, body)
   };
 }
@@ -192,7 +198,7 @@ function generateContentOutput(provider, body) {
   if (stopReason !== "STOP") throw new Error(`${provider} returned incomplete structured output`);
   return {
     text: (candidate.content?.parts ?? []).filter((item) => !item.thought && typeof item.text === "string").map((item) => item.text).join(""),
-    responseModel: typeof body.modelVersion === "string" ? body.modelVersion.replace(/^models\//, "") : null,
+    responseModel: readProviderResponseModel(provider, body),
     usage: readProviderUsage(provider, body)
   };
 }
@@ -204,7 +210,7 @@ export function normalizeProviderResponse(provider, body) {
     if (body.stop_reason === "refusal") throw Object.assign(new Error(`${provider} refused the structured assessment request`), { refusal: true });
     if (body.stop_reason !== "end_turn") throw new Error(`${provider} returned incomplete structured output`);
     return {
-      text: (body.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join(""), responseModel: body.model,
+      text: (body.content ?? []).filter((item) => item.type === "text").map((item) => item.text).join(""), responseModel: readProviderResponseModel(provider, body),
       usage: readProviderUsage(provider, body)
     };
   }

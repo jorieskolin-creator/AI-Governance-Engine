@@ -978,6 +978,9 @@ function renderSourceIngestionExceptions(root, ingestion = latestDiscoveryContex
     details.append(el("summary", "", `Automatically skipped ${skipped.length} Finder metadata file(s)`), list);
     root.append(details);
   }
+  if (items.some(({ disposition, path, format }) => disposition === "PARSED" && (format === "DOCX" || /\/readme(?:\.[^/]+)?$/i.test(path)))) {
+    root.append(el("p", "field-hint", "Context Only describes the assessment evidence role, not local Intake extraction. If a nested README or Word brief did not contribute the project name or purpose, review the declaration and the selected project. For multiple projects, select the intended project folder, include relevant standalone documents, and review the new scope. You can also enter the missing details yourself."));
+  }
   const exceptions = items.filter((item) => item.reasonCode !== MACOS_METADATA_REASON && (item.disposition !== "PARSED" || item.limitedEvidenceRole));
   if (!exceptions.length) return;
   const details = el("details", "discovery-candidate-details");

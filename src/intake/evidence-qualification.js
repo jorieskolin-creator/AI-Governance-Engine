@@ -208,6 +208,73 @@ export function localDeclarationText(unit) {
   return lines.join("\n");
 }
 
+const localBriefPurpose = /^\s*(?:[-*]\s*)?(?:intended purpose|intended use|purpose)\s*[:=]\s*(.+?)\s*$/i;
+const localBriefTitle = /^(.{2,140}?)\s*[:–—-]\s*(?:intended use|intended purpose|purpose)(?: brief)?$/i;
+const subjectKey = (name) => String(name ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const usableSubject = (name) => distinctiveSolutionName(name) && name.length <= 140
+  && !/^(?:your|example|sample|template|placeholder|insert|tbd|untitled|getting started|welcome|how to)\b|[\[\]{}<>]/i.test(name);
+const directory = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+
+function briefDeclaration(unit) {
+  const word = unit.format === "DOCX";
+  const lines = localDeclarationText(unit).split("\n").filter((line) => word || !/^(?: {4}| {0,3}\t)/.test(line))
+    .map((line) => line.trim()).filter(Boolean);
+  const [first = ""] = lines;
+  const referenceIndex = word ? lines.findIndex(isReferenceHeading) : -1;
+  const body = referenceIndex === -1 ? lines : lines.slice(0, referenceIndex);
+  const labels = body.map((line) => line.match(explicitSolutionLabel)?.[1]).filter(Boolean);
+  const heading = word ? first.match(localBriefTitle)?.[1] : first.match(/^#\s+(.+?)\s*#*$/)?.[1];
+  const frontLabel = first.match(explicitSolutionLabel)?.[1];
+  if (isReferenceHeading(first.replace(/^#+\s*/, "")) || !(heading || frontLabel)) return null;
+  const name = frontLabel ?? labels[0] ?? heading;
+  if (![name, ...labels, ...(heading ? [heading] : [])].every((value) => usableSubject(value) && subjectKey(value) === subjectKey(name))) return null;
+  const purposes = body.map((line) => line.match(localBriefPurpose)?.[1]).filter((value) => nonempty(value)
+    && !/^(?:tbd|to be (?:defined|determined)|placeholder|insert (?:purpose|details) here)[.!]?$/i.test(value));
+  if (!purposes.length) return null;
+  return { name, purposes, nameMethod: labels.length ? "LABELLED_VALUE" : word ? "HEADING_VALUE" : "README_TITLE" };
+}
+
+// Only add a process-local Intake projection after screening, never change a source's
+// assessment role or provider summary. Bound B1 to short, single-unit declarations.
+export function qualifyLocalIntakeBriefs(localUnits) {
+  const byPath = new Map();
+  for (const unit of localUnits) {
+    if (!byPath.has(unit.path)) byPath.set(unit.path, []);
+    byPath.get(unit.path).push(unit);
+  }
+  const singleCleanUnit = (units) => units.length === 1 && units[0].content.length <= 6000 && !units[0].sensitivity.length
+    && !/\[REDACTED(?:_|\])/i.test(units[0].content);
+  const manifests = [...byPath].filter(([path, units]) => projectManifest.test(normalizedPath(path).split("/").at(-1))
+    && units[0].evidenceRole === R.IMPLEMENTATION && !isDemoImplementation(path));
+  let project = null;
+  if (manifests.length === 1) {
+    const [[path, units]] = manifests;
+    const name = /^package\.json$/i.test(path.split("/").at(-1)) && singleCleanUnit(units) ? recordObject(units[0].content)?.name : null;
+    if (usableSubject(name)) project = { directory: directory(path), name };
+  }
+  const rootReadmes = [...byPath].filter(([path, units]) => isRootReadme(path) && units[0].evidenceRole === R.SOLUTION_DECLARATION);
+  const rootReadmeUnits = rootReadmes[0]?.[1];
+  const rootBrief = rootReadmes.length === 1 && singleCleanUnit(rootReadmeUnits) ? briefDeclaration(rootReadmeUnits[0]) : null;
+  const rootAmbiguous = rootReadmes.length > 1 || Boolean(project && rootReadmes.length
+    && (project.directory || rootBrief && subjectKey(rootBrief.name) !== subjectKey(project.name)));
+  const docs = [...byPath].filter(([path, [unit]]) => unit.format === "DOCX" || unit.format === "TEXT" && path.includes("/") && rootReadme.test(path.split("/").at(-1)));
+  const candidates = docs.map(([path, units]) => {
+    const unit = units[0];
+    const declaration = [R.CONTEXT_ONLY, R.SOLUTION_DECLARATION].includes(unit.evidenceRole) && !testPath.test(path)
+      && !isDemoImplementation(path) && singleCleanUnit(units) ? briefDeclaration(unit) : null;
+    return { path, units, declaration, word: unit.format === "DOCX" };
+  });
+  const docxSubjects = new Set(candidates.filter(({ word }) => word).map(({ declaration }) => declaration && subjectKey(declaration.name)).filter(Boolean));
+  for (const { path, units, declaration, word } of candidates) {
+    // Do not choose between possible roots or between distinct standalone subjects.
+    const matchesProject = project && !rootAmbiguous && declaration && subjectKey(project.name) === subjectKey(declaration.name);
+    const matchesRootBrief = !manifests.length && declaration && rootBrief && subjectKey(rootBrief.name) === subjectKey(declaration.name);
+    const standalone = !manifests.length && !rootReadmes.length && docxSubjects.size === 1;
+    const admitted = declaration && (word ? matchesProject || matchesRootBrief || standalone : matchesProject && directory(path) === project.directory);
+    for (const unit of units) unit.localIntakeBrief = admitted ? declaration : null;
+  }
+}
+
 export function hasValidEvidenceQualification(unit) {
   if (!Object.hasOwn(PROFILES, unit?.evidenceRole)) return false;
   const [subject, ceiling] = PROFILES[unit.evidenceRole];
@@ -226,6 +293,7 @@ export function permitsLocalDeclaration(unit) {
 }
 
 export function permitsLocalIntake(unit) {
+  if (unit && Object.hasOwn(unit, "localIntakeBrief")) return unit.localIntakeBrief !== null;
   if (permitsLocalDeclaration(unit)) return true;
   if (!unit || unit.media || unit.ocr && unit.ocr.qualificationState !== "QUALIFIED") return false;
   return (unit.evidenceRole == null || unit.evidenceRole === R.IMPLEMENTATION && hasValidEvidenceQualification(unit)) && isRootProjectManifest(unit.path);

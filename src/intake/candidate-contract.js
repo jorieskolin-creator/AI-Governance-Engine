@@ -66,6 +66,7 @@ function extractionMethod(field, unit) {
   const locator = unit.locator ?? "";
   const path = unit.path?.toLowerCase() ?? "";
   const rule = intakeSearchField(field.id);
+  if (field.id === "name" && unit.localIntakeBrief) return unit.localIntakeBrief.nameMethod;
   if (unit.ocr) return "LOCAL_OCR";
   if (field.id === "name" && /^html:title(?:;lines:\d+-\d+)?$/.test(locator) && htmlArchitectureTitleName(unit.content)) return "HTML_ARCHITECTURE_TITLE";
   if (field.id === "name" && /^page:1;heading:1(?:;lines:\d+-\d+)?$/.test(locator) && unit.format === "PDF") return "PDF_DOCUMENT_TITLE";

@@ -290,6 +290,9 @@ footer { border-top: 1px solid var(--line); padding: 24px 4vw; color: var(--mute
 .report-table { width: 100%; border-collapse: collapse; min-width: 820px; }
 .report-table th, .report-table td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: 12px; font-size: .72rem; line-height: 1.45; }
 .report-table th { background: #e9eee9; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; font-size: .62rem; }
+.criterion-table { min-width: 0; }
+.workspace-criterion-outcomes { margin-top: 16px; }
+.workspace-criterion-outcomes summary { cursor: pointer; font-weight: 700; }
 .report-domain-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 13px; }
 .report-domain-head > div { display: flex; align-items: center; gap: 10px; }
 .report-domain-head h3, .authority-head h3 { margin: 0; font-size: .9rem; }

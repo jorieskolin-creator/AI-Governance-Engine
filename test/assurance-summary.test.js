@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { assessSolution } from "../src/engine.js";
 import { buildTransitionBoundary } from "../src/core/assurance-summary.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
-import { standaloneReportHtml, REPORT_VERSION } from "../public/report.js";
+import { criterionOutcomeRows, criterionOutcomesMarkup, standaloneReportHtml, REPORT_VERSION } from "../public/report.js";
 
 function request(overrides = {}) {
   const value = structuredClone(SAMPLE_REQUEST);
@@ -34,6 +34,28 @@ test("v1 includes complete case context and a deterministic lifecycle boundary",
   assert.equal(result.assessmentIntake.version, "assessment-intake-1.3.0");
   assert.ok(result.assessmentIntake.questionnaire.answers.length > 0);
   assert.ok(result.assuranceSummary.caseProfile.classificationScreening.length > 0);
+});
+
+test("criterion outcomes stay conservative when exact locks or execution evidence are missing", () => {
+  const entry = { objectId: "CTRL-EXAMPLE", kind: "CONTROL", domain: "A", status: "ASSESSED", evidenceStatus: "CLAIM_PROPOSED" };
+  const pkg = { coverageMatrix: { entries: [
+    { ...entry, title: "<sample criterion>", evidenceStatus: "NO_EVIDENCE_FOUND" },
+    { ...entry, objectId: "EXAMPLE-QUESTION", kind: "ASSESSMENT", parentId: entry.objectId },
+    { ...entry, objectId: "EXAMPLE-UNBOUND", status: "UNKNOWN", evidenceStatus: "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" },
+    { ...entry, objectId: "EXAMPLE-LEGACY", status: "UNKNOWN", evidenceStatus: null }
+  ], domainStatus: { A: "COMPLETED" } }, cognitive: { lockedFindings: [
+    { domains: ["A"], controlIds: [entry.objectId], statement: "Fixture-only finding prose" },
+    { domains: ["B"], assessmentObjectIds: ["EXAMPLE-QUESTION"] }
+  ] } };
+  assert.deepEqual(criterionOutcomeRows(pkg).map(({ outcome }) => outcome), [
+    "No supported result recorded — search not established", "Provisional claim — no locked finding",
+    "No local evidence binding for this item", "Unknown — outcome not established"
+  ]);
+  const html = criterionOutcomesMarkup(pkg);
+  assert.match(html, /&lt;sample criterion&gt;/);
+  assert.doesNotMatch(html, /Fixture-only finding prose|<sample criterion>|EXAMPLE-QUESTION/);
+  assert.equal(criterionOutcomeRows({ ...pkg, cognitive: {} })[1].outcome, "Claim proposed — lock outcome not recorded");
+  assert.equal(criterionOutcomesMarkup({ ...pkg, cognitive: null }), "");
 });
 
 test("deployment targets use the production boundary label", async () => {

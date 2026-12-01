@@ -1,6 +1,6 @@
 import { sanitizeRestrictedText, sanitizeRestrictedValue } from "./content-policy.js";
 
-export const REPORT_VERSION = "assurance-report-1.5.0";
+export const REPORT_VERSION = "assurance-report-1.6.0";
 
 const array = (value) => Array.isArray(value) ? value : [];
 const label = (value) => String(value ?? "").replaceAll("_", " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -88,6 +88,58 @@ function criterionCoverage(pkg) {
   const failed = mandatory.filter(({ status }) => status === "FAILED").length;
   const humanReview = mandatory.length - machine.length;
   return `${mandatory.length} mandatory item(s): ${unknown} unknown, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
+}
+
+const criterionMappings = {
+  REQUIREMENT: "requirementIds", CONTROL: "controlIds", ANTIPATTERN: "antiPatternIds",
+  ASSESSMENT: "assessmentObjectIds", FINDING: "findingDefinitionIds"
+};
+const criterionKey = (domain, kind, id) => `${domain}:${kind}:${id}`;
+const budgetStops = new Set(["COGNITIVE_BUDGET_EXHAUSTED", "COGNITIVE_PROTECTED_HEADROOM", "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED"]);
+
+export function criterionOutcomeRows(pkg) {
+  const cognitive = pkg.cognitive;
+  if (!cognitive) return [];
+  const matrix = pkg.coverageMatrix ?? cognitive.coverageMatrix;
+  const attempts = new Map();
+  for (const { schemaName, status } of array(cognitive.modelExecutionTrace)) {
+    const domain = /^domain_([a-f])_claims$/.exec(schemaName)?.[1].toUpperCase();
+    if (domain) attempts.set(domain, attempts.get(domain) === "COMPLETED" ? "COMPLETED" : status);
+  }
+  const locked = new Set();
+  for (const finding of array(cognitive.lockedFindings)) {
+    for (const domain of array(finding.domains)) {
+      for (const [kind, field] of Object.entries(criterionMappings)) {
+        for (const id of array(finding[field])) locked.add(criterionKey(domain, kind, id));
+      }
+    }
+  }
+  return array(matrix?.entries).map(({ objectId, title, kind, domain, status, evidenceStatus }) => {
+    let outcome = "Unknown — outcome not established";
+    if (status === "NOT_APPLICABLE") outcome = "Not applicable to the lifecycle scope";
+    else if (status === "HUMAN_INTERPRETATION_REQUIRED") outcome = "Human interpretation required";
+    else if (status === "FAILED") outcome = budgetStops.has(evidenceStatus) ? "Deferred by a budget limit" : "Assessment failed";
+    else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
+    else if (evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING") outcome = "No local evidence binding for this item";
+    else if (status === "ASSESSED" && evidenceStatus === "CLAIM_PROPOSED") {
+      if (locked.has(criterionKey(domain, kind, objectId))) outcome = "Independently verified work recorded";
+      else outcome = Array.isArray(cognitive.lockedFindings) ? "Provisional claim — no locked finding" : "Claim proposed — lock outcome not recorded";
+    } else if (status === "ASSESSED" && evidenceStatus === "NO_EVIDENCE_FOUND") {
+      // Fixed execution uses the same matrix marker for no packet and for a successful search with no retained claim.
+      if (attempts.get(domain) === "COMPLETED") outcome = "Searched in a bounded batch — no supported result retained";
+      else if (Array.isArray(cognitive.modelExecutionTrace) && !attempts.has(domain) && matrix.domainStatus?.[domain] === "COMPLETED") {
+        outcome = "No eligible evidence routed";
+      } else outcome = "No supported result recorded — search not established";
+    }
+    return { objectId, title, kind, domain, outcome };
+  });
+}
+
+export function criterionOutcomesMarkup(pkg) {
+  const rows = criterionOutcomeRows(pkg);
+  if (!rows.length) return "";
+  const body = rows.map(({ title, kind, domain, outcome }) => `<tr><td>${escapeHtml(domain)}</td><td>${escapeHtml(title)}<small class="report-trace">${escapeHtml(label(kind))}</small></td><td>${escapeHtml(outcome)}</td></tr>`).join("");
+  return `<p class="report-lead">These are work outcomes, not control passes or verified negative findings. A budget limit may stop a first attempt or a retry. Only coverage status is shown here, not finding content.</p><div class="report-table-scroll"><table class="report-table criterion-table"><thead><tr><th scope="col">Domain</th><th scope="col">Criterion</th><th scope="col">Recorded outcome</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
 export function assessmentStatusRows(pkg) {
@@ -269,7 +321,9 @@ function reportBodyMarkup(pkg) {
   const executiveGaps = array(summary.executiveGapGroups).length ? summary.executiveGapGroups : summary.blockingFindings;
   const blockers = section("09", "Confidence and progression conditions", "Blocking Gaps and Unknowns", listItems(array(executiveGaps), "No blocking gap or unknown was recorded for the declared transition."));
   const limitations = section("13", "Scope and interpretation", "Limitations", listItems(array(summary.limitations).map((text) => ({ text })), "No additional limitation was recorded."));
-  return `<div class="assurance-report">${decisionMarkup(pkg, summary)}${caseProfileMarkup(summary)}${documentationMarkup(summary, pkg.assessmentIntake)}${boundaryMarkup(summary)}${interpretationMarkup(summary)}${gatesMarkup(summary)}${domainsMarkup(summary)}${strengths}${blockers}${actionsMarkup(pkg, summary)}${authorityMarkup(summary)}${auditMarkup(pkg, summary)}${limitations}</div>`;
+  const criteria = criterionOutcomesMarkup(pkg);
+  const appendix = criteria ? section("14", "Coverage appendix", "Criterion Outcomes", criteria) : "";
+  return `<div class="assurance-report">${decisionMarkup(pkg, summary)}${caseProfileMarkup(summary)}${documentationMarkup(summary, pkg.assessmentIntake)}${boundaryMarkup(summary)}${interpretationMarkup(summary)}${gatesMarkup(summary)}${domainsMarkup(summary)}${strengths}${blockers}${actionsMarkup(pkg, summary)}${authorityMarkup(summary)}${auditMarkup(pkg, summary)}${limitations}${appendix}</div>`;
 }
 
 export function renderAssuranceSummary(root, pkg) {

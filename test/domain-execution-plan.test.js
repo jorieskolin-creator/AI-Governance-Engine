@@ -12,6 +12,8 @@ import { confirmPreflightDossier, createPreflight } from "../src/cognitive/prefl
 import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
 import { ModelBudget, renderProviderAttempt } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "../src/cognitive/budget-review.js";
+import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
@@ -528,6 +530,40 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   assert.notEqual(plan.manifestHash, constrained.manifestHash);
   const repeat = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
   assert.deepEqual(repeat, plan);
+});
+
+test("reviewed scenarios price the costliest attempts, offer bounded caps, and bind a recovered run", async () => {
+  const { run, ...fixture } = await landingFixture();
+  const budget = new ModelBudget({ maxCalls: 15 }).view();
+  const stageCeilings = Object.fromEntries(["SOLUTION_UNDERSTANDING", "VERIFICATION", "DOMAIN_ASSESSMENT", "ADJUDICATION", "SYNTHESIS", "FACT_CHECK"].map((stage) =>
+    [stage, { calls: 500, tokens: 10_000_000, elapsedMs: 3_600_000 }]));
+  const limits = budgetReviewLimits(budget, { run: { calls: 500, tokens: 20_000_000, elapsedMs: 3_600_000 }, stages: stageCeilings });
+  const options = { ...fixture, budget, limits, maxDomainClaimsPerBatch: 1, maxExtraAttempts: 7 };
+  const preview = buildBudgetReview(run, options);
+  const [none, half, max] = preview.scenarios;
+  assert.deepEqual(preview.scenarios.map(({ extraAttempts }) => extraAttempts), [0, 3, 7]);
+  assert.equal(half.required.run.calls - none.required.run.calls, 3);
+  assert.equal(max.required.run.calls - none.required.run.calls, 7);
+  assert.ok(half.required.run.tokens - none.required.run.tokens > (max.required.run.tokens - none.required.run.tokens) * 3 / 7);
+  assert.ok(none.defaultShortfalls.some(({ scope, metric, limit }) => scope === "RUN" && metric === "calls" && limit === 15));
+  assert.equal(none.status, "HIGHER_BUDGET_REQUIRED");
+  assert.equal(none.offeredLimits.run.calls, none.required.run.calls);
+  assert.throws(() => approvedBudgetScenario(preview, "old-hash", none.id), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  const unavailable = buildBudgetReview(run, { ...options, limits: budgetReviewLimits(budget) });
+  assert.throws(() => approvedBudgetScenario(unavailable, unavailable.previewHash, none.id), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  assert.throws(() => budgetReviewLimits(budget, { run: { calls: 14 } }), /at least as large/);
+  const chosen = approvedBudgetScenario(preview, preview.previewHash, half.id);
+  const workerBudget = modelBudgetForReview(preview, chosen);
+  assert.deepEqual(workerBudget.remainingProtectedHeadroom(), preview.holds);
+  assert.equal(workerBudget.maxAdditionalAttempts, 3);
+  assert.equal(workerBudget.maxCalls, half.offeredLimits.run.calls);
+  run.approvedBudget = { previewHash: preview.previewHash, scenarioId: half.id };
+  releaseLocalEvidenceForCognitiveExecution(run);
+  run.status = "QUEUED";
+  const recovered = deserializeDurableRun(serializeDurableRun(run));
+  assert.deepEqual(buildBudgetReview(recovered, options), preview);
+  assert.notEqual(buildBudgetReview(recovered, { ...options, maxExtraAttempts: 8 }).previewHash, preview.previewHash);
+  assert.doesNotMatch(JSON.stringify(preview), /INSERT INTO|session-store\.js|SOURCE_PACKET/);
 });
 
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {

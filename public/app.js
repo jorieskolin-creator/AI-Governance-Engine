@@ -26,6 +26,7 @@ const ACCESS_MODES = ["UNKNOWN", "INTERNAL_ONLY", "EXTERNAL_WITH_SOLUTION_OWNER"
 let lastPackage = null;
 let sampleSources = [];
 let summaryEnabled = true;
+let reviewedBudgets = false;
 let preparedSources = null;
 const scopeExclusionDrafts = new Map();
 let activeRunId = null;
@@ -1645,7 +1646,7 @@ async function approveContent(event) {
     approvedIntakeRevision = { runId, snapshotHash: confirmed.approvedIntake.snapshotHash };
     lastApprovedSnapshotHash = confirmed.approvedIntake.snapshotHash;
     const assessmentFiles = describeAssessmentBoundFiles(confirmed.acquisitionStageCounts?.assessmentBoundFiles);
-    $("intake-approval-status").textContent = `Content approved (revision ${confirmed.approvedIntake.revision}). ${assessmentFiles} Select Start analysis when ready.`;
+    $("intake-approval-status").textContent = `Content approved (revision ${confirmed.approvedIntake.revision}). ${assessmentFiles} ${reviewedBudgets ? "Review the analysis budget when ready." : "Select Start analysis when ready."}`;
     $("start-analysis-button").disabled = false;
     $("intake-enrichment-choice").classList.add("hidden");
     updateAcquisitionActions();
@@ -1656,6 +1657,79 @@ async function approveContent(event) {
   } finally {
     $("assess-button").disabled = Boolean(approvedIntakeRevision) || !activeRunId || !latestDiscoveryContext?.sourceIngestion?.parsedCount;
   }
+}
+
+const budgetScenarioNames = { NONE: "No extra attempts", HALF: "Half of extra attempts", MAXIMUM: "Maximum extra attempts" };
+
+function displayBudgetValue(metric, value) {
+  return metric === "elapsedMs" ? `${Math.ceil(value / 1_000).toLocaleString()} s` : value.toLocaleString();
+}
+
+function requestBudgetChoice(preview) {
+  const dialog = $("budget-review-dialog");
+  const options = $("budget-review-option");
+  const eligible = preview.scenarios.filter(({ offeredLimits }) => offeredLimits);
+  const recommended = eligible.findLast(({ status }) => status === "FITS_DEFAULT") ?? eligible[0] ?? preview.scenarios[0];
+  options.replaceChildren(...preview.scenarios.map(({ id, extraAttempts }) => {
+    const option = el("option", "", `${budgetScenarioNames[id]} (${extraAttempts})`);
+    option.value = id;
+    return option;
+  }));
+  options.value = recommended.id;
+  const outcome = (scenario) => ({ FITS_DEFAULT: "Fits default caps", HIGHER_BUDGET_REQUIRED: "Higher caps available", BLOCKED: "Unavailable" })[scenario.status];
+  const scenarioList = el("ul", "compact-list");
+  for (const scenario of preview.scenarios) {
+    const { calls, tokens, elapsedMs } = scenario.required.run;
+    scenarioList.append(el("li", "", `${budgetScenarioNames[scenario.id]} · ${calls.toLocaleString()} calls · ${tokens.toLocaleString()} reserved tokens · ${displayBudgetValue("elapsedMs", elapsedMs)} estimated · ${outcome(scenario)}`));
+  }
+  $("budget-review-scenarios").replaceChildren(scenarioList);
+  function showOption() {
+    const scenario = preview.scenarios.find(({ id }) => id === options.value);
+    const message = [outcome(scenario), `${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`];
+    if (scenario.extraAttempts < preview.scenarios.at(-1).extraAttempts) message.push("This choice limits recovery attempts. Work left open will be reported as incomplete.");
+    if (preview.unboundItemCount) message.push(`${preview.unboundItemCount} items lack a local evidence binding.`);
+    for (const { domain, reason, itemCount } of preview.batchesBlocked) message.push(`Domain ${domain}, ${itemCount} items · ${label(reason)}`);
+    $("budget-review-status").textContent = message.join(" · ");
+    const wrap = el("div", "report-table-scroll");
+    const table = el("table", "report-table");
+    const head = el("thead");
+    const header = el("tr");
+    for (const title of ["Scope", "Calls", "Reserved tokens", "Estimated time"]) {
+      const cell = el("th", "", title);
+      cell.scope = "col";
+      header.append(cell);
+    }
+    head.append(header);
+    const body = el("tbody");
+    const capSelection = scenario.offeredLimits ?? preview.limits.maxima;
+    for (const [scope, need] of [["Run", scenario.required.run], ...Object.entries(scenario.required.stages)]) {
+      const caps = scope === "Run" ? preview.limits.defaults.run : preview.limits.defaults.stages[scope];
+      const offered = scope === "Run" ? capSelection.run : capSelection.stages[scope];
+      const row = el("tr");
+      row.append(el("td", "", label(scope)));
+      for (const metric of ["calls", "tokens", "elapsedMs"]) {
+        const selected = offered[metric] === caps[metric] ? "" : ` · ${scenario.offeredLimits ? "offered" : "maximum"} ${displayBudgetValue(metric, offered[metric])}`;
+        row.append(el("td", "", `${displayBudgetValue(metric, need[metric])} / ${displayBudgetValue(metric, caps[metric])}${selected}`));
+      }
+      body.append(row);
+    }
+    table.append(head, body);
+    wrap.append(table);
+    const shortfalls = el("ul", "compact-list");
+    for (const { scope, metric, required, limit } of scenario.defaultShortfalls) {
+      const name = { calls: "calls", tokens: "reserved tokens", elapsedMs: "estimated time" }[metric];
+      shortfalls.append(el("li", "", `${label(scope)} needs ${displayBudgetValue(metric, required)} ${name} · default cap ${displayBudgetValue(metric, limit)}`));
+    }
+    $("budget-review-details").replaceChildren(el("p", "field-hint", "Each cell shows estimated need / default cap."), wrap, shortfalls);
+    $("budget-review-continue").disabled = !scenario.offeredLimits;
+  }
+  options.onchange = showOption;
+  showOption();
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener("close", () => {
+    resolve(dialog.returnValue === "continue" ? { expectedBudgetPreviewHash: preview.previewHash, budgetScenarioId: options.value } : dialog.returnValue);
+  }, { once: true }));
 }
 
 async function runAssessment() {
@@ -1676,7 +1750,20 @@ async function runAssessment() {
     if (approvedIntakeRevision?.snapshotHash !== snapshotHash || currentRun.approvedIntake?.snapshotHash !== snapshotHash) throw new Error("The approved Intake revision is no longer current.");
     if (currentRun.status !== "COMPLETED") {
       if (!["QUEUED", "RUNNING"].includes(currentRun.status)) {
-        await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash });
+        let selection = {};
+        if (reviewedBudgets) {
+          const preview = await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/budget-review`, { expectedSnapshotHash: snapshotHash });
+          if (runId !== activeRunId || approvedIntakeRevision?.snapshotHash !== snapshotHash) return;
+          selection = await requestBudgetChoice(preview);
+          if (selection === "edit") {
+            clearIntakeApproval();
+            $("assess-button").disabled = !latestDiscoveryContext?.sourceIngestion?.parsedCount;
+            $("source-intake").scrollIntoView({ behavior: "smooth" });
+            return;
+          }
+          if (!selection || typeof selection !== "object" || runId !== activeRunId || approvedIntakeRevision?.snapshotHash !== snapshotHash) return;
+        }
+        await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash, ...selection });
         if (runId !== activeRunId) return;
       }
       setIntakeFlow("ASSESSMENT");
@@ -1753,6 +1840,8 @@ Promise.all([
 ]).then(([kb, config, diagnostics, questionnaire, registry, models, session]) => {
   renderKnowledgeDiagnostics(kb, diagnostics);
   summaryEnabled = config.assuranceSummaryEnabled !== false;
+  reviewedBudgets = config.reviewedBudgets === true;
+  if (reviewedBudgets) $("start-analysis-button").textContent = "Review analysis budget";
   writeAccess = session.writeAccess === "REQUIRED" || config.writeAccess === "REQUIRED" ? "REQUIRED" : "OPEN";
   writeUnlocked = writeAccess === "OPEN" || session.unlocked === true;
   intakeQuestionnaire = questionnaire;

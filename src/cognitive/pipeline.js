@@ -108,6 +108,7 @@ function validateEvidenceRoute(run, packets, profile) {
 function generateWithEvidence(client, run, stage, packets, request) {
   return client.generate({
     ...request,
+    plannedClaimReview: ["TARGETED_RESCAN", "EVIDENCE_VERIFICATION_RECHECK"].includes(stage),
     validateRoute: (profile) => validateEvidenceRoute(run, packets, profile),
     onTransmission: (profile) => recordTransmission(run, stage, profile, packets)
   });
@@ -872,6 +873,17 @@ function openingSolutionRequest(run, policy, { declarationContext, comparisonSum
   return { packets, request };
 }
 
+export function measureReviewedOpening(run, policy) {
+  const { request } = openingSolutionRequest(run, policy, assessmentPromptContext(run, allUnits(run.packets)));
+  const measure = (profile, repair = false) => describeRenderedAttempt(renderProviderAttempt({ ...request, profile, repair, preserveEvidence: true }));
+  const fallback = request.fallbackProfiles[0];
+  return {
+    primary: measure(request.profile),
+    repair: [measure(request.profile, true), ...(fallback ? [measure(fallback, true)] : [])],
+    fallback: fallback ? measure(fallback) : null
+  };
+}
+
 function assessmentStagePackets(run) {
   return run.domainStagePackets ? validateDomainStagePacketManifest(run.domainStagePackets)
     : buildDomainStagePackets({ packets: run.packets, dlpFindings: run.dlpFindings, sourceIngestion: run.sourceIngestion });
@@ -1383,7 +1395,8 @@ export async function executeCognitiveRun(run, options = {}) {
     claimLedger: [...claimRecords.values()], contradictionGraph: consolidated.contradictionGraph, verificationRecords, adjudicatedClaims, unresolvedClaims, lockedFindings, findingLockRecords,
     coverage: { ...cognitiveCoverage, verificationTelemetry: verificationSummary, itemSearchScopes }, coverageMatrix, narrative: publicationGate.status === "REPORT_WITHHELD" ? deterministicNarrative(provisional, lockedFindings) : synthesis, factCheck, factCheckIntegrity,
     reanalysisTrace, publicationGate, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents,
-    transmissionManifest: run.transmissionManifest, modelExecutionTrace: client.traces, budget: budget.view(),
+    transmissionManifest: run.transmissionManifest, modelExecutionTrace: client.traces,
+    budget: { ...budget.view(), ...(run.approvedBudget && { reviewed: run.approvedBudget }) },
     authorityBoundary: "The Engine recommends readiness and required actions. Authorized humans make formal decisions."
   };
   const lockedEvidence = [...evidenceFromLockedFindings(lockedFindings, sourceUnits, now), ...scanner.evidence];

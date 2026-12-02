@@ -9,6 +9,7 @@ import { validateExecutionApproval } from "./cognitive/contracts.js";
 import { confirmPreflightDossier, createPreflight, publicDiscoveryView, publicPreflightView, validateExecutionPacketManifest } from "./cognitive/preflight.js";
 import { assertCognitiveFeasibility, checkCognitiveAdmission, executeCognitiveRun } from "./cognitive/pipeline.js";
 import { ModelBudget } from "./cognitive/provider-client.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "./cognitive/budget-review.js";
 import { acquisitionAssistancePolicy, MODEL_POLICY_VIEW_VERSION, modelPolicy, modelPolicyReadiness, publicModelPolicy, publicModelRoleSlots, requiredGovernanceProviders } from "./cognitive/model-policy.js";
 import { createRunStore } from "./cognitive/run-persistence.js";
 import { recheckDiscovery } from "./cognitive/discovery-recheck.js";
@@ -47,6 +48,7 @@ const contentTypes = { ".html": "text/html; charset=utf-8", ".js": "text/javascr
 
 const executionBudgetOptions = configuredExecutionBudgetOptions();
 const domainExecutionOptions = configuredDomainExecutionOptions();
+const reviewedBudgetOptions = configuredBudgetReview();
 const knowledge = await loadKnowledgeSnapshot();
 validateQuestionnaireAgainstRegistry(knowledge.intakeQuestionnaire);
 const runStore = await createRunStore();
@@ -202,6 +204,46 @@ function newExecutionBudget() {
   return new ModelBudget(executionBudgetOptions);
 }
 
+function configuredBudgetReview() {
+  if (process.env.COGNITIVE_REVIEWED_BUDGETS !== "true") return null;
+  if (!domainExecutionOptions.adaptiveDomainBatching) throw new Error("Reviewed budgets require COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH");
+  const maxExtraAttempts = Number(process.env.COGNITIVE_REVIEWED_BUDGET_EXTRA_ATTEMPTS ?? 8);
+  if (!Number.isSafeInteger(maxExtraAttempts) || maxExtraAttempts < 0 || maxExtraAttempts > 180) throw new Error("Configure between 0 and 180 reviewed extra attempts");
+  const overrides = JSON.parse(process.env.COGNITIVE_REVIEWED_BUDGET_CEILINGS ?? "{}");
+  return { maxExtraAttempts, limits: budgetReviewLimits(newExecutionBudget().view(), overrides) };
+}
+
+function buildRunBudgetReview(run, policy) {
+  if (!reviewedBudgetOptions) throw Object.assign(new Error("Reviewed budgets are unavailable in this configuration."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  return buildBudgetReview(run, { ...reviewedBudgetOptions, ...domainExecutionOptions, knowledge, policy, budget: newExecutionBudget().view() });
+}
+
+function verifiedExecutionIntake(run, expectedSnapshotHash) {
+  if (run.status !== "AWAITING_TRANSMISSION_APPROVAL") throw Object.assign(new Error(`Run cannot execute from status ${run.status}`), { statusCode: 409 });
+  if (run.stage !== "INTAKE_CONFIRMED" || !run.approvedIntake?.snapshotHash) throw Object.assign(new Error("A user-approved immutable Intake snapshot is required before execution"), { statusCode: 409 });
+  if (expectedSnapshotHash !== undefined && expectedSnapshotHash !== run.approvedIntake.snapshotHash) throw Object.assign(new Error("The approved Intake revision has changed"), { statusCode: 409 });
+  try {
+    validateApprovedIntakeSnapshot(run.approvedIntake, { acquisitionManifestHash: run.sourceIngestion.manifestHash });
+    validateExecutionPacketManifest(run);
+  } catch (error) { throw Object.assign(error, { statusCode: 409 }); }
+  const blocking = run.dlpFindings.filter((item) => item.blocking);
+  if (blocking.length) throw Object.assign(new Error("Preflight contains evidence that cannot be safely transmitted"), { statusCode: 400, blockingFindingIds: blocking.map((item) => item.id) });
+}
+
+function prospectiveExecution(run, policy) {
+  let approval;
+  try { approval = automaticApproval(run, policy); }
+  catch (error) {
+    error.statusCode ??= 503;
+    error.failureCode ??= safeFailureCode(error);
+    throw error;
+  }
+  const declarationComparison = validateDeclarationComparison(
+    buildDeclarationComparison(run.approvedIntake, run.localSourceUnits ?? [], run.registeredSources), run.approvedIntake
+  );
+  return { ...run, dossier: structuredClone(run.approvedIntake.effectiveDossier), approval, declarationComparison };
+}
+
 function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
   try { assertCognitiveFeasibility(checkCognitiveAdmission(run, { knowledge, policy, budget, ...domainExecutionOptions })); }
   catch (error) {
@@ -210,36 +252,31 @@ function assertCognitiveAdmission(run, policy, budget = newExecutionBudget()) {
   }
 }
 
-async function enqueueCognitiveRun(run, request, expectedSnapshotHash) {
+async function enqueueCognitiveRun(run, request, { expectedSnapshotHash, expectedBudgetPreviewHash, budgetScenarioId }) {
   if (!rateAllowed(request)) throw Object.assign(new Error("Cognitive assessment rate limit exceeded"), { statusCode: 429 });
-  if (run.status !== "AWAITING_TRANSMISSION_APPROVAL") throw Object.assign(new Error(`Run cannot execute from status ${run.status}`), { statusCode: 409 });
-  if (run.stage !== "INTAKE_CONFIRMED" || !run.approvedIntake?.snapshotHash) throw Object.assign(new Error("A user-approved immutable Intake snapshot is required before execution"), { statusCode: 409 });
-  if (expectedSnapshotHash !== undefined && expectedSnapshotHash !== run.approvedIntake.snapshotHash) throw Object.assign(new Error("The approved Intake revision has changed"), { statusCode: 409 });
-  try { validateApprovedIntakeSnapshot(run.approvedIntake, { acquisitionManifestHash: run.sourceIngestion.manifestHash }); }
-  catch (error) { throw Object.assign(error, { statusCode: 409 }); }
-  try { validateExecutionPacketManifest(run); }
-  catch (error) { throw Object.assign(error, { statusCode: 409 }); }
-  const blocking = run.dlpFindings.filter((item) => item.blocking);
-  if (blocking.length) throw Object.assign(new Error("Preflight contains evidence that cannot be safely transmitted"), { statusCode: 400, blockingFindingIds: blocking.map((item) => item.id) });
-  const policy = modelPolicy();
-  let approval;
-  try { approval = automaticApproval(run, policy); }
-  catch (error) {
-    error.statusCode ??= 503;
-    error.failureCode ??= safeFailureCode(error);
-    throw error;
+  verifiedExecutionIntake(run, expectedSnapshotHash);
+  if (!reviewedBudgetOptions && (expectedBudgetPreviewHash !== undefined || budgetScenarioId !== undefined)) {
+    throw Object.assign(new Error("The reviewed budget configuration changed. Review the current limits before continuing."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
   }
+  const policy = modelPolicy();
   if (!await runStore.acquireLease(run.id)) throw Object.assign(new Error("Run execution is already owned by another worker"), { statusCode: 409 });
   try {
-    const declarationComparison = validateDeclarationComparison(
-      buildDeclarationComparison(run.approvedIntake, run.localSourceUnits ?? [], run.registeredSources), run.approvedIntake
-    );
-    const dossier = structuredClone(run.approvedIntake.effectiveDossier);
-    assertCognitiveAdmission({ ...run, dossier, approval, declarationComparison }, policy);
+    const execution = prospectiveExecution(run, policy);
+    const { declarationComparison, dossier, approval } = execution;
+    let budget = newExecutionBudget();
+    let approvedBudget = null;
+    if (reviewedBudgetOptions) {
+      const preview = buildRunBudgetReview(execution, policy);
+      const scenario = approvedBudgetScenario(preview, expectedBudgetPreviewHash, budgetScenarioId);
+      budget = modelBudgetForReview(preview, scenario);
+      approvedBudget = { previewHash: preview.previewHash, scenarioId: scenario.id, limits: scenario.offeredLimits, extraAttempts: scenario.extraAttempts };
+    }
+    assertCognitiveAdmission(execution, policy, budget);
     run.declarationComparison = declarationComparison;
     run.dossier = dossier;
     run.solutionProfile = structuredClone(run.approvedIntake.solutionProfile);
     run.approval = approval;
+    if (approvedBudget) run.approvedBudget = approvedBudget;
     run.stepLedger = createCognitiveStepLedger();
     run.queueAttempt = (run.queueAttempt ?? 0) + 1;
     releaseLocalEvidenceForCognitiveExecution(run);
@@ -277,7 +314,12 @@ async function startClaimedCognitiveRun(run) {
     let cancelled = false;
     try {
       // Recheck against the actual worker budget. Adaptive execution rechecks when it builds its bound plan.
-      const budget = newExecutionBudget();
+      let budget = newExecutionBudget();
+      if (run.approvedBudget || reviewedBudgetOptions) {
+        const preview = buildRunBudgetReview(run, policy);
+        const scenario = approvedBudgetScenario(preview, run.approvedBudget?.previewHash, run.approvedBudget?.scenarioId);
+        budget = modelBudgetForReview(preview, scenario);
+      }
       if (!domainExecutionOptions.adaptiveDomainBatching) assertCognitiveAdmission(run, policy, budget);
       await executeCognitiveRun(run, {
         knowledge,
@@ -351,8 +393,10 @@ function publicRunView(run) {
     runId: run.id, status: run.status, stage: run.stage, createdAt: run.createdAt, expiresAt: run.expiresAt,
     completedAt: run.completedAt ?? null, resultAvailable: Boolean(run.result), error: run.error, failureCode: run.failureCode ?? null, retryDisposition: run.retryDisposition ?? null,
     queueAttempt: run.queueAttempt ?? 0,
+    ...(run.approvedBudget && { approvedBudget: run.approvedBudget }),
     recovery: run.status === "INTERRUPTED"
-      ? { restartEligible: !recoveredExecutionDataUnavailable(run), purpose: RECOVERY_RESTART_PURPOSE, requiresExplicitUserAcknowledgement: true, requiresReupload: false }
+      ? { restartEligible: !run.approvedBudget && !reviewedBudgetOptions && !recoveredExecutionDataUnavailable(run), purpose: RECOVERY_RESTART_PURPOSE, requiresExplicitUserAcknowledgement: true, requiresReupload: false,
+        ...(run.approvedBudget || reviewedBudgetOptions ? { requiresNewBudgetReview: true } : {}) }
       : run.status === "RECOVERY_REQUIRES_REUPLOAD" || ["RAW_EVIDENCE_UNAVAILABLE_AFTER_RECOVERY", "RECOVERY_MEDIA_REUPLOAD_REQUIRED"].includes(run.stage)
         ? { restartEligible: false, requiresReupload: true, requiresExplicitUserAcknowledgement: true }
         : null,
@@ -472,6 +516,7 @@ const server = http.createServer(async (request, response) => {
       discoveryRecheckAvailable: true,
       retrievalPlannerAvailable: true,
       localRereadAvailable: true,
+      reviewedBudgets: Boolean(reviewedBudgetOptions),
       writeAccess: writeAccessMode()
     });
     if (request.method === "GET" && url.pathname === "/api/knowledge") return sendJson(response, 200, knowledgeManifestView(knowledge));
@@ -748,13 +793,26 @@ const server = http.createServer(async (request, response) => {
         }
       } finally { await runStore.releaseLease(run.id); }
     }
+    const budgetReviewMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/budget-review$/);
+    if (request.method === "POST" && budgetReviewMatch) {
+      if (!reviewedBudgetOptions) return sendJson(response, 404, { error: "Reviewed budgets are unavailable in this configuration." });
+      const input = await readJson(request);
+      const run = await runStore.get(budgetReviewMatch[1]);
+      if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
+      if (typeof input?.expectedSnapshotHash !== "string") return sendJson(response, 409, { error: "Provide the approved Intake snapshot hash to preview a budget." });
+      return await withIntakeMutation(run, () => {
+        verifiedExecutionIntake(run, input.expectedSnapshotHash);
+        const policy = modelPolicy();
+        return sendJson(response, 200, buildRunBudgetReview(prospectiveExecution(run, policy), policy));
+      });
+    }
     const executeMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/execute$/);
     if (request.method === "POST" && executeMatch) {
       const input = await readJson(request, { allowEmpty: true });
       const run = await runStore.get(executeMatch[1]);
       if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
       if (run.sourceIngestion?.repositoryScope && input?.expectedSnapshotHash === undefined) return sendJson(response, 409, { error: "The reviewed source selection requires its expected approved Intake snapshot hash" });
-      await withIntakeMutation(run, () => enqueueCognitiveRun(run, request, input?.expectedSnapshotHash));
+      await withIntakeMutation(run, () => enqueueCognitiveRun(run, request, input ?? {}));
       logOperational("INFO", "cognitive_execution_queued", { requestId, runId: run.id, runStatus: run.status, runStage: run.stage });
       dispatchQueuedRunsSafely();
       return sendJson(response, 202, publicRunView(run));
@@ -766,6 +824,7 @@ const server = http.createServer(async (request, response) => {
       const input = await readJson(request);
       if (input?.confirmed !== true || input?.purpose !== RECOVERY_RESTART_PURPOSE || !String(input.actorRef ?? "").trim()) return sendJson(response, 400, { error: "Explicit user acknowledgement, purpose and actorRef are required for recovery restart" });
       if (run.status !== "INTERRUPTED" || run.stage !== "RECOVERY_REQUIRES_USER_RESTART") return sendJson(response, 409, { error: "Run is not eligible for controlled recovery restart" });
+      if (run.approvedBudget || reviewedBudgetOptions) return sendJson(response, 409, { error: "Create a new Intake run and review its budget before attempting analysis again." });
       if (recoveredExecutionDataUnavailable(run)) return sendJson(response, 409, { error: "Memory-only media is unavailable; re-upload evidence to create a new Intake run" });
       if (!await runStore.acquireLease(run.id)) return sendJson(response, 409, { error: "Run recovery is already owned by another worker" });
       try {

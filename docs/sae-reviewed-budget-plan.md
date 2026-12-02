@@ -1,0 +1,36 @@
+# Reviewed assessment budgets
+
+## 1. Estimate the confirmed workload
+
+After Intake confirmation, size the opening and adaptive domain requests using the execution renderers. Count planned and blocked batches. Estimate response-dependent requests from explicit workload and sizing assumptions, including the configured claim bound. Show the planned work and the capacity reserved for the independent review it may require.
+
+Compare zero, half and all of the configured extra-attempt allowance. Round half down. Pick the most expensive eligible attempts for each resource so that the middle scenario accounts for uneven request sizes. Display whole-run and stage calls, reserved tokens and estimated elapsed time beside their caps. Label time assumptions and response-dependent estimates. The configured allowance defines the maximum scenario.
+
+| Assessment phase | Work included in all scenarios |
+| --- | --- |
+| Opening understanding | One request sized from the rendered body. |
+| Solution-fact verification | Capacity for one request if the opening produces candidate facts. |
+| Domain extraction | One request per executable batch. Account for batches that cannot be routed or rendered. |
+| Independent claim review | One verification per possible claim. Reserve time and tokens for a rescan, recheck, and adjudication for each potential dispute. |
+| Synthesis | One request using a response-dependent estimate. |
+| Publication | One independent fact check when generated prose qualifies. The flex allowance covers a publication challenge or a repaired narrative check. |
+
+## 2. Review scope and budgets
+
+Show the estimate between approved Intake and execution. Mark blocked batches and name the stage and resource that drives each shortfall. Provide an Intake editing path and an explicit budget choice. Use default caps for scenarios that fit. Offer higher caps only when a configured operator ceiling covers the modeled work. Show limited recovery explicitly when the user selects a smaller scenario.
+
+## 3. Enforce the approved limits
+
+Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve calls and tokens for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.
+
+## 4. Validate before rollout
+
+Exercise the three scenarios with injected transport. Check uneven batch sizes, missing budgets, stale plans, fallback and schema-repair limits, lease recovery, and scope changes. Compare predicted and actual counts and token availability on the pinned Landing and Juniper fixtures, plus a separate large code and PDF case. Check that partial coverage and failed publication remain visible. Enable reviewed budgeting with bounded adaptive batching after operator validation of the estimates and ceilings.
+
+## Configuration and estimation assumptions
+
+- `COGNITIVE_REVIEWED_BUDGETS=true` enables preview and approval for bounded adaptive execution. Set `COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH` to the reviewed claim limit. The setting is optional for deployments using the existing execution path.
+- `COGNITIVE_REVIEWED_BUDGET_EXTRA_ATTEMPTS` sets the shared upper allowance. The starting value is eight. It covers schema repairs, eligible provider fallbacks and discretionary publication reanalysis. The initial solution-fact verification, claim verification and conditional dispute path are included in each estimate.
+- `COGNITIVE_REVIEWED_BUDGET_CEILINGS` optionally supplies higher operator maxima as JSON. Its `run` and `stages` objects use `calls`, `tokens`, and `elapsedMs` in whole milliseconds. An omitted cap uses its default. For example, `{"run":{"elapsedMs":1800000},"stages":{"VERIFICATION":{"elapsedMs":1200000}}}` raises those two approval ceilings. Every other limit still applies.
+- Initial timing assumptions are 45 seconds for opening, extraction, synthesis and final fact-check attempts, 30 seconds for solution-fact verification, 15 seconds for each claim verification or recheck and 20 seconds for each rescan or adjudication. The extraction schedule models domain concurrency. Extra-attempt timing adds a conservative serial allowance. Response-dependent token estimates use fixture-informed sizes and the configured maximum output reserve. Actual usage or latency may differ. The worker applies the approved hard caps to actual reservations and elapsed time.
+- At most one schema repair and one eligible fallback can be used per logical operation. A refusal, invalid request, authority or safety failure requires review. Independent verification and adjudication keep their provider restrictions. A reviewed interruption requires a new Intake run and budget approval.

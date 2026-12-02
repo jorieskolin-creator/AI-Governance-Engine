@@ -1,0 +1,149 @@
+import { invariant } from "../contracts.js";
+import { sha256 } from "../core/hash.js";
+import { buildOfflineDomainExecutionPlan } from "./domain-execution-plan.js";
+import { measureReviewedOpening } from "./pipeline.js";
+import { ModelBudget } from "./provider-client.js";
+
+const metrics = ["calls", "tokens", "elapsedMs"];
+const stages = ["SOLUTION_UNDERSTANDING", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION", "SYNTHESIS", "FACT_CHECK"];
+const empty = () => ({ calls: 0, tokens: 0, elapsedMs: 0 });
+const add = (a, b) => Object.fromEntries(metrics.map((key) => [key, a[key] + b[key]]));
+const resource = (attempt, elapsedMs) => ({ calls: 1, tokens: attempt.estimatedInputTokens + attempt.reservedOutputTokens, elapsedMs });
+const addMany = (rows) => rows.reduce(add, empty());
+
+export function budgetReviewLimits(budget, overrides = {}) {
+  const defaults = {
+    run: { calls: budget.maxCalls, tokens: budget.maxTokens, elapsedMs: budget.maxMs },
+    stages: Object.fromEntries(stages.map((stage) => [stage, {
+      calls: budget.maxCallsByStage[stage], tokens: budget.maxTokensByStage[stage], elapsedMs: budget.maxMsByStage[stage]
+    }]))
+  };
+  function extend(values, limits = {}) {
+    invariant(limits && typeof limits === "object" && !Array.isArray(limits) && Object.keys(limits).every((key) => metrics.includes(key)), "Invalid reviewed budget ceiling metric");
+    const result = { ...values, ...limits };
+    invariant(metrics.every((key) => Number.isSafeInteger(result[key]) && result[key] >= values[key]), "Reviewed ceilings must be whole numbers at least as large as default budgets");
+    return result;
+  }
+  invariant(overrides && typeof overrides === "object" && !Array.isArray(overrides) && Object.keys(overrides).every((key) => ["run", "stages"].includes(key)), "Invalid reviewed budget ceilings");
+  const stageOverrides = overrides.stages ?? {};
+  invariant(typeof stageOverrides === "object" && !Array.isArray(stageOverrides) && Object.keys(stageOverrides).every((key) => stages.includes(key)), "Invalid reviewed budget ceiling stage");
+  return { defaults, maxima: { run: extend(defaults.run, overrides.run), stages: Object.fromEntries(stages.map((stage) => [stage, extend(defaults.stages[stage], stageOverrides[stage])])) } };
+}
+
+function largest(rows, count, metric) {
+  return rows.map((row) => row[metric]).sort((a, b) => b - a).slice(0, count).reduce((a, b) => a + b, 0);
+}
+
+function withExtra(base, extras, count) {
+  return Object.fromEntries(metrics.map((metric) => [metric, base[metric] + largest(extras, count, metric)]));
+}
+
+function shortfalls(required, limits) {
+  return [["RUN", required.run, limits.run], ...stages.map((stage) => [stage, required.stages[stage], limits.stages[stage]])]
+    .flatMap(([scope, need, caps]) => metrics.filter((key) => need[key] > caps[key])
+      .map((metric) => ({ scope, metric, required: need[metric], limit: caps[metric] })));
+}
+
+function raisedLimits(defaults, required) {
+  const raise = (caps, need) => Object.fromEntries(metrics.map((key) => [key, Math.max(caps[key], need[key])]));
+  return { run: raise(defaults.run, required.run), stages: Object.fromEntries(stages.map((stage) => [stage, raise(defaults.stages[stage], required.stages[stage])])) };
+}
+
+export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxDomainClaimsPerBatch, domainConcurrency, maxExtraAttempts }) {
+  invariant(Number.isSafeInteger(maxExtraAttempts) && maxExtraAttempts >= 0, "Invalid reviewed additional-attempt allowance");
+  const plan = buildOfflineDomainExecutionPlan(run, { policy, knowledge, budget, maxDomainClaimsPerBatch, domainConcurrency });
+  const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+  const batchesBlocked = plan.batches.filter(({ status }) => status === "BLOCKED").map(({ domain, reason, workItemIds }) => ({ domain, reason, itemCount: workItemIds.length }));
+  const claimBound = planned.length * maxDomainClaimsPerBatch;
+  invariant(Number.isSafeInteger(claimBound), "Invalid reviewed claim bound");
+  const opening = measureReviewedOpening(run, policy);
+  const phases = [];
+  const extras = [];
+  let elapsed = 0;
+  function phase(operation, stage, demand) {
+    if (!demand.calls) return;
+    invariant(metrics.every((key) => Number.isSafeInteger(demand[key]) && demand[key] >= 0), "Invalid reviewed workload size");
+    phases.push({ operation, stage, ...demand, startMs: elapsed });
+    elapsed += demand.elapsedMs;
+  }
+  function extra(stage, demand, count = 1) {
+    // At most the approved allowance can be used, even if a large job has many eligible branches.
+    for (let index = 0; index < Math.min(count, maxExtraAttempts); index++) extras.push({ stage, ...demand });
+  }
+  function rendered(stage, item, elapsedMs) {
+    const repair = item.repair.reduce((max, attempt) => Math.max(max, resource(attempt, elapsedMs).tokens), 0);
+    if (repair) extra(stage, { calls: 1, tokens: repair, elapsedMs });
+    if (item.fallback) extra(stage, resource(item.fallback, elapsedMs));
+  }
+  function estimated(operation, stage, count, inputTokens, elapsedMs, flexOnly = false) {
+    const output = Math.max(0, ...policy.profiles.filter(({ role }) => role === stage).map(({ maxOutputTokens }) => maxOutputTokens));
+    const demand = { calls: 1, tokens: inputTokens + output, elapsedMs };
+    if (!flexOnly) phase(operation, stage, { calls: count, tokens: count * demand.tokens, elapsedMs: count * elapsedMs });
+    // The dynamic request may include repair instructions and route-specific overhead.
+    extra(stage, { ...demand, tokens: demand.tokens + 256 }, count * (flexOnly ? 3 : 2));
+    return { calls: count, tokens: count * demand.tokens };
+  }
+
+  phase("Opening understanding", "SOLUTION_UNDERSTANDING", resource(opening.primary, 45_000));
+  rendered("SOLUTION_UNDERSTANDING", opening, 45_000);
+  estimated("Solution facts", "VERIFICATION", 1, Math.max(2_000, opening.primary.estimatedInputTokens), 30_000);
+  phase("Criterion batches", "DOMAIN_ASSESSMENT", { calls: planned.length, tokens: plan.feasibility.primaryTokens, elapsedMs: plan.feasibility.targetDomainMs });
+  for (const { routes } of planned) {
+    rendered("DOMAIN_ASSESSMENT", { repair: routes.slice(0, 2).map((route) => route.repair), fallback: routes[1]?.normal }, 45_000);
+  }
+  const largestBatch = Math.max(0, ...planned.map(({ routes }) => routes[0].normal.estimatedInputTokens));
+  const verifyInput = Math.max(3_500, largestBatch);
+  const verification = estimated("Independent claim checks", "VERIFICATION", claimBound, verifyInput, 15_000);
+  estimated("Disputed claim rescans", "DOMAIN_ASSESSMENT", claimBound, verifyInput + 1_000, 20_000);
+  estimated("Disputed claim rechecks", "VERIFICATION", claimBound, verifyInput, 15_000);
+  const adjudication = estimated("Disputed claim adjudication", "ADJUDICATION", claimBound, verifyInput + 2_000, 20_000);
+  estimated("Synthesis", "SYNTHESIS", 1, 13_500 + claimBound * 800, 45_000);
+  estimated("Final fact check", "FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000);
+  estimated("Publication challenge", "ADJUDICATION", claimBound, verifyInput + 2_000, 20_000, true);
+  estimated("Repaired narrative check", "FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000, true);
+  const holds = { VERIFICATION: verification, ADJUDICATION: adjudication };
+  const baseRun = { ...addMany(phases), elapsedMs: elapsed };
+  const baseStages = Object.fromEntries(stages.map((stage) => {
+    const rows = phases.filter((row) => row.stage === stage);
+    const last = rows.at(-1);
+    return [stage, { ...addMany(rows), elapsedMs: last ? last.startMs + last.elapsedMs - rows[0].startMs : 0 }];
+  }));
+  const scenarios = [["NONE", 0], ["HALF", Math.floor(maxExtraAttempts / 2)], ["MAXIMUM", maxExtraAttempts]].map(([id, extraAttempts]) => {
+    const run = withExtra(baseRun, extras, extraAttempts);
+    const required = { run, stages: Object.fromEntries(stages.map((stage) => {
+      const need = withExtra(baseStages[stage], extras.filter((row) => row.stage === stage), extraAttempts);
+      // The stage clock includes other stages' delays after its first call.
+      if (baseStages[stage].calls > 0) need.elapsedMs = Math.min(run.elapsedMs, baseStages[stage].elapsedMs + largest(extras, extraAttempts, "elapsedMs"));
+      return [stage, need];
+    })) };
+    const defaultShortfalls = shortfalls(required, limits.defaults);
+    const maximumShortfalls = shortfalls(required, limits.maxima);
+    return { id, extraAttempts, required, defaultShortfalls, maximumShortfalls,
+      status: batchesBlocked.length || maximumShortfalls.length ? "BLOCKED" : defaultShortfalls.length ? "HIGHER_BUDGET_REQUIRED" : "FITS_DEFAULT",
+      offeredLimits: batchesBlocked.length || maximumShortfalls.length ? null : raisedLimits(limits.defaults, required) };
+  });
+  const preview = {
+    version: "budget-review-1.0.0", runId: run.id, snapshotHash: run.approvedIntake.snapshotHash,
+    packetManifestHash: run.executionPacketManifest.manifestHash, comparisonHash: sha256(run.declarationComparison ?? null),
+    planHash: plan.manifestHash, routeHash: sha256(policy.profiles), knowledgeHash: knowledge.manifestHash,
+    limits, scenarios, holds, batchesBlocked, claimBound, plannedBatchCount: planned.length,
+    unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
+    estimatedResponseDependentWork: true
+  };
+  return { ...preview, previewHash: sha256(preview) };
+}
+
+export function approvedBudgetScenario(preview, hash, scenarioId) {
+  if (preview.previewHash !== hash) throw Object.assign(new Error("The budget preview changed. Review the current limits before continuing."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  const scenario = preview.scenarios.find(({ id }) => id === scenarioId);
+  if (!scenario?.offeredLimits) throw Object.assign(new Error("This budget is unavailable for the reviewed scope. Edit Intake or review another allowance."), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  return scenario;
+}
+
+export function modelBudgetForReview(preview, scenario) {
+  const { run, stages } = scenario.offeredLimits;
+  const byStage = (metric) => Object.fromEntries(Object.entries(stages).map(([stage, cap]) => [stage, cap[metric]]));
+  return new ModelBudget({ maxCalls: run.calls, maxTokens: run.tokens, maxMs: run.elapsedMs,
+    maxCallsByStage: byStage("calls"), maxTokensByStage: byStage("tokens"), maxMsByStage: byStage("elapsedMs"),
+    protectedHeadroomByStage: preview.holds, maxAdditionalAttempts: scenario.extraAttempts, reviewedAttemptPolicy: true });
+}

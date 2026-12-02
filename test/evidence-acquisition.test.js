@@ -394,6 +394,8 @@ test("only user-selected controlled acquired facts can enter a GenAI proposal pa
   assert.equal(purpose.genAiEligibility, "INELIGIBLE_FREE_TEXT");
   assert.equal(purpose.value, null);
   assert.equal(categories.genAiEligibility, "ELIGIBLE_CONTROLLED_VALUE");
+  assert.ok(pkg.facts.filter(({ genAiEligibility }) => genAiEligibility === "ELIGIBLE_CONTROLLED_VALUE").length > 1);
+  assert.equal(publicPreflightView(run).acquisitionStageCounts.proposalEligibleFiles, 1);
   assert.deepEqual(categories.value, ["SYNTHETIC", "PERSONAL_DATA"]);
   const unit = createAcquiredFactSelectionUnit(pkg, [categories.id, access.id]);
   assert.equal(unit.derivation.contractVersion, ACQUIRED_FACT_SELECTION_VERSION);

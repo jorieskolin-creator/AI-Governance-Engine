@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { describeAnalysisAdmissionRejection, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
+import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
 
@@ -98,17 +98,19 @@ test("Intake presentation renders real file diagnostics, local provenance and th
     { path: "apps/robin/README.md", mimeType: "text/markdown", content: "# Robin Workspace\n\nIntended purpose: Sort synthetic notebooks." },
     { path: "apps/robin/package.json", mimeType: "application/json", content: '{"name":"robin-workspace"}' },
     { path: "test/fixtures/copied-purpose.md", mimeType: "text/markdown", content: "Purpose: Example only" },
-    { path: "docs/raw-note.md", mimeType: "text/markdown", content: "This note is only supplemental with a synthetic local marker." }
+    { path: "docs/architecture.md", mimeType: "text/markdown", content: "This note is only supplemental with a synthetic local marker." }
   ];
   const view = publicPreflightView(await createPreflight({ sources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true,
     assessedRoot: "Outer folder", inventory: [...sources.map(({ path }) => ({ path })), { path: ".DS_Store" },
       { path: "src/omitted.js" }, { path: "src/unavailable.js" }], exclusions: [{ path: "src/omitted.js", reason: "Deliberate comparison" }] } }));
   assert.notEqual(view.solutionProfile.sourceCount, view.acquisitionDiagnostics.counts.PARSED);
   const root = node("section");
-  renderIntakeAcquisitionSummary(root, node, { ingestion: view.sourceIngestion, diagnostics: view.acquisitionDiagnostics, screeningCount: 0 });
+  renderIntakeAcquisitionSummary(root, node, { ingestion: view.sourceIngestion, diagnostics: view.acquisitionDiagnostics, screeningCount: 0,
+    stageCounts: view.acquisitionStageCounts });
   assert.match(root.textContent, /4 files parsed/);
   assert.match(root.textContent, /7 files inventoried · 4 with extracted text · 1 contributed local Intake evidence/);
-  assert.match(root.textContent, /total number of files qualified for local Intake search is not reported/);
+  assert.match(root.textContent, /2 qualified for local Intake search · 0 supplied controlled facts eligible for optional proposals/);
+  assert.match(root.textContent, /file count for confirmed assessment packets appears after Intake approval/);
   assert.match(root.textContent, /3 files had extracted text but contributed no local Intake evidence/);
   assert.match(root.textContent, /1 excluded by the user · 1 skipped by acquisition policy/);
   assert.match(root.textContent, /Technical loss: 0 partially extracted · 1 unavailable/);
@@ -137,6 +139,10 @@ test("missing file counts are not rendered as zero and screening blocks proposal
   const root = node("section");
   renderIntakeAcquisitionSummary(root, node, { screeningCount: 0 });
   assert.match(root.textContent, /Parsed file count unavailable/);
+  assert.equal(describeAssessmentBoundFiles(undefined), "File count for confirmed assessment packets unavailable.");
+  assert.match(describeAssessmentBoundFiles(0), /^0 files have eligible evidence/);
+  assert.match(describeAssessmentBoundFiles(1), /^1 file has eligible evidence/);
+  assert.match(app, /describeAssessmentBoundFiles\(confirmed\.acquisitionStageCounts\?\.assessmentBoundFiles\)/);
   const preview = renderProposalPreview(node, { packets: [], proposalRouteAvailable: true, privacyBlocked: true });
   assert.match(preview.textContent, /Privacy screening blocked optional GenAI proposals for this run/);
   assert.doesNotMatch(preview.textContent, /0 controlled Intake facts/);

@@ -1,5 +1,6 @@
 import { invariant, normalizePath } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
+import { deniesProviderClaims } from "./evidence-qualification.js";
 
 export const ACQUISITION_DIAGNOSTICS_VERSION = "acquisition-diagnostics-1.1.0";
 
@@ -52,6 +53,23 @@ export function validateAcquisitionDiagnostics(diagnostics) {
 
 function finalize(payload) {
   return validateAcquisitionDiagnostics({ ...payload, diagnosticsHash: sha256(payload) });
+}
+
+export function acquisitionStageCounts(run) {
+  const diagnostics = run.acquisitionDiagnostics;
+  const snapshotHash = run.approvedIntake?.snapshotHash;
+  const packetsBound = snapshotHash && snapshotHash === run.executionPacketManifest?.snapshotHash && Array.isArray(run.packets);
+  const sourcesInAssessmentPackets = packetsBound ? new Set(run.packets.flatMap(({ sourceUnits }) => sourceUnits)
+    .filter((unit) => unit.path !== "intended-use-dossier.json" && !deniesProviderClaims(unit))
+    .map(({ sourceId }) => sourceId)).size : null;
+  return {
+    parsedFiles: diagnostics?.counts?.PARSED ?? run.sourceIngestion?.parsedCount ?? null,
+    extractedFiles: diagnostics?.counts?.CONTENT_EXTRACTED ?? null,
+    intakeQualifiedFiles: run.intakeQualifiedSourceCount ?? null,
+    intakeContributingFiles: diagnostics?.counts?.INTAKE_USEFUL ?? null,
+    proposalEligibleFiles: Array.isArray(diagnostics?.items) ? diagnostics.items.filter(({ genAiEligibleFactCount }) => genAiEligibleFactCount > 0).length : null,
+    assessmentBoundFiles: sourcesInAssessmentPackets
+  };
 }
 
 export function createAcquisitionDiagnostics({ sourceIngestion, registeredSources, localSourceUnits, dlpFindings, acquiredFacts }) {

@@ -57,6 +57,7 @@ export function serializeDurableRun(run, now = new Date()) {
     durableRun.solutionProfile = null;
     durableRun.discoveryRecheck = null;
     durableRun.acquisitionDiagnostics = null;
+    delete durableRun.intakeQualifiedSourceCount;
     durableRun.registeredSources = [];
     durableRun.dlpFindings = [];
     durableRun.sourceIngestion = {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
+import { assessmentStatusRows, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
+import { publicJsonValue } from "../public/content-policy.js";
 import { validateExecutionApproval } from "../src/cognitive/contracts.js";
 import { evaluatePublicationGate, validateFactCheckCompleteness } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
@@ -140,7 +141,21 @@ for (const [scenario, generatedCount, eligible, published, quarantined, skip] of
     assert.equal(checkedItems.length, published);
     assert.equal(cognitive.narrative.items.filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC").length, published);
     assert.equal(result.publicationGate.limitations.includes("NARRATIVE_ITEMS_QUARANTINED"), quarantined);
-    const html = standaloneReportHtml(result);
+    const recovered = deserializeDurableRun(serializeDurableRun(run));
+    const delivered = JSON.parse(JSON.stringify(publicJsonValue(recovered.result)));
+    validateReadinessPackage(delivered);
+    assert.deepEqual(delivered, result);
+    const step = recovered.stepLedger.records.find(({ step }) => step === "FINAL_FACT_CHECK");
+    assert.equal(step.status, skip ? "SKIPPED" : "COMPLETED");
+    assert.equal(step.attempt, skip ? 0 : 1);
+    const publication = Object.fromEntries(assessmentStatusRows(delivered)).Publication;
+    assert.equal(publication.includes("Final fact check not run"), skip);
+    assert.equal(publication.includes("Quarantined narrative items are not shown"), quarantined);
+    assert.equal(publication.includes("Generated narrative withheld"), scenario === "CHECK_MISSING_RESULTS");
+    const html = standaloneReportHtml(delivered);
+    const root = { replaceChildren() {}, innerHTML: "" };
+    renderAssuranceSummary(root, delivered);
+    assert.ok(html.includes(root.innerHTML), "browser and print use the same result wording as standalone HTML");
     assert.equal(html.includes("Final fact check not run: no generated narrative was eligible for independent checking."), skip);
     assert.match(html, /SOURCE_COVERAGE_INCOMPLETE/);
     assert.match(html, /Cognitive result returned; assessment incomplete/);
@@ -173,16 +188,9 @@ for (const [scenario, generatedCount, eligible, published, quarantined, skip] of
       assert.equal(check.reservedOutputTokens, null);
       assert.deepEqual(cognitive.factCheck, { supported: false, itemResults: [], limitation: skipReason });
       assert.equal(result.publicationGate.status, "REPORT_WITH_LIMITATIONS");
-      const recovered = deserializeDurableRun(serializeDurableRun(run));
-      const step = recovered.stepLedger.records.find(({ step }) => step === "FINAL_FACT_CHECK");
-      assert.equal(step.status, "SKIPPED");
-      assert.equal(step.attempt, 0);
       assert.equal(step.startedAt, null);
       assert.deepEqual(step.detail, { reason: skipReason });
       assert.equal(recovered.result.cognitive.factCheck.limitation, skipReason);
-      const root = { replaceChildren() {}, innerHTML: "" };
-      renderAssuranceSummary(root, recovered.result);
-      assert.ok(html.includes(root.innerHTML), "browser and print use the same result wording as standalone HTML");
     } else {
       assert.notEqual(cognitive.factCheck.limitation, skipReason);
     }

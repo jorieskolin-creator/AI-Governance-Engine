@@ -330,9 +330,9 @@ test("Landing-style whole-run stress case cannot fit default time limits even wi
   assert.equal(plan.status, "DOES_NOT_FIT_MODELED_LIMITS");
   assert.equal(plan.authorizesExecution, false);
   assert.deepEqual(plan.domainIssues, []);
-  assert.equal(plan.primary.stages.DOMAIN_ASSESSMENT.calls, 12);
-  assert.equal(plan.primary.calls, 15); // Includes known bookend calls even though they lack size estimates.
-  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 48);
+  assert.equal(plan.primary.stages.DOMAIN_ASSESSMENT.calls, 11);
+  assert.equal(plan.primary.calls, 14); // Includes known bookend calls even though they lack size estimates.
+  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 44);
   assert.ok(plan.contingency.violations.some(({ scope, metric, limit }) => scope === "RUN" && metric === "elapsedMs" && limit === 900000));
   assert.ok(plan.contingency.missing.includes("claimVerification:COUNT"));
   assert.equal(plan.independentReviewHeadroom.requiredByStage, null);
@@ -346,9 +346,9 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   const plan = buildOfflineWholeRunExecutionPlan(run, { ...options, budget, workload: testWorkload });
   assert.equal(plan.status, "MODELED_ENVELOPE_FITS_OFFLINE");
   assert.equal(plan.authorizesExecution, false);
-  assert.equal(plan.primary.calls, 18);
-  assert.equal(plan.contingency.calls, 70);
-  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 50);
+  assert.equal(plan.primary.calls, 17);
+  assert.equal(plan.contingency.calls, 66);
+  assert.equal(plan.contingency.stages.DOMAIN_ASSESSMENT.calls, 46);
   assert.equal(plan.contingency.stages.VERIFICATION.calls, 6);
   assert.equal(plan.contingency.stages.VERIFICATION.tokens, 9000);
   assert.equal(plan.contingency.stages.ADJUDICATION.calls, 4);
@@ -359,9 +359,10 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   assert.ok(plan.contingency.stages.VERIFICATION.elapsedMs > plan.primary.stages.DOMAIN_ASSESSMENT.elapsedMs);
   const { beforeClaimReview } = plan.contingency;
   // Three two-attempt opening operations, minus the two rescan attempts already in the domain total.
-  assert.deepEqual(beforeClaimReview.work, { calls: 54, tokens: plan.contingency.stages.DOMAIN_ASSESSMENT.tokens + 6000 });
-  assert.deepEqual(beforeClaimReview.required, { calls: 56, tokens: beforeClaimReview.work.tokens + 3000 });
-  const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 48 }, maxTokensByStage: { VERIFICATION: 4499 } }).view();
+  assert.deepEqual(beforeClaimReview.work, { calls: 50, tokens: plan.contingency.stages.DOMAIN_ASSESSMENT.tokens + 6000 });
+  assert.deepEqual(beforeClaimReview.required, { calls: 52, tokens: beforeClaimReview.work.tokens + 3000 });
+  // The domain cap accommodates extraction attempts but leaves no room for the rescan.
+  const tighter = new ModelBudget({ ...modeledLimits, maxCallsByStage: { DOMAIN_ASSESSMENT: 44 }, maxTokensByStage: { VERIFICATION: 4499 } }).view();
   const constrained = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: tighter, workload: testWorkload });
   assert.equal(constrained.independentReviewHeadroom.status, "FITS_CONFIGURED_CAPS");
   assert.equal(constrained.primary.beforeClaimReview.status, "FITS_CONFIGURED_CAPS");
@@ -370,7 +371,7 @@ test("whole-run accounting includes cross-provider verification, rescan, adjudic
   ]);
   assert.deepEqual(constrained.contingency.violations, [
     { scope: "VERIFICATION", metric: "tokens", required: 9000, limit: 4499 },
-    { scope: "DOMAIN_ASSESSMENT", metric: "calls", required: 50, limit: 48 }
+    { scope: "DOMAIN_ASSESSMENT", metric: "calls", required: 46, limit: 44 }
   ]);
   assert.equal(constrained.status, "DOES_NOT_FIT_MODELED_LIMITS");
   assert.notEqual(plan.manifestHash, constrained.manifestHash);
@@ -430,8 +431,8 @@ test("extraction and review holds can exceed the run cap even when the primary w
   });
   const generous = estimate(modeledLimits.maxCalls, modeledLimits.maxTokens);
   const { beforeClaimReview } = generous.primary;
-  assert.deepEqual(beforeClaimReview.work, { calls: 15, tokens: generous.primary.stages.DOMAIN_ASSESSMENT.tokens + 4500 });
-  assert.deepEqual(beforeClaimReview.required, { calls: 21, tokens: beforeClaimReview.work.tokens + 9000 });
+  assert.deepEqual(beforeClaimReview.work, { calls: 14, tokens: generous.primary.stages.DOMAIN_ASSESSMENT.tokens + 4500 });
+  assert.deepEqual(beforeClaimReview.required, { calls: 20, tokens: beforeClaimReview.work.tokens + 9000 });
   const { calls, tokens } = beforeClaimReview.required;
   const exact = estimate(calls, tokens);
   assert.equal(exact.primary.beforeClaimReview.status, "FITS_CONFIGURED_CAPS");

@@ -341,9 +341,9 @@ test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive 
   assert.equal(purposeDecision(full.run).value, purposeDecision(reduced.run).value);
   assert.deepEqual(full.run.approvedIntake.effectiveDossier, reduced.run.approvedIntake.effectiveDossier);
   assert.notEqual(full.run.approvedIntake.snapshotHash, reduced.run.approvedIntake.snapshotHash);
-  // Observed baseline, separate from the hand labels above. Deliberate changes should explain the delta.
-  const baselineCalls = { full: { fixed: [4, 4, 4, 4, 0, 4], adaptive: [3, 5, 3, 5, 0, 3] },
-    reduced: { fixed: [0, 4, 0, 4, 0, 4], adaptive: [0, 4, 0, 2, 0, 1] } };
+  // The B4 binding fix removes one adaptive batch from each fixture.
+  const baselineCalls = { full: { fixed: [4, 4, 4, 4, 0, 4], adaptive: [3, 4, 3, 5, 0, 3] },
+    reduced: { fixed: [0, 4, 0, 4, 0, 4], adaptive: [0, 3, 0, 2, 0, 1] } };
   for (const [scope, { run }, labels] of [["full", full, fullLabels], ["reduced", reduced, smallerLabels]]) {
     for (const mode of ["fixed", "adaptive"]) {
       const { calls, material, unrelated } = await measure(t, { run, ...labels, knowledge, mode, scope });
@@ -353,7 +353,7 @@ test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive 
           : ["readme", "brief"].includes(label) ? "NO_ELIGIBLE_PACKET" : "CO_SELECTED";
         assert.equal(status, expected, `${scope} ${mode}: ${label}`);
       }
-      assert.equal(unrelated[0].status, "CO_SELECTED"); // Both modes overselect this packet for an unrelated criterion.
+      assert.equal(unrelated[0].status, mode === "fixed" ? "CO_SELECTED" : "NOT_CO_SELECTED");
     }
   }
   assert.equal(fetch.mock.callCount(), 0);
@@ -398,9 +398,9 @@ test("Step D1: audit pre-batch bindings against the full-scope evidence oracle",
       assert.ok(signals.includes("CRITERION_TARGETED") && coSelected, label);
     }
   }
-  // Both kinds of over-selection matter: removing broad hints alone cannot fix B4.
+  // Retention alone does not bind to B4. The unrelated C1 hint is still domain-only.
   assert.deepEqual(unrelated.map(({ signals, coSelected }) => [signals, coSelected]), [
-    [["CRITERION_TARGETED"], true], [[], false], [["DOMAIN_ONLY"], true]
+    [[], false], [[], false], [["DOMAIN_ONLY"], true]
   ]);
   const domainOnly = audit.units.flatMap(({ sourceUnitId, origin, signals }) => signals.filter(({ targetObjectIds }) => !targetObjectIds.length)
     .map(({ domain }) => ({ label: unitLabels.get(sourceUnitId), kind: unitKinds.get(sourceUnitId), origin, domain,
@@ -433,7 +433,8 @@ test("Step D2: targeted batches preserve the labeled full-scope pairs, with broa
   }
   assert.ok(selected(baseline, ["executed", "CTRL-C1"]).length);
   assert.deepEqual(selected(trial, ["executed", "CTRL-C1"]), []);
-  assert.ok(selected(trial, ["store", "CTRL-B4"]).length, "targeted B4 false positive is a separate issue");
+  assert.deepEqual(selected(baseline, ["store", "CTRL-B4"]), []);
+  assert.deepEqual(selected(trial, ["store", "CTRL-B4"]), []);
   const reviewOnly = groups.filter(({ disposition }) => disposition === "BROAD_HINT_REVIEW_ONLY").flatMap(({ workItemIds }) => workItemIds);
   const plannedItems = ({ batches }) => new Set(batches.filter(({ status }) => status === "PLANNED").flatMap(({ workItemIds }) => workItemIds));
   const beforeItems = plannedItems(baseline);
@@ -640,4 +641,49 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
       ...(process.env.SAE_STEP_D4_DETAILS === "1" ? { rows } : {}) }));
   }
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("B4 binds confidentiality-relevant lineage and preserves the exact B2 retention evidence", async () => {
+  const controls = {
+    credentialStore: ["src/credential-store.js", "application/javascript",
+      "export function write(pool, password) { return pool.query('INSERT INTO credentials (password) VALUES ($1)', [password]); }"],
+    personalStore: ["src/contact-store.js", "application/javascript",
+      "export function write(pool, email) { return pool.query('INSERT INTO contacts (email) VALUES ($1)', [email]); }"],
+    redactedLog: ["src/redacted-log.js", "application/javascript",
+      "export function audit(logger, summary) { logger.info(redactText(summary)); }"]
+  };
+  const full = await acquire(false, false, controls);
+  const { unitLabels } = await approve(full);
+  const { run } = full;
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  const audit = auditOfflineDomainBindings(run, { knowledge });
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const lineageUnits = new Map(run.packets.flatMap(({ sourceUnits }) => sourceUnits)
+    .filter(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE")
+    .map((unit) => [unitLabels.get(unit.id), unit]));
+  const b4 = audit.groups.find(({ workItemIds }) => workItemIds.includes("CTRL-B4"));
+  const b4Batch = plan.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-B4"));
+  assert.equal(b4Batch?.status, "PLANNED");
+  assert.ok(b4.workItemIds.includes("AP-B4"));
+  for (const [label, expectedSignal] of [["credentialStore", "AUTH_OR_CREDENTIAL_MATERIAL"],
+    ["personalStore", "PERSONAL_OR_SPECIAL_CATEGORY_FIELDS"], ["redactedLog", "REDACTED_OR_HASHED_PAYLOAD"]]) {
+    const unit = lineageUnits.get(label);
+    assert.ok(JSON.parse(unit.content).dataLineage.some(({ dataSignals }) => dataSignals.includes(expectedSignal)), label);
+    assert.ok(b4.bindings.some(({ sourceUnitId, binding }) => sourceUnitId === unit.id && binding === "CRITERION_TARGETED"), label);
+    assert.ok(b4Batch.sourceUnitIds.includes(unit.id), label);
+  }
+  const b2Batch = plan.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  assert.equal(b2Batch?.status, "PLANNED");
+  const workIndex = new Map(assessmentWorkItems(knowledge, run.dossier, "B").map((item) => [item.objectId, item]));
+  const { packets } = adaptiveDomainBatchRequest(run, b2Batch, b2Batch.workItemIds.map((id) => workIndex.get(id)), options);
+  for (const { provider } of b2Batch.routes) validateProviderEvidence(run, packets, provider);
+  const selected = packets.flatMap(({ sourceUnits }) => sourceUnits);
+  for (const [label, operation, targetName] of [["store", "WRITE_OR_UPSERT", "chat_sessions"],
+    ["cleanup", "DELETE_OR_PURGE", "chat_sessions"], ["counter", "WRITE_OR_UPSERT", "audit_transcripts"]]) {
+    const unit = lineageUnits.get(label);
+    assert.ok(JSON.parse(unit.content).dataLineage.some((item) => item.operation === operation && item.targetName === targetName), label);
+    assert.deepEqual(selected.find(({ id }) => id === unit.id), unit, label);
+    assert.ok(!b4.bindings.some(({ sourceUnitId }) => sourceUnitId === unit.id), `${label}: retention alone must not bind to B4`);
+  }
 });

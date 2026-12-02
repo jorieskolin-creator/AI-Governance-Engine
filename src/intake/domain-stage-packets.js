@@ -568,8 +568,13 @@ export function bindDerivedUnitToDomains(unit) {
       for (const b of PROMPT_SIGNAL_BINDINGS[sig] ?? []) addBinding(acc, b);
     }
   } else if (unit.evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE") {
-    if ((parsed.dataLineage ?? []).length > 0) {
-      addBinding(acc, { domain: "B", objects: ["B1", "B2", "B3", "B4"], tier: "HIGH" });
+    const dataLineage = parsed.dataLineage ?? [];
+    if (dataLineage.length > 0) {
+      const objects = ["B1", "B2", "B3"];
+      // Route sensitive data flows to confidentiality review. Storage and expiry alone are retention evidence.
+      if (dataLineage.some(({ dataSignals = [] }) => dataSignals.includes("AUTH_OR_CREDENTIAL_MATERIAL")
+        || dataSignals.includes("PERSONAL_OR_SPECIAL_CATEGORY_FIELDS"))) objects.push("B4");
+      addBinding(acc, { domain: "B", objects, tier: "HIGH" });
       addBinding(acc, { domain: "D", objects: ["D1", "D4"], tier: "MEDIUM" });
       addBinding(acc, { domain: "F", objects: ["F5"], tier: "MEDIUM" });
     }

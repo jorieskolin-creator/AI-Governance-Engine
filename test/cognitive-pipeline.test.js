@@ -408,7 +408,7 @@ test("later domain work cannot spend held review capacity, and unused capacity i
     }
   });
   assert.ok(run.domainBatchProgress.some(({ failureCode }) => failureCode === "COGNITIVE_PROTECTED_HEADROOM"));
-  assert.ok(criterionOutcomeRows(result).some(({ outcome }) => outcome === "Deferred by a budget limit"));
+  assert.ok(criterionOutcomeRows(result).some(({ outcome }) => outcome === "Stopped by a budget limit"));
   assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
   assert.ok(afterReview.callsByStage.VERIFICATION > 0);
   assert.ok(afterReview.executionAllowances.remainingProtectedHeadroom.VERIFICATION.calls < 4);
@@ -466,6 +466,13 @@ test("a mid-domain failure preserves earlier verified results and leaves later w
   assert.equal(coverage.find(({ objectId }) => objectId === "CTRL-D1").status, "ASSESSED");
   assert.ok(coverage.some(({ status, evidenceStatus }) => status === "FAILED" && evidenceStatus === "PROVIDER_REQUEST_FAILED"));
   assert.ok(coverage.some(({ status, evidenceStatus }) => status === "UNKNOWN" && evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE"));
+  const stored = deserializeDurableRun(serializeDurableRun(run)).result;
+  const searchScopes = stored.cognitive.coverage.itemSearchScopes.filter(({ domain }) => domain === "D");
+  const checkpointedSearches = run.domainBatchProgress.filter(({ domain }) => domain === "D").flatMap(({ assessmentResults }) =>
+    assessmentResults.filter(({ status }) => status === "NO_EVIDENCE_FOUND").map(({ objectId, scope }) => ({ domain: "D", objectId, scope })));
+  assert.deepEqual(searchScopes, checkpointedSearches);
+  assert.ok(searchScopes.every(({ scope }) => scope === "BOUNDED_EVIDENCE_BATCH"));
+  assert.deepEqual(criterionOutcomeRows(stored), criterionOutcomeRows(result));
   const criteria = criterionOutcomeRows(result);
   assert.equal(criteria.find(({ objectId }) => objectId === "CTRL-D1").outcome, "Independently verified work recorded");
   assert.equal(criteria.find(({ objectId }) => objectId === "CTRL-A1").outcome, "Provisional claim — no locked finding");
@@ -703,6 +710,12 @@ test("a returned result with no routed domain evidence does not imply that any c
   const noRouted = criterionOutcomeRows(result).filter(({ outcome }) => outcome === "No eligible evidence routed");
   assert.ok(machine.length);
   assert.deepEqual(noRouted.map(({ objectId }) => objectId), machine.map(({ objectId }) => objectId));
+  assert.equal(result.cognitive.coverage.itemSearchScopes.length, machine.length);
+  assert.ok(result.cognitive.coverage.itemSearchScopes.every(({ scope }) => scope === "NO_RELEVANT_EVIDENCE_PACKET"));
+  const historical = structuredClone(result);
+  delete historical.cognitive.coverage.itemSearchScopes;
+  assert.doesNotMatch(Object.fromEntries(assessmentStatusRows(historical))["Evidence coverage"], /No eligible evidence was routed/);
+  assert.ok(criterionOutcomeRows(historical).some(({ outcome }) => outcome === "No supported result recorded — search not established"));
   assert.match(rows["Independent verification"], /No eligible domain claims/);
   assert.match(rows["Source coverage"], /1 source omission.*Review required/);
   assert.ok(result.hardGates.some(({ code }) => code === "SOURCE_COVERAGE_INCOMPLETE"));

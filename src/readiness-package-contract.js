@@ -370,7 +370,22 @@ const COGNITIVE_SCHEMA = Object.freeze({
     rolloutMode: { const: "ENABLED" },
     authorityBoundary: { type: "string", minLength: 1 },
     solutionModel: { type: "object" },
-    coverage: { type: "object", required: ["complete"], properties: { complete: { type: "boolean" }, verificationTelemetry: VERIFICATION_TELEMETRY_SCHEMA } },
+    coverage: {
+      type: "object", required: ["complete"],
+      properties: {
+        complete: { type: "boolean" }, verificationTelemetry: VERIFICATION_TELEMETRY_SCHEMA,
+        itemSearchScopes: {
+          type: "array", items: {
+            type: "object", additionalProperties: false, required: ["domain", "objectId", "scope"],
+            properties: {
+              domain: { type: "string", enum: ["A", "B", "C", "D", "E", "F"] },
+              objectId: { type: "string", minLength: 1 },
+              scope: { enum: ["BOUNDED_EVIDENCE_BATCH", "NO_RELEVANT_EVIDENCE_PACKET"] }
+            }
+          }
+        }
+      }
+    },
     coverageMatrix: COVERAGE_MATRIX_SCHEMA,
     narrative: { type: "object" },
     factCheck: { type: "object" },

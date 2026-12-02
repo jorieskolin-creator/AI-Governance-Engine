@@ -51,6 +51,17 @@ test("criterion outcomes stay conservative when exact locks or execution evidenc
     "No supported result recorded — search not established", "Provisional claim — no locked finding",
     "No local evidence binding for this item", "Unknown — outcome not established"
   ]);
+  for (const modelExecutionTrace of [[], [{ schemaName: "domain_a_claims", status: "COMPLETED" }]]) {
+    const historical = { ...pkg, cognitive: { ...pkg.cognitive, modelExecutionTrace } };
+    assert.equal(criterionOutcomeRows(historical)[0].outcome, "No supported result recorded — search not established");
+  }
+
+  const withSearchScope = (domain, scope) => ({
+    ...pkg, cognitive: { ...pkg.cognitive, coverage: { itemSearchScopes: [{ objectId: entry.objectId, domain, scope }] } }
+  });
+  assert.equal(criterionOutcomeRows(withSearchScope("B", "BOUNDED_EVIDENCE_BATCH"))[0].outcome, "No supported result recorded — search not established");
+  assert.equal(criterionOutcomeRows(withSearchScope("A", "BOUNDED_EVIDENCE_BATCH"))[0].outcome, "Searched in a bounded batch — no supported result retained");
+  assert.equal(criterionOutcomeRows(withSearchScope("A", "NO_RELEVANT_EVIDENCE_PACKET"))[0].outcome, "No eligible evidence routed");
   const html = criterionOutcomesMarkup(pkg);
   assert.match(html, /&lt;sample criterion&gt;/);
   assert.doesNotMatch(html, /Fixture-only finding prose|<sample criterion>|EXAMPLE-QUESTION/);

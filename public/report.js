@@ -1,7 +1,7 @@
 import { sanitizeRestrictedText, sanitizeRestrictedValue } from "./content-policy.js";
 import { projectSourceOmissions, SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN } from "./source-omissions.js";
 
-export const REPORT_VERSION = "assurance-report-1.7.0";
+export const REPORT_VERSION = "assurance-report-1.8.0";
 
 const array = (value) => Array.isArray(value) ? value : [];
 const label = (value) => String(value ?? "").replaceAll("_", " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -82,9 +82,9 @@ function criterionCoverage(pkg) {
   if (!Array.isArray(matrix?.entries)) return "Criterion coverage not recorded.";
   const mandatory = matrix.entries.filter(({ mandatory }) => mandatory);
   const machine = mandatory.filter(({ status }) => status !== "HUMAN_INTERPRETATION_REQUIRED");
-  const trace = pkg.cognitive.modelExecutionTrace;
-  const noDomainAttempts = Array.isArray(trace) && !trace.some(({ schemaName }) => /^domain_[a-f]_claims$/.test(schemaName));
-  if (machine.length && noDomainAttempts && machine.every(({ evidenceStatus }) => ["NO_EVIDENCE_FOUND", "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"].includes(evidenceStatus))) {
+  const searchScopes = itemSearchScopes(pkg.cognitive);
+  if (machine.length && machine.every(({ domain, objectId, evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"
+    || searchScopes.get(itemSearchKey(domain, objectId)) === "NO_RELEVANT_EVIDENCE_PACKET")) {
     return "No eligible evidence was routed for domain assessment. This does not establish absence or a pass.";
   }
   const unknown = mandatory.filter(({ status }) => status === "UNKNOWN").length;
@@ -98,17 +98,18 @@ const criterionMappings = {
   ASSESSMENT: "assessmentObjectIds", FINDING: "findingDefinitionIds"
 };
 const criterionKey = (domain, kind, id) => `${domain}:${kind}:${id}`;
+const itemSearchKey = (domain, objectId) => `${domain}:${objectId}`;
 const budgetStops = new Set(["COGNITIVE_BUDGET_EXHAUSTED", "COGNITIVE_PROTECTED_HEADROOM", "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED"]);
+
+function itemSearchScopes(cognitive) {
+  return new Map(array(cognitive.coverage?.itemSearchScopes).map(({ domain, objectId, scope }) => [itemSearchKey(domain, objectId), scope]));
+}
 
 export function criterionOutcomeRows(pkg) {
   const cognitive = pkg.cognitive;
   if (!cognitive) return [];
   const matrix = pkg.coverageMatrix ?? cognitive.coverageMatrix;
-  const attempts = new Map();
-  for (const { schemaName, status } of array(cognitive.modelExecutionTrace)) {
-    const domain = /^domain_([a-f])_claims$/.exec(schemaName)?.[1].toUpperCase();
-    if (domain) attempts.set(domain, attempts.get(domain) === "COMPLETED" ? "COMPLETED" : status);
-  }
+  const searchScopes = itemSearchScopes(cognitive);
   const locked = new Set();
   for (const finding of array(cognitive.lockedFindings)) {
     for (const domain of array(finding.domains)) {
@@ -118,21 +119,22 @@ export function criterionOutcomeRows(pkg) {
     }
   }
   return array(matrix?.entries).map(({ objectId, title, kind, domain, status, evidenceStatus }) => {
+    const scope = searchScopes.get(itemSearchKey(domain, objectId));
     let outcome = "Unknown — outcome not established";
     if (status === "NOT_APPLICABLE") outcome = "Not applicable to the lifecycle scope";
     else if (status === "HUMAN_INTERPRETATION_REQUIRED") outcome = "Human interpretation required";
-    else if (status === "FAILED") outcome = budgetStops.has(evidenceStatus) ? "Deferred by a budget limit" : "Assessment failed";
-    else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
+    else if (status === "FAILED") {
+      outcome = budgetStops.has(evidenceStatus) ? "Stopped by a budget limit"
+        : evidenceStatus ? "Assessment failed" : "Domain assessment failed — item outcome unavailable";
+    } else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
     else if (evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING") outcome = "No local evidence binding for this item";
+    else if (scope === "NO_RELEVANT_EVIDENCE_PACKET") outcome = "No eligible evidence routed";
     else if (status === "ASSESSED" && evidenceStatus === "CLAIM_PROPOSED") {
       if (locked.has(criterionKey(domain, kind, objectId))) outcome = "Independently verified work recorded";
       else outcome = Array.isArray(cognitive.lockedFindings) ? "Provisional claim — no locked finding" : "Claim proposed — lock outcome not recorded";
     } else if (status === "ASSESSED" && evidenceStatus === "NO_EVIDENCE_FOUND") {
-      // Fixed execution uses the same matrix marker for no packet and for a successful search with no retained claim.
-      if (attempts.get(domain) === "COMPLETED") outcome = "Searched in a bounded batch — no supported result retained";
-      else if (Array.isArray(cognitive.modelExecutionTrace) && !attempts.has(domain) && matrix.domainStatus?.[domain] === "COMPLETED") {
-        outcome = "No eligible evidence routed";
-      } else outcome = "No supported result recorded — search not established";
+      outcome = scope === "BOUNDED_EVIDENCE_BATCH" ? "Searched in a bounded batch — no supported result retained"
+        : "No supported result recorded — search not established";
     }
     return { objectId, title, kind, domain, outcome };
   });
@@ -142,7 +144,7 @@ export function criterionOutcomesMarkup(pkg) {
   const rows = criterionOutcomeRows(pkg);
   if (!rows.length) return "";
   const body = rows.map(({ title, kind, domain, outcome }) => `<tr><td>${escapeHtml(domain)}</td><td>${escapeHtml(title)}<small class="report-trace">${escapeHtml(label(kind))}</small></td><td>${escapeHtml(outcome)}</td></tr>`).join("");
-  return `<p class="report-lead">These are work outcomes, not control passes or verified negative findings. A budget limit may stop a first attempt or a retry. Only coverage status is shown here, not finding content.</p><div class="report-table-scroll"><table class="report-table criterion-table"><thead><tr><th scope="col">Domain</th><th scope="col">Criterion</th><th scope="col">Recorded outcome</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  return `<p class="report-lead">These outcomes describe assessment work. Consult the findings for assurance conclusions. A budget limit can stop a first attempt or a retry.</p><div class="report-table-scroll"><table class="report-table criterion-table"><thead><tr><th scope="col">Domain</th><th scope="col">Criterion</th><th scope="col">Recorded outcome</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
 export function assessmentStatusRows(pkg) {

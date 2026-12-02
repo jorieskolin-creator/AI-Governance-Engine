@@ -154,8 +154,8 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
   assert.ok(units.every(({ media, derivation }) => !media && derivation?.rawContentIncluded === false));
   assert.throws(() => approvedBudgetScenario(preview, preview.previewHash, "NONE"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
   const testLimits = budgetReviewLimits(budget, { run: { tokens: 2_025_000, elapsedMs: 1_800_000 },
-    stages: { DOMAIN_ASSESSMENT: { tokens: 1_010_000, elapsedMs: 1_000_000 },
-      VERIFICATION: { tokens: 550_000, elapsedMs: 1_300_000 }, ADJUDICATION: { tokens: 325_000, elapsedMs: 365_000 } } });
+    stages: { DOMAIN_ASSESSMENT: { tokens: 1_010_000, elapsedMs: 1_600_000 },
+      VERIFICATION: { tokens: 550_000, elapsedMs: 1_650_000 }, ADJUDICATION: { tokens: 325_000, elapsedMs: 1_220_000 } } });
   const reviewed = buildBudgetReview(run, { ...previewOptions, limits: testLimits });
   const chosen = approvedBudgetScenario(reviewed, reviewed.previewHash, "NONE");
   assert.equal(chosen.status, "HIGHER_BUDGET_REQUIRED");

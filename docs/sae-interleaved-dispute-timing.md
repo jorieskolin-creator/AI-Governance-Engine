@@ -6,9 +6,9 @@ This replay uses the Landing inputs with an added monitoring declaration and a t
 node --test --test-name-pattern='two interleaved disputes' test/domain-execution-plan.test.js
 ```
 
-## Forecast and replay
+## Base forecast and replay
 
-| Clock | Forecast | Simulated span | Difference |
+| Clock | Prior forecast | Corrected forecast and simulated span | Increase |
 |---|---:|---:|---:|
 | Whole run | 395 s | 395 s | 0 s |
 | Solution understanding | 45 s | 45 s | 0 s |
@@ -22,4 +22,17 @@ The forecast and replay both count 14 calls. Each stage clock runs from its firs
 
 The preview groups primary claim checks, rescans, rechecks, and adjudications by operation. Execution performs all four steps for each disputed claim before continuing to the next claim. With the modeled timings, the first claim's recheck and adjudication therefore add 35 seconds before the last domain rescan. Its adjudication adds 20 seconds before the last verification recheck. The second claim's verification, rescan, and recheck add 50 seconds between adjudications. The whole-run sum remains 395 seconds. [Preview calculation](../src/cognitive/budget-review.js) · [Execution order](../src/cognitive/pipeline.js)
 
-Default caps allow both claims to finish in this fixture. A stage cap close to the forecast can leave less time than the modeled work requires. Correct the preview's stage spans for claim-by-claim order before extending elapsed-time protection to the dispute path. This replay measures the zero-extra path with simulated timing. Recovery timing, local waiting time, and live provider latency are outside this measurement.
+Default caps allow both claims to finish in this fixture. The corrected preview uses the same claim order and exactly matches every simulated span. An approval from the prior forecast fails the preview-hash check when the stage spans change.
+
+## Rechecked budget scenarios
+
+| Fixture and approved test scenario | Domain span, prior → corrected | Verification span, prior → corrected | Adjudication span, prior → corrected | Default decision |
+|---|---:|---:|---:|---|
+| Landing, 4 extra attempts | 790 → 1,140 s | 985 → 1,185 s | 400 → 900 s | Blocked |
+| Juniper full, 0 extra attempts | 990 → 1,585 s | 1,290 → 1,630 s | 360 → 1,210 s | Blocked |
+| Juniper reduced, 0 extra attempts | 380 → 590 s | 515 → 635 s | 140 → 440 s | Now blocked on two stage caps |
+| Mixed repository and PDF, 0 extra attempts | 990 → 1,585 s | 1,290 → 1,630 s | 360 → 1,210 s | Blocked |
+
+The reduced Juniper whole-run forecast still fits its default caps. Verification needs 635 seconds against a 600-second cap, and adjudication needs 440 seconds against a 300-second cap. All four replay variants completed under explicit test ceilings for the corrected stage spans. Whole-run forecasts for calls, reserved tokens and elapsed time remain the same for these scenarios.
+
+The exact two-claim match is for the base sequence with zero extra attempts, using simulated timing. Extra attempts use the existing serial allowance. Extending runtime protection to the disputed-claim path and modeling actual recovery and local delays remain separate validation work.

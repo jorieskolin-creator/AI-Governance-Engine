@@ -461,7 +461,7 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
       COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_REVIEWED_BUDGET_EXTRA_ATTEMPTS: "5", COGNITIVE_MAX_CALLS_PER_RUN: "3",
       COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
       COGNITIVE_REVIEWED_BUDGET_CEILINGS: JSON.stringify({ run: { calls: 180, elapsedMs: 1800000 },
-        stages: { VERIFICATION: { elapsedMs: 1800000 }, DOMAIN_ASSESSMENT: { elapsedMs: 1800000 } } }),
+        stages: { VERIFICATION: { elapsedMs: 1800000 }, DOMAIN_ASSESSMENT: { elapsedMs: 1800000 }, ADJUDICATION: { elapsedMs: 1800000 } } }),
       OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
   });
   const exited = once(child, "exit");

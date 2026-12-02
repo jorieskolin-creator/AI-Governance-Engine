@@ -15,6 +15,7 @@ import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-fe
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
+import { criterionOutcomeRows } from "../public/report.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const policy = modelPolicy({ OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" });
@@ -186,6 +187,12 @@ test("adaptive execution matches the measured request plan and preserves evidenc
   assert.deepEqual(checkpointed.sort(), plan.batches.flatMap(({ workItemIds }) => workItemIds).sort());
   assert.deepEqual(result.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING")
     .map(({ objectId, status }) => { assert.equal(status, "UNKNOWN"); return objectId; }).sort(), unrouted.sort());
+  const searchScopes = result.cognitive.coverage.itemSearchScopes;
+  const reportedOutcomes = new Map(criterionOutcomeRows(result).map(({ objectId, outcome }) => [objectId, outcome]));
+  assert.ok(searchScopes.length);
+  assert.ok(searchScopes.every(({ scope, objectId }) => scope === "BOUNDED_EVIDENCE_BATCH"
+    && reportedOutcomes.get(objectId) === "Searched in a bounded batch — no supported result retained"));
+  assert.ok(unrouted.every((objectId) => reportedOutcomes.get(objectId) === "No local evidence binding for this item"));
   assert.equal(result.coverageMatrix.complete, false);
   assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
   assert.equal(fetch.mock.callCount(), 0);

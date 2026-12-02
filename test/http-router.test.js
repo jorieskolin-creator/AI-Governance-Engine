@@ -496,6 +496,8 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     const races = await Promise.all([post(`${runPath}/execute`, selection), post(`${runPath}/execute`, selection)]);
     assert.deepEqual(races.map(({ status }) => status).sort(), [202, 409]);
     const queued = races.find(({ status }) => status === 202).body;
+    assert.match(preview.body.workPlanHash, /^[a-f0-9]{64}$/);
+    assert.equal(queued.approvedBudget.workPlanHash, preview.body.workPlanHash);
     assert.deepEqual(queued.approvedBudget.limits, chosen.offeredLimits);
     let status;
     for (let attempt = 0; attempt < 80; attempt++) {

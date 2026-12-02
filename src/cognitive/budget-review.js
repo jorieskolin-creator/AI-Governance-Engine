@@ -1,6 +1,6 @@
 import { invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
-import { buildOfflineDomainExecutionPlan } from "./domain-execution-plan.js";
+import { buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { measureReviewedOpening } from "./pipeline.js";
 import { ModelBudget } from "./provider-client.js";
 
@@ -130,7 +130,8 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
     unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
     estimatedResponseDependentWork: true
   };
-  return { ...preview, previewHash: sha256(preview) };
+  // The full plan hash already binds the work. Keep approvals compatible with existing queued runs.
+  return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan) };
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {

@@ -6,7 +6,7 @@ import {
   ROUTING_SCHEMA, SOLUTION_FACT_VERIFICATION_SCHEMA, SOLUTION_MODEL_SCHEMA,
   SYNTHESIS_SCHEMA, validateExecutionApproval, VERIFICATION_SCHEMA
 } from "./contracts.js";
-import { adaptiveDomainBatchRequest, buildOfflineDomainExecutionPlan } from "./domain-execution-plan.js";
+import { adaptiveDomainBatchRequest, buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { COGNITIVE_PROVIDERS } from "./provider-adapters.js";
 import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
 import { modelPolicy } from "./model-policy.js";
@@ -995,6 +995,9 @@ export async function executeCognitiveRun(run, options = {}) {
   if (options.adaptiveDomainBatching) {
     invariant(client.budget === budget, "Adaptive domain batching requires the admitted execution budget");
     const admission = prepareCognitiveAdmission(run, { ...options, knowledge, policy, budget });
+    if (options.expectedWorkPlanHash !== undefined && domainExecutionWorkHash(admission.adaptivePlan) !== options.expectedWorkPlanHash) {
+      throw Object.assign(new Error("The assessment work differs from the reviewed plan."), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+    }
     assertCognitiveFeasibility(admission.feasibility);
     adaptivePlan = admission.adaptivePlan;
   }

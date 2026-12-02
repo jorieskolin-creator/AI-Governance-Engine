@@ -3,7 +3,7 @@ import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { sha256 } from "../src/core/hash.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainScheduleMs, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainExecutionWorkHash, domainScheduleMs, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -564,6 +564,16 @@ test("reviewed scenarios price the costliest attempts, offer bounded caps, and b
   assert.deepEqual(buildBudgetReview(recovered, options), preview);
   assert.notEqual(buildBudgetReview(recovered, { ...options, maxExtraAttempts: 8 }).previewHash, preview.previewHash);
   assert.doesNotMatch(JSON.stringify(preview), /INSERT INTO|session-store\.js|SOURCE_PACKET/);
+  const { previewHash, workPlanHash, ...priorPreview } = preview;
+  assert.equal(sha256(priorPreview), previewHash, "queued approvals from the previous release can revalidate");
+  const executionPlan = buildOfflineDomainExecutionPlan(recovered, { ...options, budget: workerBudget.view() });
+  assert.notEqual(executionPlan.manifestHash, preview.planHash, "the plan diagnostics include approved cap changes");
+  assert.equal(domainExecutionWorkHash(executionPlan), workPlanHash);
+  let transportCalls = 0;
+  await assert.rejects(executeCognitiveRun(recovered, { ...options, adaptiveDomainBatching: true, budget: workerBudget,
+    domainConcurrency: 1, expectedWorkPlanHash: workPlanHash, transport: () => { transportCalls++; }
+  }), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  assert.equal(transportCalls, 0);
 });
 
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {

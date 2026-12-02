@@ -2,7 +2,7 @@ import { invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { measureReviewedOpening } from "./pipeline.js";
-import { ModelBudget } from "./provider-client.js";
+import { CLAIM_VERIFICATION_ESTIMATE_MS, ModelBudget } from "./provider-client.js";
 
 const metrics = ["calls", "tokens", "elapsedMs"];
 const stages = ["SOLUTION_UNDERSTANDING", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION", "SYNTHESIS", "FACT_CHECK"];
@@ -93,7 +93,7 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
   }
   const largestBatch = Math.max(0, ...planned.map(({ routes }) => routes[0].normal.estimatedInputTokens));
   const verifyInput = Math.max(3_500, largestBatch);
-  const verification = estimated("Independent claim checks", "VERIFICATION", claimBound, verifyInput, 15_000);
+  const verification = estimated("Independent claim checks", "VERIFICATION", claimBound, verifyInput, CLAIM_VERIFICATION_ESTIMATE_MS);
   estimated("Disputed claim rescans", "DOMAIN_ASSESSMENT", claimBound, verifyInput + 1_000, 20_000);
   estimated("Disputed claim rechecks", "VERIFICATION", claimBound, verifyInput, 15_000);
   const adjudication = estimated("Disputed claim adjudication", "ADJUDICATION", claimBound, verifyInput + 2_000, 20_000);
@@ -146,5 +146,6 @@ export function modelBudgetForReview(preview, scenario) {
   const byStage = (metric) => Object.fromEntries(Object.entries(stages).map(([stage, cap]) => [stage, cap[metric]]));
   return new ModelBudget({ maxCalls: run.calls, maxTokens: run.tokens, maxMs: run.elapsedMs,
     maxCallsByStage: byStage("calls"), maxTokensByStage: byStage("tokens"), maxMsByStage: byStage("elapsedMs"),
-    protectedHeadroomByStage: preview.holds, maxAdditionalAttempts: scenario.extraAttempts, reviewedAttemptPolicy: true });
+    protectedHeadroomByStage: preview.holds, protectedVerificationClaims: preview.holds.VERIFICATION.calls,
+    maxAdditionalAttempts: scenario.extraAttempts, reviewedAttemptPolicy: true });
 }

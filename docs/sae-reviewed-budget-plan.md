@@ -21,7 +21,11 @@ Show the estimate between approved Intake and execution. Mark blocked batches an
 
 ## 3. Enforce the approved limits
 
-Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve calls and tokens for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.
+Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve capacity for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.
+
+Reviewed execution protects the modeled 15 seconds per pending primary claim check. Earlier attempts, including repairs and fallbacks, use the cutoff that leaves that time under the run clock and any active verification-stage clock. Opening solution-fact verification can start the stage clock. Each primary claim check releases its own window, and the worker uses the actual claim count at this point. It releases unused capacity before synthesis. A cutoff can appear as `PROTECTED_REVIEW_TIME` in the attempt trace. The approved hard caps still govern late responses.
+
+The time reserve covers primary claim checks. Dispute rechecks and adjudication remain subject to hard deadlines, and discretionary recovery shares any spare time before the next protected check. Local delays can also consume wall-clock time. Test the elapsed spans for interleaved dispute paths separately before treating those paths as protected.
 
 ## 4. Validate before rollout
 

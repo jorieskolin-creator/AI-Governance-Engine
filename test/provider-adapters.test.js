@@ -52,6 +52,58 @@ test("reviewed execution shares an allowance and enforces one repair and one eli
   }
 });
 
+for (const [hardDeadline, maxMs, verificationMs] of [["RUN_BUDGET", 60_000, 90_000], ["STAGE_BUDGET", 90_000, 60_000]]) {
+  test(`reviewed execution protects primary claim checks against the ${hardDeadline} clock`, async () => {
+    let now = 0;
+    const budget = new ModelBudget({ now: () => now, maxMs, maxMsByStage: { VERIFICATION: verificationMs },
+      reviewedAttemptPolicy: true, protectedVerificationClaims: 2, maxAdditionalAttempts: 4 });
+    const policy = candidatePolicy(credentials);
+    const client = new StructuredModelClient({ policy, budget, transport: ({ profile, schemaName, retry }) => {
+      if (schemaName === "early_domain" && retry) now = 30_000;
+      else if (schemaName === "optional_recovery") now = 45_000;
+      else now += 1_000;
+      const value = schemaName === "early_domain" && !retry ? {} : { ok: true };
+      return { value, responseModel: profile.model, usage: { totalTokens: 10 } };
+    } });
+    const request = (role, schemaName, options = {}) => {
+      const [profile, ...fallbackProfiles] = policy.candidates(role);
+      return client.generate({ profile, fallbackProfiles, prompt: "Offline time budget fixture", schemaName, schema, packetHash: "hash",
+        promptVersion: "1", ...options });
+    };
+
+    await request("VERIFICATION", "opening_fact");
+    now = 28_000;
+    await assert.rejects(request("DOMAIN_ASSESSMENT", "early_domain"), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+    const domainAttempts = client.traces.filter(({ schemaName }) => schemaName === "early_domain");
+    assert.deepEqual(domainAttempts.map(({ retry, routeAttempt, failureCode, parameters }) => [retry, routeAttempt, failureCode,
+      parameters.timeoutSource, parameters.timeoutMs]), [
+      [0, 0, "STRUCTURED_OUTPUT_INVALID", "PROTECTED_REVIEW_TIME", 2_000],
+      [1, 0, "COGNITIVE_PROTECTED_HEADROOM", "PROTECTED_REVIEW_TIME", 1_000]
+    ]);
+    const attempts = budget.view().calls;
+    await assert.rejects(request("DOMAIN_ASSESSMENT", "at_cutoff"), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+    assert.equal(budget.view().calls, attempts);
+    assert.ok(!client.traces.some(({ schemaName }) => schemaName === "at_cutoff"));
+
+    budget.beginClaimVerification(2);
+    const first = await request("VERIFICATION", "primary_claim", { useProtectedHeadroom: true });
+    assert.equal(first.trace.parameters.timeoutSource, "PROTECTED_REVIEW_TIME");
+    assert.equal(first.trace.parameters.timeoutMs, 15_000);
+    await assert.rejects(request("ADJUDICATION", "optional_recovery", { discretionary: true }), { failureCode: "COGNITIVE_PROTECTED_HEADROOM" });
+    const recovery = client.traces.at(-1);
+    assert.equal(recovery.parameters.timeoutSource, "PROTECTED_REVIEW_TIME");
+    assert.equal(recovery.parameters.timeoutMs, 14_000);
+    assert.equal(recovery.routeAttempt, 0);
+
+    budget.beginClaimVerification(1);
+    const last = await request("VERIFICATION", "last_claim", { useProtectedHeadroom: true });
+    assert.equal(last.trace.parameters.timeoutSource, hardDeadline);
+    assert.equal(last.trace.parameters.timeoutMs, 15_000);
+    assert.equal(budget.view().executionAllowances.additionalAttempts, 2);
+    assert.equal(budget.view().inFlightTokens, 0);
+  });
+}
+
 test("outbound prompts and trace hashes are screened separately for each attempt", async () => {
   const policy = candidatePolicy(credentials);
   const routes = policy.candidates("SOLUTION_UNDERSTANDING");

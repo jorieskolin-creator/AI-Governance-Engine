@@ -1207,7 +1207,9 @@ export async function executeCognitiveRun(run, options = {}) {
 
   stage(run, "EVIDENCE_VERIFICATION", "RUNNING");
   await beginOrchestrationStep(run, "EVIDENCE_VERIFICATION", onCheckpoint);
-  for (const originalClaim of claims) {
+  for (const [index, originalClaim] of claims.entries()) {
+    // Review runs serially. Release the current claim's time and keep the later primary checks protected.
+    budget.beginClaimVerification(claims.length - index);
     let claim = originalClaim; const history = [];
     const citedPackets = () => selectPacketUnits(run.packets, claim.sourceUnitIds);
     const citedUnits = () => allUnits(citedPackets());

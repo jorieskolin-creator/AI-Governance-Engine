@@ -82,6 +82,11 @@ function normalizedUsage(usage) {
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const limitError = (failureCode, message) => Object.assign(new Error(message), { failureCode });
 const emptyHeadroom = Object.freeze({ calls: 0, tokens: 0 });
+export const CLAIM_VERIFICATION_ESTIMATE_MS = 15_000;
+
+function protectedReviewTimeError() {
+  return limitError("COGNITIVE_PROTECTED_HEADROOM", "This model attempt would use time protected for independent claim verification");
+}
 
 function watchAttemptDeadline({ at, reason, now }, parentSignal) {
   const controller = new AbortController();
@@ -131,6 +136,13 @@ export class ModelBudget {
     this.maxMsByStage = options.maxMsByStage ?? { ROUTING: 120000, RETRIEVAL_PLANNING: 240000, SOLUTION_UNDERSTANDING: 480000, DOMAIN_ASSESSMENT: 600000, VERIFICATION: 600000, ADJUDICATION: 300000, SYNTHESIS: 480000, FACT_CHECK: 480000 };
     this.maxAdditionalAttempts = options.maxAdditionalAttempts ?? null;
     this.reviewedAttemptPolicy = options.reviewedAttemptPolicy === true;
+    const protectedVerificationClaims = options.protectedVerificationClaims ?? 0;
+    this.approvedVerificationTimeMs = protectedVerificationClaims * CLAIM_VERIFICATION_ESTIMATE_MS;
+    if (!validCount(protectedVerificationClaims) || !validCount(this.approvedVerificationTimeMs) || this.approvedVerificationTimeMs > this.maxMs ||
+        this.approvedVerificationTimeMs > (this.maxMsByStage.VERIFICATION ?? Infinity)) {
+      throw new Error("Invalid protected verification time for the approved model budget");
+    }
+    this.protectedVerificationTimeMs = this.approvedVerificationTimeMs;
     if (this.maxAdditionalAttempts !== null && !validCount(this.maxAdditionalAttempts)) throw new Error("Invalid additional model-attempt allowance");
     this.additionalAttempts = 0;
     this.protectedHeadroom = new Map();
@@ -147,15 +159,33 @@ export class ModelBudget {
     }
   }
 
+  beginClaimVerification(pendingClaims) {
+    if (!this.approvedVerificationTimeMs) return;
+    const elapsedMs = pendingClaims * CLAIM_VERIFICATION_ESTIMATE_MS;
+    if (!validCount(pendingClaims) || !pendingClaims || !validCount(elapsedMs) || elapsedMs > this.approvedVerificationTimeMs) {
+      throw new Error("Invalid pending claim verification count");
+    }
+    this.protectedVerificationTimeMs = elapsedMs - CLAIM_VERIFICATION_ESTIMATE_MS;
+  }
+
+  #protectedVerificationDeadline(stage, now) {
+    if (!this.protectedVerificationTimeMs) return Infinity;
+    const verificationStartedAt = this.startedAtByStage.get("VERIFICATION") ?? (stage === "VERIFICATION" ? now : undefined);
+    const verificationAt = verificationStartedAt === undefined ? Infinity : verificationStartedAt + (this.maxMsByStage.VERIFICATION ?? Infinity);
+    return Math.min(this.startedAt + this.maxMs, verificationAt) - this.protectedVerificationTimeMs;
+  }
+
   attemptDeadline(stage, attemptTimeoutMs) {
     const started = this.now();
     const runAt = this.startedAt + this.maxMs;
     const stageAt = (this.startedAtByStage.get(stage) ?? started) + (this.maxMsByStage[stage] ?? Infinity);
-    const at = Math.min(runAt, stageAt, started + attemptTimeoutMs);
-    const source = at === runAt ? "RUN_BUDGET" : at === stageAt ? "STAGE_BUDGET" : attemptTimeoutMs < PROVIDER_TIMEOUT_MS ? "PLANNED_ATTEMPT" : "PROVIDER";
+    const protectedAt = this.#protectedVerificationDeadline(stage, started);
+    const at = Math.min(runAt, stageAt, protectedAt, started + attemptTimeoutMs);
+    const source = at === runAt ? "RUN_BUDGET" : at === stageAt ? "STAGE_BUDGET"
+      : at === protectedAt ? "PROTECTED_REVIEW_TIME" : attemptTimeoutMs < PROVIDER_TIMEOUT_MS ? "PLANNED_ATTEMPT" : "PROVIDER";
     const reason = source === "RUN_BUDGET" ? new Error("Model-time budget exhausted")
       : source === "STAGE_BUDGET" ? new Error(`Model-time budget exhausted for ${stage}`)
-        : new DOMException("Model attempt timed out", "TimeoutError");
+        : source === "PROTECTED_REVIEW_TIME" ? protectedReviewTimeError() : new DOMException("Model attempt timed out", "TimeoutError");
     return { at, source, reason, now: this.now, timeoutMs: Math.max(0, Math.ceil(at - started)) };
   }
 
@@ -193,6 +223,7 @@ export class ModelBudget {
     const stageStartedAt = this.startedAtByStage.get(stage) ?? now;
     const stageTimeLimit = this.maxMsByStage[stage];
     if (stageTimeLimit != null && now - stageStartedAt >= stageTimeLimit) throw new Error(`Model-time budget exhausted for ${stage}`);
+    if (now >= this.#protectedVerificationDeadline(stage, now)) throw protectedReviewTimeError();
     this.startedAtByStage.set(stage, stageStartedAt);
     this.calls += 1;
     this.additionalAttempts += Number(additionalAttempt);
@@ -229,6 +260,7 @@ export class ModelBudget {
 
   releaseProtectedHeadroom() {
     for (const hold of this.protectedHeadroom.values()) Object.assign(hold, emptyHeadroom);
+    this.protectedVerificationTimeMs = 0;
   }
 
   view() {

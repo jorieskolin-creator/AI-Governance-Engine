@@ -3,7 +3,7 @@ import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { sha256 } from "../src/core/hash.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -82,6 +82,21 @@ test("Landing-style offline plan accounts for every work item and preserves link
     return performance.now() - start;
   }).sort((a, b) => a - b);
   t.diagnostic(`Offline planning n=${samples.length} median=${((samples[9] + samples[10]) / 2).toFixed(1)}ms p95=${samples[18].toFixed(1)}ms; ${plan.feasibility.requiredPrimaryCalls} primary domain calls; ${plan.feasibility.primaryTokens} estimated reserved tokens; p95 ${plan.feasibility.p95InputTokens} max ${plan.feasibility.maxInputTokens} estimated input tokens`);
+});
+
+test("Step D2: Landing trial keeps the exact retention units and excludes reference material", async (t) => {
+  const { run, ...options } = await landingFixture();
+  const { baseline, trial, review, groups } = compareOfflineBroadHintReview(run, { ...options, maxDomainClaimsPerBatch: 1 });
+  const byPath = sourceUnitsByPath(run);
+  const linkedIds = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) =>
+    byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE").id);
+  assert.ok(trial.batches.some(({ status, workItemIds, sourceUnitIds }) =>
+    status === "PLANNED" && workItemIds.includes("CTRL-B2") && linkedIds.every((id) => sourceUnitIds.includes(id))));
+  assert.equal(byPath.has("examples/demo-inventory.json"), false);
+  assert.doesNotMatch(JSON.stringify({ trial, review }), /DefiniteDemoOnlyProduction|INSERT INTO|examples\/demo-inventory/);
+  const reviewOnly = groups.filter(({ disposition }) => disposition === "BROAD_HINT_REVIEW_ONLY");
+  t.diagnostic(JSON.stringify({ scenario: "Landing", baseline: baseline.feasibility, trial: trial.feasibility,
+    hints: review.length, reviewOnlyItems: reviewOnly.reduce((total, { workItemIds }) => total + workItemIds.length, 0) }));
 });
 
 function fixtureVerification(claim) {
@@ -283,6 +298,11 @@ test("lack of three authorized independent providers blocks batches without hidi
   assert.ok(plan.feasibility.issues.includes("DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"));
   assert.ok(plan.batches.some(({ status, sourceUnitIds }) => status === "BLOCKED" && sourceUnitIds.length));
   assert.ok(plan.omissions.some(({ reason }) => reason === "IN_BLOCKED_BATCH"));
+  const { trial } = compareOfflineBroadHintReview(run, options);
+  const retention = trial.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  assert.equal(retention?.status, "BLOCKED");
+  assert.equal(retention.reason, "DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE");
+  assert.ok(retention.sourceUnitIds.length && !retention.routes.length);
   const wholeRun = buildOfflineWholeRunExecutionPlan(run, { ...options, workload: {
     candidateClaims: 0, ambiguousRouting: false, solutionFactVerification: false,
     estimates: { solutionUnderstanding: sampleEstimate }

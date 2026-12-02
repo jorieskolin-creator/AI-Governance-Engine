@@ -185,7 +185,40 @@ export function evaluateDomainFeasibility(batches, budget, { domainConcurrency =
   };
 }
 
-export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3, maxDomainClaimsPerBatch } = {}) {
+export function buildOfflineDomainExecutionPlan(run, options) {
+  return buildDomainExecutionPlan(run, options, false);
+}
+
+// Compare an offline alternative using the real batching, rendering, and route checks.
+// This does not change the executable plan or promote any excerpt based on a sibling summary.
+export function compareOfflineBroadHintReview(run, options) {
+  const baseline = buildOfflineDomainExecutionPlan(run, options);
+  const trial = buildDomainExecutionPlan(run, options, true);
+  const audit = auditOfflineDomainBindings(run, options);
+  const sourceByUnit = new Map(run.packets.flatMap(({ sourceUnits }) => sourceUnits.map(({ id, sourceId }) => [id, sourceId])));
+  const targetedBySourceAndDomain = new Map();
+  const groups = audit.groups.map(({ domain, workItemIds, bindings }) => {
+    const targeted = bindings.filter(({ binding }) => binding === "CRITERION_TARGETED");
+    for (const { sourceUnitId } of targeted) {
+      const key = `${sourceByUnit.get(sourceUnitId)}:${domain}`;
+      const references = targetedBySourceAndDomain.get(key) ?? [];
+      references.push({ sourceUnitId, workItemIds });
+      targetedBySourceAndDomain.set(key, references);
+    }
+    return { domain, workItemIds, disposition: targeted.length ? "CRITERION_TARGETED"
+      : bindings.length ? "BROAD_HINT_REVIEW_ONLY" : "NO_LOCAL_BINDING" };
+  });
+  // Limit local review to same-domain targets from already-qualified units of the same pinned source.
+  // A sibling is only a review lead: it cannot establish relevance of an exact excerpt.
+  const review = audit.units.flatMap(({ sourceUnitId, signals }) => signals.filter(({ targetObjectIds }) => !targetObjectIds.length)
+    .map(({ domain }) => ({ sourceUnitId, domain,
+      sameSourceTargets: targetedBySourceAndDomain.get(`${sourceByUnit.get(sourceUnitId)}:${domain}`) ?? [] })));
+  // Leave no-request items in `groups`, rather than presenting review-only work as no evidence.
+  const summarize = ({ feasibility, batches }) => ({ feasibility, batches: batches.filter(({ status }) => status !== "NO_ROUTED_EVIDENCE") });
+  return { authorizesExecution: false, baseline: summarize(baseline), trial: summarize(trial), groups, review };
+}
+
+function buildDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3, maxDomainClaimsPerBatch } = {}, criterionTargetedOnly) {
   invariant(maxDomainClaimsPerBatch === undefined || (Number.isSafeInteger(maxDomainClaimsPerBatch) && maxDomainClaimsPerBatch > 0
     && maxDomainClaimsPerBatch < Number.MAX_SAFE_INTEGER), "Invalid domain batch claim bound");
   validateExecutionPacketManifest(run);
@@ -217,7 +250,9 @@ export function buildOfflineDomainExecutionPlan(run, { knowledge, policy, budget
     workItemsByDomain[domain] = items;
     let pending = []; let pendingSelection = []; let pendingBatch = null;
     for (const group of workGroups(items, criterionObjects)) {
-      const selection = selectGroupEvidence(domain, group, evidence, criterionObjects).map(({ sourceUnitId }) => sourceUnitId);
+      const bindings = selectGroupEvidence(domain, group, evidence, criterionObjects);
+      const selection = (criterionTargetedOnly ? bindings.filter(({ binding }) => binding === "CRITERION_TARGETED") : bindings)
+        .map(({ sourceUnitId }) => sourceUnitId);
       const canCombine = pendingBatch?.status === "PLANNED" && selection.length && pending.length + group.length <= MAX_WORK_ITEMS;
       const combined = canCombine ? createBatch(domain, [...pending, ...group], [...pendingSelection, ...selection]) : null;
       if (combined?.status === "PLANNED" && combined.routes.every(({ repair }) => repair.estimatedInputTokens <= TARGET_INPUT_TOKENS)) {

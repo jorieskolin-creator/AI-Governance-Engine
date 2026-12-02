@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -408,4 +408,51 @@ test("Step D1: audit pre-batch bindings against the full-scope evidence oracle",
   assert.ok(onlyBroad.some(({ workItemIds }) => workItemIds.includes("CTRL-C1")));
   const broadOnlyWork = onlyBroad.reduce((count, { workItemIds }) => count + workItemIds.length, 0);
   t.diagnostic(JSON.stringify({ material, unrelated, domainOnly, noLocalSignal, broadOnlyWork, broadOnlyGroups: onlyBroad.length }));
+});
+
+test("Step D2: targeted batches preserve the labeled full-scope pairs, with broad hints kept for review", async (t) => {
+  const full = await acquire(false);
+  const { unitLabels, unitKinds } = await approve(full);
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  const { authorizesExecution, baseline, trial, groups, review } = compareOfflineBroadHintReview(full.run, options);
+  assert.equal(authorizesExecution, false);
+  assert.deepEqual(trial.feasibility.limits, baseline.feasibility.limits);
+  const plannedUnitIds = (plan, domain, objectId) => plan.batches.filter(({ status, domain: batchDomain, workItemIds }) =>
+    status === "PLANNED" && (domain === null || batchDomain === domain) && (!objectId || workItemIds.includes(objectId)))
+    .flatMap(({ sourceUnitIds }) => sourceUnitIds);
+  const selected = (plan, [label, objectId]) => sorted(plannedUnitIds(plan, null, objectId).filter((id) => unitLabels.get(id) === label));
+  // These expected source/criterion pairs are independent of the routing audit.
+  for (const pair of materialPairs) {
+    const before = selected(baseline, pair);
+    if (["readme", "brief"].includes(pair[0])) assert.deepEqual(before, [], pair.join("/"));
+    else assert.ok(before.length, pair.join("/"));
+    assert.deepEqual(selected(trial, pair), before, pair.join("/"));
+  }
+  assert.ok(selected(baseline, ["executed", "CTRL-C1"]).length);
+  assert.deepEqual(selected(trial, ["executed", "CTRL-C1"]), []);
+  assert.ok(selected(trial, ["store", "CTRL-B4"]).length, "targeted B4 false positive is a separate issue");
+  const reviewOnly = groups.filter(({ disposition }) => disposition === "BROAD_HINT_REVIEW_ONLY").flatMap(({ workItemIds }) => workItemIds);
+  const plannedItems = ({ batches }) => new Set(batches.filter(({ status }) => status === "PLANNED").flatMap(({ workItemIds }) => workItemIds));
+  const beforeItems = plannedItems(baseline);
+  const afterItems = plannedItems(trial);
+  assert.deepEqual([...beforeItems].filter((id) => !afterItems.has(id)).sort(), [...reviewOnly].sort());
+  assert.deepEqual([...afterItems].filter((id) => !beforeItems.has(id)), []);
+  const testHint = review.find(({ sourceUnitId, domain }) => unitLabels.get(sourceUnitId) === "executed" && domain === "C");
+  assert.deepEqual(testHint?.sameSourceTargets, []);
+  const addendumHint = review.find(({ sourceUnitId, domain }) => unitLabels.get(sourceUnitId) === "addendum" && domain === "F");
+  // F5 still sees the addendum's monitoring topic, but loses its exact excerpt in this domain.
+  assert.ok(addendumHint?.sameSourceTargets.some(({ sourceUnitId, workItemIds }) =>
+    unitKinds.get(sourceUnitId) === "DOCUMENT_SUMMARY" && workItemIds.includes("CTRL-F5") && plannedUnitIds(trial, "F", "CTRL-F5").includes(sourceUnitId)));
+  assert.ok(plannedUnitIds(baseline, "F", "CTRL-F5").includes(addendumHint.sourceUnitId));
+  assert.ok(!plannedUnitIds(trial, "F").includes(addendumHint.sourceUnitId));
+  assert.ok(plannedUnitIds(trial, "A", "CTRL-A1").includes(addendumHint.sourceUnitId), "the unit still targets A1 in the same approved scope");
+  const summarize = (plan) => ({
+    byDomain: Object.fromEntries(Object.keys(DOMAINS).map((domain) => [domain, plan.batches.filter((batch) => batch.domain === domain).length])),
+    ...plan.feasibility
+  });
+  t.diagnostic(JSON.stringify({ scenario: "full-scope", baseline: summarize(baseline), trial: summarize(trial),
+    reviewOnlyItems: reviewOnly.length, reviewOnlyByDomain: Object.fromEntries(Object.keys(DOMAINS).map((domain) => [domain,
+      groups.filter((group) => group.domain === domain && group.disposition === "BROAD_HINT_REVIEW_ONLY").flatMap(({ workItemIds }) => workItemIds)])),
+    hints: review.map(({ sourceUnitId, domain, sameSourceTargets }) => ({ label: unitLabels.get(sourceUnitId), domain, siblingLinks: sameSourceTargets.length })) }));
 });

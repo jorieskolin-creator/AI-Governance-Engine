@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { validateProviderEvidence } from "../src/cognitive/evidence-egress.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
@@ -69,8 +70,8 @@ const now = new Date("2026-08-05T08:00:00Z");
 const sorted = (values) => [...new Set(values)].sort();
 const p95 = (samples) => [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1] ?? null;
 
-async function acquire(rooted, reduced = false) {
-  const entries = Object.entries(fixture).map(([label, [name, mimeType, content, encoding]]) => [label, {
+async function acquire(rooted, reduced = false, extraSources = {}) {
+  const entries = Object.entries({ ...fixture, ...extraSources }).map(([label, [name, mimeType, content, encoding]]) => [label, {
     path: !rooted && !outsideApp.has(label) ? `applications/juniper/${name}` : name, mimeType, content, encoding
   }]);
   const excluded = (label) => reduced && reducedLabels.has(label);
@@ -455,4 +456,56 @@ test("Step D2: targeted batches preserve the labeled full-scope pairs, with broa
     reviewOnlyItems: reviewOnly.length, reviewOnlyByDomain: Object.fromEntries(Object.keys(DOMAINS).map((domain) => [domain,
       groups.filter((group) => group.domain === domain && group.disposition === "BROAD_HINT_REVIEW_ONLY").flatMap(({ workItemIds }) => workItemIds)])),
     hints: review.map(({ sourceUnitId, domain, sameSourceTargets }) => ({ label: unitLabels.get(sourceUnitId), domain, siblingLinks: sameSourceTargets.length })) }));
+});
+
+test("Step D3: recover the exact F5 obligation and counterevidence without broad fan-out", async (t) => {
+  const declaration = (suffix, statement) => [`governance/${suffix}.md`, "text/markdown",
+    `# Juniper Portfolio ${suffix}\n\nSolution name: Juniper Portfolio\nIntended purpose: ${purpose}\n${statement}`];
+  const exception = declaration("scope-exception", "A monitoring review is not required.");
+  const controls = {
+    exception,
+    genericMonitoring: declaration("meeting-notes", "The audit and monitoring review is still being discussed."),
+    excludedCopy: ["test/fixtures/scope-exception.md", ...exception.slice(1)]
+  };
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  for (const [scenario, extraSources] of [["pinned", {}], ["with controls", controls]]) {
+    const full = await acquire(false, false, extraSources);
+    const { unitLabels, claimLabels } = await approve(full);
+    const { run } = full;
+    const original = buildOfflineDomainExecutionPlan(run, options);
+    const d2 = compareOfflineBroadHintReview(run, options);
+    const { baseline, trial, f5ExcerptIds, authorizesExecution, groups, review } = compareOfflineBroadHintReview(run, options, { reviewF5Excerpts: true });
+    assert.equal(authorizesExecution, false);
+    assert.deepEqual(baseline, d2.baseline);
+    assert.deepEqual(groups, d2.groups, "an exact F5 binding must not schedule any additional groups");
+    assert.deepEqual(buildOfflineDomainExecutionPlan(run, options), original);
+    const expected = scenario === "pinned" ? ["addendum"] : ["addendum", "exception"];
+    assert.deepEqual(f5ExcerptIds.map((id) => unitLabels.get(id)).sort(), expected);
+    if (scenario === "with controls") {
+      const generic = review.find(({ sourceUnitId, domain }) => unitLabels.get(sourceUnitId) === "genericMonitoring" && domain === "F");
+      assert.ok(generic?.sameSourceTargets.some(({ workItemIds }) => workItemIds.includes("CTRL-F5")), "the generic mention must exercise the same-source gate");
+      assert.ok(trial.batches.filter(({ domain }) => domain === "F").every(({ sourceUnitIds }) => !sourceUnitIds.includes(generic.sourceUnitId)));
+      assert.ok(!claimLabels.has("excludedCopy"));
+    }
+    const f5 = trial.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-F5"));
+    assert.equal(f5?.status, "PLANNED");
+    assert.ok(f5.workItemIds.includes("AP-F5"));
+    assert.ok(f5ExcerptIds.every((id) => f5.sourceUnitIds.includes(id)));
+    assert.deepEqual(trial.batches.filter(({ domain }) => domain !== "F"), d2.trial.batches.filter(({ domain }) => domain !== "F"));
+    assert.deepEqual(trial.batches.filter(({ domain }) => domain === "F").flatMap(({ workItemIds }) => workItemIds).sort(),
+      d2.trial.batches.filter(({ domain }) => domain === "F").flatMap(({ workItemIds }) => workItemIds).sort());
+    const workItems = assessmentWorkItems(knowledge, run.dossier, "F").filter(({ objectId }) => f5.workItemIds.includes(objectId));
+    const { packets } = adaptiveDomainBatchRequest(run, f5, workItems, options);
+    for (const { provider } of f5.routes) validateProviderEvidence(run, packets, provider);
+    const exactUnits = packets.flatMap(({ sourceUnits }) => sourceUnits).filter(({ id }) => f5ExcerptIds.includes(id));
+    const approvedUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+    assert.equal(exactUnits.length, f5ExcerptIds.length);
+    for (const unit of exactUnits) {
+      assert.equal(unit.assuranceCeiling, "DECLARED");
+      assert.deepEqual(unit, approvedUnits.find(({ id }) => id === unit.id));
+    }
+    const metrics = ({ feasibility }) => [feasibility.requiredPrimaryCalls, feasibility.primaryTokens, feasibility.p95InputTokens, feasibility.maxInputTokens];
+    t.diagnostic(JSON.stringify({ scenario, d2: metrics(d2.trial), f5Review: metrics(trial), exactF5Units: exactUnits.length }));
+  }
 });

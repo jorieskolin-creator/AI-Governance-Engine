@@ -1,7 +1,7 @@
 import { DOMAINS, invariant } from "../contracts.js";
 import { sha256, stableId } from "../core/hash.js";
 import { bindDerivedUnitToDomains, scoreTextForDomains } from "../intake/domain-stage-packets.js";
-import { deniesProviderClaims } from "../intake/evidence-qualification.js";
+import { deniesProviderClaims, EVIDENCE_ROLES } from "../intake/evidence-qualification.js";
 import { DOMAIN_CLAIMS_SCHEMA, validateExecutionApproval } from "./contracts.js";
 import { assessmentWorkItems } from "./integrity.js";
 import { validateExecutionPacketManifest } from "./preflight.js";
@@ -88,11 +88,14 @@ function workGroups(workItems, criterionObjects) {
   return [...groups.values()];
 }
 
-function domainBindingInputs(run, knowledge) {
+function domainBindingInputs(run, knowledge, f5ExcerptIds) {
   const allUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
   const declaration = allUnits.find(({ evidenceKind }) => evidenceKind === "DECLARATION");
   const evidence = allUnits.filter((unit) => unit !== declaration && !deniesProviderClaims(unit)).map((unit) => {
     const derived = bindDerivedUnitToDomains(unit);
+    if (f5ExcerptIds?.has(unit.id)) {
+      derived.set("F", { ...derived.get("F"), targetObjectIds: ["F5"] });
+    }
     return {
       unit, origin: derived ? "DERIVED_UNIT_SIGNALS" : "LOCAL_TEXT_FALLBACK",
       domains: derived ?? scoreTextForDomains(`${unit.path}\n${unit.content.slice(0, 1200)}`)
@@ -189,18 +192,25 @@ export function buildOfflineDomainExecutionPlan(run, options) {
   return buildDomainExecutionPlan(run, options, false);
 }
 
-// Compare an offline alternative using the real batching, rendering, and route checks.
-// This does not change the executable plan or promote any excerpt based on a sibling summary.
-export function compareOfflineBroadHintReview(run, options) {
+// A summary can narrow the search, but the approved excerpt itself must state an
+// obligation or exemption. A negative declaration is as relevant as a positive one.
+function isF5ReviewExcerpt(unit) {
+  if (unit.evidenceKind !== "DOMAIN_GOVERNANCE_EXCERPT" || unit.evidenceRole !== EVIDENCE_ROLES.SOLUTION_DECLARATION) return false;
+  const { sanitizedExcerpt } = JSON.parse(unit.content); // Already validated by the execution manifest.
+  return /\bmonitoring[ \t]+review[ \t]+is(?:[ \t]+not)?[ \t]+required\b/i.test(sanitizedExcerpt);
+}
+
+// Compare offline alternatives using the real batching, rendering, and route checks.
+// The optional F5 experiment does not modify packets or the executable plan.
+export function compareOfflineBroadHintReview(run, options, { reviewF5Excerpts = false } = {}) {
   const baseline = buildOfflineDomainExecutionPlan(run, options);
-  const trial = buildDomainExecutionPlan(run, options, true);
   const audit = auditOfflineDomainBindings(run, options);
-  const sourceByUnit = new Map(run.packets.flatMap(({ sourceUnits }) => sourceUnits.map(({ id, sourceId }) => [id, sourceId])));
+  const unitById = new Map(run.packets.flatMap(({ sourceUnits }) => sourceUnits.map((unit) => [unit.id, unit])));
   const targetedBySourceAndDomain = new Map();
   const groups = audit.groups.map(({ domain, workItemIds, bindings }) => {
     const targeted = bindings.filter(({ binding }) => binding === "CRITERION_TARGETED");
     for (const { sourceUnitId } of targeted) {
-      const key = `${sourceByUnit.get(sourceUnitId)}:${domain}`;
+      const key = `${unitById.get(sourceUnitId).sourceId}:${domain}`;
       const references = targetedBySourceAndDomain.get(key) ?? [];
       references.push({ sourceUnitId, workItemIds });
       targetedBySourceAndDomain.set(key, references);
@@ -212,18 +222,24 @@ export function compareOfflineBroadHintReview(run, options) {
   // A sibling is only a review lead: it cannot establish relevance of an exact excerpt.
   const review = audit.units.flatMap(({ sourceUnitId, signals }) => signals.filter(({ targetObjectIds }) => !targetObjectIds.length)
     .map(({ domain }) => ({ sourceUnitId, domain,
-      sameSourceTargets: targetedBySourceAndDomain.get(`${sourceByUnit.get(sourceUnitId)}:${domain}`) ?? [] })));
+      sameSourceTargets: targetedBySourceAndDomain.get(`${unitById.get(sourceUnitId).sourceId}:${domain}`) ?? [] })));
+  const f5ExcerptIds = new Set((reviewF5Excerpts ? review : []).filter(({ sourceUnitId, domain, sameSourceTargets }) =>
+    domain === "F" && sameSourceTargets.some(({ sourceUnitId: siblingId, workItemIds }) =>
+      unitById.get(siblingId).evidenceKind === "DOCUMENT_SUMMARY" && workItemIds.includes("CTRL-F5"))
+    && isF5ReviewExcerpt(unitById.get(sourceUnitId))).map(({ sourceUnitId }) => sourceUnitId));
+  const trial = buildDomainExecutionPlan(run, options, true, f5ExcerptIds);
   // Leave no-request items in `groups`, rather than presenting review-only work as no evidence.
   const summarize = ({ feasibility, batches }) => ({ feasibility, batches: batches.filter(({ status }) => status !== "NO_ROUTED_EVIDENCE") });
-  return { authorizesExecution: false, baseline: summarize(baseline), trial: summarize(trial), groups, review };
+  return { authorizesExecution: false, baseline: summarize(baseline), trial: summarize(trial), groups, review,
+    ...(reviewF5Excerpts ? { f5ExcerptIds: sorted(f5ExcerptIds) } : {}) };
 }
 
-function buildDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3, maxDomainClaimsPerBatch } = {}, criterionTargetedOnly) {
+function buildDomainExecutionPlan(run, { knowledge, policy, budget = new ModelBudget().view(), domainConcurrency = 3, maxDomainClaimsPerBatch } = {}, criterionTargetedOnly, f5ExcerptIds) {
   invariant(maxDomainClaimsPerBatch === undefined || (Number.isSafeInteger(maxDomainClaimsPerBatch) && maxDomainClaimsPerBatch > 0
     && maxDomainClaimsPerBatch < Number.MAX_SAFE_INTEGER), "Invalid domain batch claim bound");
   validateExecutionPacketManifest(run);
   const approval = new Map(validateExecutionApproval(run.approval, run).approvedPackets.map(({ packetId, providers }) => [packetId, new Set(providers)]));
-  const { declaration, evidence, criterionObjects } = domainBindingInputs(run, knowledge);
+  const { declaration, evidence, criterionObjects } = domainBindingInputs(run, knowledge, f5ExcerptIds);
   const batches = []; const workItemsByDomain = {};
   const createBatch = (domain, workItems, selection) => {
     const selectedIds = new Set(selection);

@@ -10,8 +10,9 @@ import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orch
 import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
 import { confirmPreflightDossier, createPreflight, packetize } from "../src/cognitive/preflight.js";
 import { parseAndScreenSources } from "../src/cognitive/source-intake.js";
-import { ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
+import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
+import { stableStringify } from "../src/core/hash.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
 import { deniesProviderClaims } from "../src/intake/evidence-qualification.js";
@@ -458,18 +459,21 @@ test("Step D2: targeted batches preserve the labeled full-scope pairs, with broa
     hints: review.map(({ sourceUnitId, domain, sameSourceTargets }) => ({ label: unitLabels.get(sourceUnitId), domain, siblingLinks: sameSourceTargets.length })) }));
 });
 
-test("Step D3: recover the exact F5 obligation and counterevidence without broad fan-out", async (t) => {
+function f5ControlSources() {
   const declaration = (suffix, statement) => [`governance/${suffix}.md`, "text/markdown",
     `# Juniper Portfolio ${suffix}\n\nSolution name: Juniper Portfolio\nIntended purpose: ${purpose}\n${statement}`];
   const exception = declaration("scope-exception", "A monitoring review is not required.");
-  const controls = {
+  return {
     exception,
     genericMonitoring: declaration("meeting-notes", "The audit and monitoring review is still being discussed."),
     excludedCopy: ["test/fixtures/scope-exception.md", ...exception.slice(1)]
   };
+}
+
+test("Step D3: recover the exact F5 obligation and counterevidence without broad fan-out", async (t) => {
   const knowledge = await loadKnowledgeSnapshot({ env: {} });
   const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
-  for (const [scenario, extraSources] of [["pinned", {}], ["with controls", controls]]) {
+  for (const [scenario, extraSources] of [["pinned", {}], ["with controls", f5ControlSources()]]) {
     const full = await acquire(false, false, extraSources);
     const { unitLabels, claimLabels } = await approve(full);
     const { run } = full;
@@ -508,4 +512,132 @@ test("Step D3: recover the exact F5 obligation and counterevidence without broad
     const metrics = ({ feasibility }) => [feasibility.requiredPrimaryCalls, feasibility.primaryTokens, feasibility.p95InputTokens, feasibility.maxInputTokens];
     t.diagnostic(JSON.stringify({ scenario, d2: metrics(d2.trial), f5Review: metrics(trial), exactF5Units: exactUnits.length }));
   }
+});
+
+const workItemSection = /(?<=\nASSESSMENT_WORK_ITEMS\n)[^\n]+(?=\nSCOPED_CRITERIA\n)/;
+const criteriaSection = /(?<=\nSCOPED_CRITERIA\n)[^\n]+(?=\nSOURCE_PACKET\n)/;
+const packetSection = /\nSOURCE_PACKET\n[\s\S]+?\nEND_SOURCE_PACKET/;
+const jsonStringBytes = (text) => Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
+
+// Count escaped prompt bytes and the adapter's actual wire schema. The same renderer
+// sizes the complete normal and repair requests, including all escaping and overhead.
+function domainAttemptComponents(attempt, normalPrompt, intakeUnitId) {
+  const { prompt, size } = attempt;
+  assert.ok(prompt.startsWith(normalPrompt));
+  const body = JSON.parse(attempt.body);
+  const schema = body.text?.format?.schema ?? body.response_format?.json_schema?.schema;
+  assert.ok(schema, "expected a LEGACY assessor's serialized schema");
+  const packet = normalPrompt.match(packetSection)[0];
+  const intake = packet.match(new RegExp(`^SOURCE_UNIT ${intakeUnitId}\\n[\\s\\S]+?\\nEND_SOURCE_UNIT ${intakeUnitId}$`, "m"))[0];
+  const workItems = jsonStringBytes(normalPrompt.match(workItemSection)[0]);
+  const scopedCriteria = jsonStringBytes(normalPrompt.match(criteriaSection)[0]);
+  const approvedIntake = jsonStringBytes(intake);
+  const otherEvidence = jsonStringBytes(packet) - approvedIntake;
+  const instructionsAndMarkers = jsonStringBytes(normalPrompt) - workItems - scopedCriteria - approvedIntake - otherEvidence;
+  const repair = jsonStringBytes(prompt.slice(normalPrompt.length));
+  const responseSchema = Buffer.byteLength(JSON.stringify(schema), "utf8");
+  const adapterOverhead = size.serializedBytes - jsonStringBytes(prompt) - responseSchema;
+  const components = { workItems, scopedCriteria, approvedIntake, otherEvidence, instructionsAndMarkers, repair, responseSchema, adapterOverhead };
+  assert.ok(Object.values(components).every((bytes) => bytes >= 0));
+  assert.equal(Object.values(components).reduce((sum, bytes) => sum + bytes, 0), size.serializedBytes);
+  return components;
+}
+
+function renderDomainSizingTrial(run, batch, workItems, options) {
+  const { packets, request } = adaptiveDomainBatchRequest(run, batch, workItems, options);
+  const units = packets.flatMap(({ sourceUnits }) => sourceUnits);
+  const intakeUnitId = units.find(({ evidenceKind }) => evidenceKind === "DECLARATION").id;
+  for (const { provider } of batch.routes) validateProviderEvidence(run, packets, provider);
+
+  // The domain is already in the task and id is an alias for objectId. Preserve
+  // titles unless they repeat the exact question, and verify lossless reconstruction.
+  const compact = workItems.map(({ id, domain, title, question, ...item }) => ({
+    ...item, question, ...(title === question ? {} : { title })
+  }));
+  const candidatePrompt = request.prompt.replace(workItemSection, () => stableStringify(compact));
+  const readItems = (prompt) => JSON.parse(prompt.match(workItemSection)[0]);
+  const expandItems = (items) => items.map((item) => ({
+    ...item, id: item.objectId, domain: batch.domain, title: item.title ?? item.question
+  }));
+  assert.deepEqual(readItems(request.prompt), workItems);
+  assert.deepEqual(expandItems(readItems(candidatePrompt)), workItems);
+  const render = (prompt, profile) => {
+    const input = { ...request, prompt, profile, preserveEvidence: true };
+    return { normal: renderProviderAttempt(input), repair: renderProviderAttempt({ ...input, repair: true }) };
+  };
+  const measurements = [request.profile, ...request.fallbackProfiles].map((profile, index) => {
+    const baseline = render(request.prompt, profile);
+    const candidate = render(candidatePrompt, profile);
+    const row = { provider: profile.provider };
+    for (const attempt of ["normal", "repair"]) {
+      assert.deepEqual(describeRenderedAttempt(baseline[attempt]), batch.routes[index][attempt]);
+      assert.deepEqual(expandItems(readItems(candidate[attempt].prompt)), readItems(baseline[attempt].prompt));
+      assert.equal(candidate[attempt].prompt.replace(workItemSection, ""), baseline[attempt].prompt.replace(workItemSection, ""));
+      assert.equal(candidate[attempt].size.reservedOutputTokens, baseline[attempt].size.reservedOutputTokens);
+      assert.ok(candidate[attempt].size.estimatedInputTokens < baseline[attempt].size.estimatedInputTokens);
+      row[attempt] = { baseline: baseline[attempt].size, candidate: candidate[attempt].size,
+        baselineBytes: domainAttemptComponents(baseline[attempt], baseline.normal.prompt, intakeUnitId),
+        candidateBytes: domainAttemptComponents(candidate[attempt], candidate.normal.prompt, intakeUnitId) };
+      const { workItems: originalBytes, ...originalRest } = row[attempt].baselineBytes;
+      const { workItems: compactBytes, ...compactRest } = row[attempt].candidateBytes;
+      assert.ok(compactBytes < originalBytes);
+      assert.deepEqual(compactRest, originalRest);
+    }
+    return row;
+  });
+  return { measurements, units };
+}
+
+test("Step D4: size lossless work-item rendering with unchanged F5 evidence and reservations", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline only"); });
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  for (const [scenario, extraSources, exactLabels] of [["pinned", {}, ["addendum"]],
+    ["with controls", f5ControlSources(), ["addendum", "exception"]]]) {
+    const full = await acquire(false, false, extraSources);
+    const { unitLabels } = await approve(full);
+    const { run } = full;
+    const { trial, f5ExcerptIds, authorizesExecution } = compareOfflineBroadHintReview(run, options, { reviewF5Excerpts: true });
+    assert.equal(authorizesExecution, false);
+    const planned = trial.batches.filter(({ status }) => status === "PLANNED");
+    assert.equal(planned.length, trial.feasibility.requiredPrimaryCalls);
+    assert.equal(planned.filter(({ workItemIds }) => workItemIds.includes("CTRL-F5")).length, 1);
+    const rows = planned.map((batch) => {
+      const work = new Map(assessmentWorkItems(knowledge, run.dossier, batch.domain).map((item) => [item.objectId, item]));
+      const { measurements, units } = renderDomainSizingTrial(run, batch, batch.workItemIds.map((id) => work.get(id)), options);
+      assert.deepEqual(sorted(units.map(({ id }) => id)), batch.sourceUnitIds);
+      if (batch.workItemIds.includes("CTRL-F5")) {
+        const excerpts = units.filter(({ id }) => f5ExcerptIds.includes(id));
+        assert.deepEqual(sorted(excerpts.map(({ id }) => unitLabels.get(id))), exactLabels);
+        const approvedUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+        for (const unit of excerpts) {
+          assert.equal(unit.assuranceCeiling, "DECLARED");
+          assert.deepEqual(unit, approvedUnits.find(({ id }) => id === unit.id));
+        }
+        assert.ok(batch.workItemIds.includes("AP-F5"));
+      }
+      return { domain: batch.domain, workItemIds: batch.workItemIds, measurements };
+    });
+    const summarize = (version) => evaluateDomainFeasibility(rows.map(({ domain, measurements }) => ({
+      domain, status: "PLANNED", routes: measurements.map(({ normal, repair }) => ({ normal: normal[version], repair: repair[version] }))
+    })), options.budget, { domainConcurrency });
+    const baseline = summarize("baseline");
+    const candidate = summarize("candidate");
+    assert.deepEqual(baseline, trial.feasibility);
+    assert.equal(candidate.requiredPrimaryCalls, baseline.requiredPrimaryCalls);
+    assert.ok(candidate.primaryTokens < baseline.primaryTokens);
+    const sizes = rows.map(({ domain, workItemIds, measurements }) => ({ domain, workItemIds,
+      baseline: Math.max(...measurements.map(({ repair }) => repair.baseline.estimatedInputTokens)),
+      candidate: Math.max(...measurements.map(({ repair }) => repair.candidate.estimatedInputTokens)) }));
+    const overTarget = sizes.filter(({ candidate: tokens }) => tokens > candidate.limits.inputTarget);
+    assert.ok(overTarget.every(({ workItemIds }) => workItemIds.includes("CTRL-F5")));
+    const byDomain = Object.fromEntries(Object.keys(DOMAINS).map((domain) => {
+      const domainSizes = sizes.filter((row) => row.domain === domain);
+      return [domain, { calls: domainSizes.length, baseline: domainSizes.length ? Math.max(...domainSizes.map((row) => row.baseline)) : null,
+        candidate: domainSizes.length ? Math.max(...domainSizes.map((row) => row.candidate)) : null }];
+    }));
+    t.diagnostic(JSON.stringify({ scenario, baseline, candidate, byDomain, overTarget,
+      ...(process.env.SAE_STEP_D4_DETAILS === "1" ? { rows } : {}) }));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
 });

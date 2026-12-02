@@ -269,7 +269,7 @@ async function enqueueCognitiveRun(run, request, { expectedSnapshotHash, expecte
       const preview = buildRunBudgetReview(execution, policy);
       const scenario = approvedBudgetScenario(preview, expectedBudgetPreviewHash, budgetScenarioId);
       budget = modelBudgetForReview(preview, scenario);
-      approvedBudget = { previewHash: preview.previewHash, scenarioId: scenario.id, limits: scenario.offeredLimits, extraAttempts: scenario.extraAttempts };
+      approvedBudget = { previewHash: preview.previewHash, workPlanHash: preview.workPlanHash, scenarioId: scenario.id, limits: scenario.offeredLimits, extraAttempts: scenario.extraAttempts };
     }
     assertCognitiveAdmission(execution, policy, budget);
     run.declarationComparison = declarationComparison;
@@ -315,10 +315,12 @@ async function startClaimedCognitiveRun(run) {
     try {
       // Recheck against the actual worker budget. Adaptive execution rechecks when it builds its bound plan.
       let budget = newExecutionBudget();
+      let expectedWorkPlanHash;
       if (run.approvedBudget || reviewedBudgetOptions) {
         const preview = buildRunBudgetReview(run, policy);
         const scenario = approvedBudgetScenario(preview, run.approvedBudget?.previewHash, run.approvedBudget?.scenarioId);
         budget = modelBudgetForReview(preview, scenario);
+        expectedWorkPlanHash = run.approvedBudget.workPlanHash ?? preview.workPlanHash;
       }
       if (!domainExecutionOptions.adaptiveDomainBatching) assertCognitiveAdmission(run, policy, budget);
       await executeCognitiveRun(run, {
@@ -326,6 +328,7 @@ async function startClaimedCognitiveRun(run) {
         policy,
         budget,
         ...domainExecutionOptions,
+        expectedWorkPlanHash,
         signal: controller.signal,
         onCheckpoint: async ({ step, status, kind }) => {
           if (!await runStore.renewLease(run.id)) throw Object.assign(new Error("Cognitive execution lease could not be renewed"), { failureCode: "ORCHESTRATION_LEASE_LOST", fatal: true });

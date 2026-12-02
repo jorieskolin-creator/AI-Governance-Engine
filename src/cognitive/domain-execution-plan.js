@@ -192,6 +192,11 @@ export function buildOfflineDomainExecutionPlan(run, options) {
   return buildDomainExecutionPlan(run, options, false);
 }
 
+// Approval can change budget caps without changing evidence, routes, or the execution schedule.
+export function domainExecutionWorkHash({ manifestHash, feasibility, ...work }) {
+  return sha256({ ...work, domainConcurrency: feasibility.domainConcurrency });
+}
+
 // A summary can narrow the search, but the approved excerpt itself must state an
 // obligation or exemption. A negative declaration is as relevant as a positive one.
 function isF5ReviewExcerpt(unit) {

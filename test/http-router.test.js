@@ -440,6 +440,82 @@ async function assertHttpReviewShortfall(adaptive) {
 }
 
 test("HTTP fixed execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(false));
+
+test("HTTP reviewed budgets reject stale approvals and enforce the approved scenario in the worker", async () => {
+  const port = await availablePort();
+  const baseUrl = new URL(`http://127.0.0.1:${port}`);
+  const injectedTransport = `data:text/javascript,${encodeURIComponent(`
+    globalThis.fetch = async (_, options) => {
+      const request = JSON.parse(options.body);
+      const name = request.text?.format?.name ?? request.response_format?.json_schema?.name;
+      const value = name === "solution_model" ? { facts: [], contradictions: [], unknowns: [] }
+        : name === "readiness_synthesis" ? { items: [] }
+        : /^domain_[a-f]_claims$/.test(name) ? { claims: [] } : null;
+      if (!value) throw new Error("Unexpected offline provider request");
+      const content = JSON.stringify(value);
+      return Response.json({ model: request.model, output_text: content, choices: [{ finish_reason: "stop", message: { content } }], usage: { total_tokens: 80 } });
+    };`)}`;
+  const child = spawn(process.execPath, ["--import", injectedTransport, "src/server.js"], {
+    cwd: repositoryRoot, stdio: "ignore",
+    env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+      COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_REVIEWED_BUDGET_EXTRA_ATTEMPTS: "5", COGNITIVE_MAX_CALLS_PER_RUN: "3",
+      COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
+      COGNITIVE_REVIEWED_BUDGET_CEILINGS: JSON.stringify({ run: { calls: 180, elapsedMs: 1800000 },
+        stages: { VERIFICATION: { elapsedMs: 1800000 }, DOMAIN_ASSESSMENT: { elapsedMs: 1800000 } } }),
+      OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
+  });
+  const exited = once(child, "exit");
+  const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
+  try {
+    await waitUntilHealthy(baseUrl, child);
+    assert.equal((await request(baseUrl, "/api/config")).body.reviewedBudgets, true);
+    const preflight = await post("/api/v2/runs/preflight", {
+      sources: [{ path: "src/runtime.js", mimeType: "application/javascript", content: "export function purge(pool) { return pool.query('DELETE FROM session_records WHERE expires_at <= NOW()'); }" }]
+    });
+    assert.equal(preflight.status, 201);
+    const runPath = `/api/v2/runs/${preflight.body.runId}`;
+    const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+    const confirmed = await post(`${runPath}/confirm`, { dossier, resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true } });
+    assert.equal(confirmed.status, 200);
+    const intake = { expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash };
+    const preview = await post(`${runPath}/budget-review`, intake);
+    assert.equal(preview.status, 200);
+    assert.deepEqual((await post(`${runPath}/budget-review`, intake)).body, preview.body);
+    assert.deepEqual(preview.body.scenarios.map(({ extraAttempts }) => extraAttempts), [0, 2, 5]);
+    const [chosen] = preview.body.scenarios;
+    assert.equal(chosen.status, "HIGHER_BUDGET_REQUIRED");
+    assert.ok(chosen.defaultShortfalls.some(({ scope, metric, limit }) => scope === "RUN" && metric === "calls" && limit === 3));
+    assert.doesNotMatch(JSON.stringify(preview.body), /session_records|SOURCE_PACKET|fixture-openai/);
+    for (const expectedBudgetPreviewHash of [undefined, "stale"]) {
+      const rejected = await post(`${runPath}/execute`, { ...intake, expectedBudgetPreviewHash, budgetScenarioId: "NONE" });
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.body.failureCode, "EXECUTION_PLAN_ATTEMPT_MISMATCH");
+    }
+    assert.equal((await request(baseUrl, runPath)).body.queueAttempt, 0);
+    const selection = { ...intake, expectedBudgetPreviewHash: preview.body.previewHash, budgetScenarioId: "NONE", maxCalls: 9000 };
+    const races = await Promise.all([post(`${runPath}/execute`, selection), post(`${runPath}/execute`, selection)]);
+    assert.deepEqual(races.map(({ status }) => status).sort(), [202, 409]);
+    const queued = races.find(({ status }) => status === 202).body;
+    assert.deepEqual(queued.approvedBudget.limits, chosen.offeredLimits);
+    let status;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      status = (await request(baseUrl, runPath)).body;
+      if (["COMPLETED", "FAILED"].includes(status.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(status.status, "COMPLETED", JSON.stringify({ stage: status.stage, code: status.failureCode, error: status.error }));
+    const result = await request(baseUrl, `${runPath}/result`);
+    assert.equal(result.status, 200);
+    const budget = result.body.cognitive.budget;
+    assert.deepEqual(budget.reviewed, queued.approvedBudget);
+    assert.equal(budget.maxCalls, chosen.offeredLimits.run.calls);
+    assert.equal(budget.executionAllowances.maxAdditionalAttempts, 0);
+    assert.ok(budget.calls <= chosen.offeredLimits.run.calls);
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
+});
 test("HTTP adaptive execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(true));
 
 test("production HTTP process starts on local unpublished knowledge when the manifest URL is unset", async () => {

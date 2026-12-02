@@ -225,6 +225,21 @@
         </form>
       </dialog>
 
+      <dialog id="budget-review-dialog" class="approval-dialog budget-review-dialog" aria-labelledby="budget-review-title" aria-describedby="budget-review-status">
+        <form method="dialog">
+          <h2 id="budget-review-title">Review the assessment budget</h2>
+          <p id="budget-review-status" role="status"></p>
+          <div id="budget-review-scenarios"></div>
+          <label for="budget-review-option">Budget to review</label>
+          <select id="budget-review-option"></select>
+          <div id="budget-review-details"></div>
+          <div class="approval-dialog-actions">
+            <button class="secondary-button" type="submit" value="edit">Edit Intake</button>
+            <button id="budget-review-continue" class="primary-button" type="submit" value="continue">Continue with this budget</button>
+          </div>
+        </form>
+      </dialog>
+
       <dialog id="write-access-dialog" class="approval-dialog" aria-labelledby="write-access-title" aria-describedby="write-access-message">
         <form id="write-access-form">
           <p class="eyebrow">Shared access</p>

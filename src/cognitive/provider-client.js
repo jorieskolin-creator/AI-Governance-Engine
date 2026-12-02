@@ -130,6 +130,7 @@ export class ModelBudget {
     this.maxTokensByStage = options.maxTokensByStage ?? { ROUTING: 40000, RETRIEVAL_PLANNING: 60000, SOLUTION_UNDERSTANDING: 100000, DOMAIN_ASSESSMENT: 700000, VERIFICATION: 500000, ADJUDICATION: 200000, SYNTHESIS: 150000, FACT_CHECK: 100000 };
     this.maxMsByStage = options.maxMsByStage ?? { ROUTING: 120000, RETRIEVAL_PLANNING: 240000, SOLUTION_UNDERSTANDING: 480000, DOMAIN_ASSESSMENT: 600000, VERIFICATION: 600000, ADJUDICATION: 300000, SYNTHESIS: 480000, FACT_CHECK: 480000 };
     this.maxAdditionalAttempts = options.maxAdditionalAttempts ?? null;
+    this.reviewedAttemptPolicy = options.reviewedAttemptPolicy === true;
     if (this.maxAdditionalAttempts !== null && !validCount(this.maxAdditionalAttempts)) throw new Error("Invalid additional model-attempt allowance");
     this.additionalAttempts = 0;
     this.protectedHeadroom = new Map();
@@ -257,6 +258,13 @@ function fallbackAllowed(error) {
   return !error?.fatal && !["RUN_CANCELLED", "ORCHESTRATION_LEASE_LOST", "COGNITIVE_BUDGET_EXHAUSTED", "PROVIDER_CLAIM_LIMIT_EXCEEDED"].includes(failure.code);
 }
 
+const reviewedFallbackCodes = new Set(["PROVIDER_TIMEOUT", "PROVIDER_RATE_LIMITED", "PROVIDER_REQUEST_FAILED", "STRUCTURED_OUTPUT_INVALID"]);
+
+function reviewedFallbackAllowed(error) {
+  const { code } = classifyCognitiveFailure(error);
+  return reviewedFallbackCodes.has(code) && (code !== "PROVIDER_REQUEST_FAILED" || error?.statusCode >= 500);
+}
+
 export class StructuredModelClient {
   constructor({ policy, budget, transport, signal } = {}) {
     this.policy = policy;
@@ -267,7 +275,7 @@ export class StructuredModelClient {
   }
 
   async generate({ profile, fallbackProfiles = [], prompt, schemaName, schema, packetHash, promptVersion, media = [], validateRoute, onTransmission,
-    maxClaims, useProtectedHeadroom = false, discretionary = false, plannedAttempts, attemptTimeoutMs = PROVIDER_TIMEOUT_MS }) {
+    maxClaims, useProtectedHeadroom = false, discretionary = false, plannedClaimReview = false, plannedAttempts, attemptTimeoutMs = PROVIDER_TIMEOUT_MS }) {
     if (media.length) throw new Error("Provider transmission cannot contain media; only local deterministic media summaries are allowed");
     if (maxClaims !== undefined && !validCount(maxClaims)) throw new Error("Invalid model response claim bound");
     if (!validCount(attemptTimeoutMs) || attemptTimeoutMs === 0 || attemptTimeoutMs > PROVIDER_TIMEOUT_MS) throw new Error("Invalid model attempt time cap");
@@ -276,10 +284,13 @@ export class StructuredModelClient {
       profiles.some((route, index) => !samePlannedRoute(plannedAttempts[index], route)))) {
       throw limitError("EXECUTION_PLAN_ATTEMPT_MISMATCH", "The ordered model routes do not match the execution plan");
     }
+    const reviewed = this.budget.reviewedAttemptPolicy;
+    const routeCount = reviewed ? Math.min(profiles.length, 2) : profiles.length;
     let lastError;
-    for (let routeAttempt = 0; routeAttempt < profiles.length; routeAttempt += 1) {
+    let usedRepair = false;
+    for (let routeAttempt = 0; routeAttempt < routeCount; routeAttempt += 1) {
       const selectedProfile = profiles[routeAttempt];
-      for (let retry = 0; retry <= 1; retry += 1) {
+      for (let retry = 0; retry <= 1 && (!retry || !reviewed || !usedRepair); retry += 1) {
         this.signal?.throwIfAborted();
         validateRoute?.(selectedProfile);
         const started = { at: Date.now(), tick: this.budget.now() };
@@ -287,8 +298,9 @@ export class StructuredModelClient {
         if (plannedAttempts !== undefined) assertPlannedAttempt(plannedAttempts[routeAttempt][retry ? "repair" : "normal"], request, attemptTimeoutMs);
         const requestHash = sha256({ profile: selectedProfile.id, prompt: request.prompt, schemaName, schema, packetHash, promptVersion });
         const settle = this.budget.reserve(selectedProfile.role, request.size, {
-          additionalAttempt: discretionary || routeAttempt > 0 || retry > 0, useProtectedHeadroom
+          additionalAttempt: (discretionary && (!reviewed || !plannedClaimReview)) || routeAttempt > 0 || retry > 0, useProtectedHeadroom
         });
+        usedRepair ||= retry > 0;
         const deadline = this.budget.attemptDeadline(selectedProfile.role, attemptTimeoutMs);
         const watch = watchAttemptDeadline(deadline, this.signal);
         let response; let attempted = false;
@@ -325,6 +337,7 @@ export class StructuredModelClient {
         } finally { watch.close(); }
       }
       if (!fallbackAllowed(lastError)) throw lastError;
+      if (reviewed && !reviewedFallbackAllowed(lastError)) throw lastError;
     }
     throw lastError;
   }

@@ -25,6 +25,33 @@ const credentials = {
 };
 const candidatePolicy = (env) => modelPolicy(env);
 
+test("reviewed execution shares an allowance and enforces one repair and one eligible fallback", async () => {
+  const policy = candidatePolicy(credentials);
+  const [profile, ...fallbackProfiles] = policy.candidates("SOLUTION_UNDERSTANDING");
+  const input = { profile, fallbackProfiles, prompt: "Offline budget fixture", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+  for (const [mode, extra, expected, code] of [
+    ["invalid", 7, [[0, 0], [0, 1], [1, 0]], "STRUCTURED_OUTPUT_INVALID"],
+    ["invalid", 0, [[0, 0]], "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED"],
+    ["refused", 7, [[0, 0]], "PROVIDER_REFUSAL"],
+    ["unauthorized", 7, [[0, 0]], "PROVIDER_REQUEST_FAILED"]
+  ]) {
+    const calls = [];
+    const client = new StructuredModelClient({ policy, budget: new ModelBudget({ reviewedAttemptPolicy: true, maxAdditionalAttempts: extra }),
+      transport: ({ profile, routeAttempt, retry }) => {
+        calls.push([routeAttempt, retry]);
+        if (mode === "refused") throw Object.assign(new Error("Fixture provider refused"), { refusal: true, failureCode: "PROVIDER_REFUSAL" });
+        if (mode === "unauthorized") throw Object.assign(new Error("Provider request failed with HTTP 401"), { statusCode: 401 });
+        return { responseModel: profile.model, value: {}, usage: { totalTokens: 10 } };
+      }
+    });
+    await assert.rejects(client.generate(input), extra ? undefined : { failureCode: code });
+    const failure = client.traces.at(-1).failureCode;
+    if (extra) assert.equal(failure, code);
+    else assert.equal(client.budget.view().executionAllowances.additionalAttempts, 0);
+    assert.deepEqual(calls, expected);
+  }
+});
+
 test("outbound prompts and trace hashes are screened separately for each attempt", async () => {
   const policy = candidatePolicy(credentials);
   const routes = policy.candidates("SOLUTION_UNDERSTANDING");

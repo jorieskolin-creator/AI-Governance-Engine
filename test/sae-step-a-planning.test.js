@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "../src/cognitive/budget-review.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
-import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainExecutionWorkHash, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "../src/cognitive/domain-gap-planner.js";
 import { validateProviderEvidence } from "../src/cognitive/evidence-egress.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
@@ -144,6 +145,156 @@ function emptyTransport({ schemaName, profile }) {
   assert.ok(value, "unexpected transport stage in empty-response workload");
   return { value, responseModel: profile.model, usage: { inputTokens: 100, outputTokens: 25, totalTokens: 125 } };
 }
+
+function promptSection(prompt, section, next) {
+  return JSON.parse(prompt.split(`\n${section}\n`)[1].split(`\n${next}\n`)[0]);
+}
+
+function juniperReviewResponse(schemaName, prompt, evidenceQuotes) {
+  const sourceUnitIds = evidenceQuotes.map(({ sourceUnitId }) => sourceUnitId);
+  const statement = "The submitted implementation describes expiry-based session record cleanup.";
+  if (schemaName === "solution_model") return { facts: [{ factClass: "OBSERVED", category: "architecture",
+    statement, sourceUnitIds, evidenceQuotes }], contradictions: [], unknowns: [] };
+  if (schemaName === "solution_fact_verification") return { factResults: promptSection(prompt, "SOLUTION_FACT_CANDIDATES", "SOURCE_PACKET").map((fact) => ({
+    factId: fact.id, status: "SUPPORTED", rationale: "The implementation summaries describe the cleanup behavior.",
+    checkedSourceUnitIds: fact.sourceUnitIds, conflictingSourceUnitIds: []
+  })) };
+  if (/^domain_[a-f]_claims$/.test(schemaName)) {
+    const items = promptSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA");
+    return { claims: items.some(({ objectId }) => objectId === "CTRL-B2") ? [{
+      claimType: "CONTROL_SUPPORT", statement, sourceUnitIds, evidenceQuotes, controlIds: ["CTRL-B2"], domains: ["B"],
+      assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [],
+      severity: "HIGH", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static evidence only."]
+    }] : [] };
+  }
+  if (schemaName === "targeted_rescan") return { claims: [] };
+  if (["claim_verification", "claim_adjudication"].includes(schemaName)) {
+    const adjudicating = schemaName === "claim_adjudication";
+    const claim = promptSection(prompt, "CANDIDATE_CLAIM", adjudicating ? "VERIFICATIONS" : "SOURCE_PACKET");
+    return { status: adjudicating ? "SUPPORTED" : "PARTIAL", rationale: adjudicating ? "The static cleanup statement is supported." : "Independent adjudication is needed.",
+      checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], acceptedAssuranceState: "IMPLEMENTED",
+      mappingStatus: "SUPPORTED", scopeStatus: "SUPPORTED", quoteStatus: "SUPPORTED" };
+  }
+  if (schemaName === "readiness_synthesis") {
+    const [finding] = promptSection(prompt + "\n", "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA").lockedFindings;
+    return { items: [{ id: "fixture-juniper-publication", section: "DOMAIN_NARRATIVE", domain: "B", authority: null,
+      text: statement, findingIds: [finding.id], controlIds: ["CTRL-B2"], gateIds: [], evidenceIds: [], actionIds: [] }] };
+  }
+  assert.equal(schemaName, "narrative_fact_check");
+  return { supported: true, itemResults: promptSection(prompt, "SYNTHESIS", "LOCKED_FINDINGS").items
+    .filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC").map(({ id }) => ({
+      itemId: id, status: "SUPPORTED", rationale: "The statement stays within the cited implementation evidence.", correctedText: "",
+      issueType: null, affectedFindingIds: [], affectedActionIds: []
+    })) };
+}
+
+for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays independent review and publication at ${scope} scope`, async (t) => {
+  const reduced = scope === "reduced";
+  const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline replay cannot fetch"); });
+  const acquired = await acquire(false, reduced);
+  const { run } = acquired;
+  const { unitLabels } = await approve(acquired);
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  let time = 0;
+  t.mock.method(performance, "now", () => time);
+  const defaults = new ModelBudget().view();
+  const options = { knowledge, policy, maxDomainClaimsPerBatch, domainConcurrency, adaptiveDomainBatching: true };
+  const previewOptions = { ...options, budget: defaults, maxExtraAttempts: 8 };
+  const defaultPreview = buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults) });
+  assert.deepEqual(defaultPreview.scenarios.map(({ status }) => status),
+    [reduced ? "FITS_DEFAULT" : "BLOCKED", "BLOCKED", "BLOCKED"]);
+  const fullScopeCeilings = {
+    run: { tokens: 2_010_000, elapsedMs: 1_800_000 },
+    stages: { DOMAIN_ASSESSMENT: { tokens: 1_025_000, elapsedMs: 1_000_000 },
+      VERIFICATION: { tokens: 540_000, elapsedMs: 1_300_000 }, ADJUDICATION: { tokens: 335_000, elapsedMs: 370_000 } }
+  };
+  const preview = reduced ? defaultPreview : buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults, fullScopeCeilings) });
+  const scenario = approvedBudgetScenario(preview, preview.previewHash, "NONE");
+  assert.equal(scenario.status, reduced ? "FITS_DEFAULT" : "HIGHER_BUDGET_REQUIRED");
+  if (reduced) assert.deepEqual(scenario.offeredLimits, defaultPreview.limits.defaults);
+  assert.deepEqual(preview.scenarios.slice(1).map(({ status }) => status), ["BLOCKED", "BLOCKED"]);
+  const budget = modelBudgetForReview(preview, scenario);
+  run.approvedBudget = { previewHash: preview.previewHash, workPlanHash: preview.workPlanHash, scenarioId: scenario.id,
+    extraAttempts: scenario.extraAttempts, limits: scenario.offeredLimits };
+  const plan = buildOfflineDomainExecutionPlan(run, { ...options, budget: budget.view() });
+  assert.equal(domainExecutionWorkHash(plan), preview.workPlanHash);
+  const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+  const b2 = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  const units = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+  const evidenceQuotes = ["store", "cleanup"].map((label) => {
+    const unit = units.find(({ id, evidenceKind }) => b2.sourceUnitIds.includes(id) && unitLabels.get(id) === label
+      && evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+    return { sourceUnitId: unit.id, quote: unit.content };
+  });
+  const attempts = [];
+  const client = new PlanningClient({ policy, budget, transport: ({ profile, schemaName, prompt }) => {
+    const ledger = budget.view();
+    attempts.push({ role: profile.role, schemaName, startMs: time, finishMs: time + 1000,
+      inFlightTokens: ledger.inFlightTokens, stageInFlightTokens: ledger.inFlightTokensByStage[profile.role] });
+    time += 1000;
+    const value = juniperReviewResponse(schemaName, prompt, evidenceQuotes);
+    const usage = !reduced && attempts.length === 2 ? { inputTokens: 100 } : { inputTokens: 100, outputTokens: 25, totalTokens: 125 };
+    return { value, responseModel: profile.model, usage };
+  } });
+  const result = await executeCognitiveRun(run, { ...options, budget, client, expectedWorkPlanHash: preview.workPlanHash });
+  const { cognitive } = result;
+  const batchKey = ({ domain, workItemIds, sourceUnitIds }) => JSON.stringify([domain, workItemIds, sourceUnitIds]);
+  const batchesSent = client.requests.filter(({ domain }) => domain);
+  assert.deepEqual(batchesSent.map(batchKey).sort(), planned.map(batchKey).sort());
+  for (const [label, objectId] of materialPairs) {
+    const sent = batchesSent.some(({ workItemIds, sourceUnitIds }) => workItemIds.includes(objectId) && sourceUnitIds.some((id) => unitLabels.get(id) === label));
+    assert.equal(sent, !reduced || !reducedLabels.has(label), `${label}/${objectId}`);
+  }
+  const b4 = batchesSent.find(({ workItemIds }) => workItemIds.includes("CTRL-B4"));
+  assert.ok(!b4?.sourceUnitIds.some((id) => unitLabels.get(id) === "store"));
+  const exactF5 = units.filter(({ id, evidenceKind, content }) => evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT"
+    && unitLabels.get(id) === "addendum" && /monitoring review is required\./i.test(JSON.parse(content).sanitizedExcerpt));
+  const f5 = batchesSent.find(({ workItemIds }) => workItemIds.includes("CTRL-F5"));
+  if (!reduced) assert.ok(exactF5.some((unit) => unit.assuranceCeiling === "DECLARED" && f5?.sourceUnitIds.includes(unit.id)));
+  if (reduced) assert.ok(result.hardGates.some(({ code }) => code === "SOURCE_COVERAGE_INCOMPLETE"));
+  assert.equal(cognitive.solutionModel.verifiedFacts.filter(({ status }) => status === "VERIFIED").length, 1);
+  assert.equal(cognitive.claimLedger.length, 1);
+  const [claim] = cognitive.claimLedger;
+  const reviewer = cognitive.verificationRecords.find(({ attempt }) => attempt === "PRIMARY");
+  const adjudicator = cognitive.verificationRecords.find(({ attempt }) => attempt === "ADJUDICATION");
+  assert.equal(new Set([claim.extractor.provider, reviewer.verifierProvider, adjudicator.verifierProvider]).size, 3);
+  assert.equal(cognitive.lockedFindings.length, 1);
+  assert.deepEqual(sorted(cognitive.lockedFindings[0].sourceUnitIds), sorted(evidenceQuotes.map(({ sourceUnitId }) => sourceUnitId)));
+  assert.ok(cognitive.lockedFindings[0].evidenceLinks.every(({ locallyVerified }) => locallyVerified));
+  assert.ok(cognitive.narrative.items.some(({ supportStatus }) => supportStatus === "FACT_CHECKED"));
+  assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 0);
+  assert.equal(cognitive.budget.unknownUsageAttempts, reduced ? 0 : 1);
+  assert.equal(cognitive.budget.inFlightTokens, 0);
+  assert.deepEqual(cognitive.budget.reviewed, run.approvedBudget);
+  assert.ok(cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
+  assert.equal(noFetch.mock.callCount(), 0);
+
+  const summarize = (observed, inFlight) => {
+    const schemas = new Set(observed.map(({ schemaName }) => schemaName));
+    const traces = cognitive.modelExecutionTrace.filter(({ schemaName }) => schemas.has(schemaName));
+    assert.equal(traces.length, observed.length);
+    return { calls: traces.length, tokens: traces.reduce((sum, { requestSize }) => sum + requestSize.estimatedInputTokens + requestSize.reservedOutputTokens, 0),
+      elapsedMs: observed.at(-1).finishMs - observed[0].startMs, peakInFlightTokens: Math.max(...observed.map((attempt) => attempt[inFlight])),
+      missingTotalUsage: traces.filter(({ usage }) => usage?.totalTokens == null).length };
+  };
+  const observed = summarize(attempts, "inFlightTokens");
+  const byStage = Object.fromEntries(Object.keys(scenario.required.stages).map((role) =>
+    [role, summarize(attempts.filter((attempt) => attempt.role === role), "stageInFlightTokens")]));
+  assert.equal(observed.calls, cognitive.budget.calls);
+  assert.equal(observed.elapsedMs, cognitive.budget.elapsedMs);
+  assert.equal(observed.missingTotalUsage, cognitive.budget.unknownUsageAttempts);
+  for (const [role, actual] of Object.entries(byStage)) assert.equal(actual.calls, cognitive.budget.callsByStage[role]);
+  for (const [stage, actual, forecast] of [["RUN", observed, scenario.required.run],
+    ...Object.entries(byStage).map(([role, actual]) => [role, actual, scenario.required.stages[role]])]) {
+    for (const key of ["calls", "tokens", "elapsedMs"]) {
+      assert.ok(actual[key] <= forecast[key], `${stage} ${key}: used ${actual[key]}, forecast ${forecast[key]}`);
+    }
+  }
+  t.diagnostic(JSON.stringify({ scope, batchCount: planned.length, forecast: scenario.required, observed, byStage,
+    previewStatuses: defaultPreview.scenarios.map(({ id, status, defaultShortfalls }) => ({ id, status, defaultShortfalls })),
+    usage: { reportedTokens: cognitive.budget.reportedTokens, estimatedTokensCharged: cognitive.budget.estimatedTokensCharged },
+    domainSizing: { p95InputTokens: plan.feasibility.p95InputTokens, maxInputTokens: plan.feasibility.maxInputTokens } }));
+});
 
 async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, mode, scope }) {
   const budget = new ModelBudget(budgetOptions);

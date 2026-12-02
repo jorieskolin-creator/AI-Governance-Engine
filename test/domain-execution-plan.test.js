@@ -349,7 +349,7 @@ test("Landing-style whole-run stress case cannot fit default time limits even wi
   t.diagnostic(`Domain alone in the timeout/repair/fallback stress case: ${plan.contingency.stages.DOMAIN_ASSESSMENT.elapsedMs / 1000}s vs 900s whole-run cap`);
 });
 
-async function replayLandingWholeRun(t, { reviewed = false } = {}) {
+async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline = null } = {}) {
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline test cannot fetch"); });
   const { run, ...fixture } = await landingFixture();
   const options = { ...fixture, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
@@ -399,6 +399,8 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
   releaseLocalEvidenceForCognitiveExecution(run);
   const sent = []; const measuredOperations = {};
   const attempts = [];
+  const reviewTimeLeftMs = 5_000;
+  const slowVerificationMs = 10_000;
   let peakDomainInFlight = 0;
   let afterExtraction;
   let afterReview;
@@ -406,16 +408,25 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
   const result = await executeCognitiveRun(run, { ...options, budget, expectedWorkPlanHash: review?.workPlanHash, onCheckpoint: ({ step, status }) => {
     if (step === "EVIDENCE_VERIFICATION" && status === "RUNNING") {
       afterExtraction = budget.remainingProtectedHeadroom();
+      if (verificationDeadline) {
+        const earlyVerification = attempts.find(({ schemaName }) => schemaName === "solution_fact_verification");
+        const deadlineAt = verificationDeadline === "RUN_BUDGET" ? limits.maxMs
+          : earlyVerification.startMs + limits.maxMsByStage.VERIFICATION;
+        // Simulate elapsed work before claim review with the approved clocks still running.
+        assert.ok(deadlineAt - reviewTimeLeftMs > time);
+        time = deadlineAt - reviewTimeLeftMs;
+      }
       reviewWindowMs = limits.maxMs - budget.view().elapsedMs;
     }
-    if (step === "EVIDENCE_VERIFICATION" && status === "COMPLETED") afterReview = budget.remainingProtectedHeadroom();
+    if (step === "EVIDENCE_VERIFICATION" && ["PARTIAL", "COMPLETED"].includes(status)) afterReview = budget.remainingProtectedHeadroom();
   }, transport: (request) => {
     const { profile, prompt, schemaName, schema, routeAttempt, retry } = request;
     const { stage } = run.transmissionManifest.at(-1);
     const snapshot = budget.view();
-    attempts.push({ role: profile.role, schemaName, startMs: time, finishMs: time + 1000, inFlightTokens: snapshot.inFlightTokens,
+    const latencyMs = verificationDeadline && schemaName === "claim_verification" ? slowVerificationMs : 1000;
+    attempts.push({ role: profile.role, schemaName, startMs: time, finishMs: time + latencyMs, inFlightTokens: snapshot.inFlightTokens,
       stageInFlightTokens: snapshot.inFlightTokensByStage[profile.role] });
-    time += 1000;
+    time += latencyMs;
     let value;
     if (/^domain_[a-f]_claims$/.test(schemaName)) {
       const workItemIds = jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId);
@@ -440,8 +451,8 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
         severity: "HIGH", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static evidence only."] }] };
     } else {
       const size = renderProviderAttempt({ ...request, preserveEvidence: true }).size;
-      measuredOperations[stage] = { ...size, elapsedMs: 1000 };
-      if (schemaName === "solution_model") value = { facts: [{ factClass: "OBSERVED", category: "architecture",
+      measuredOperations[stage] = { ...size, elapsedMs: latencyMs };
+      if (schemaName === "solution_model") value = { facts: verificationDeadline === "RUN_BUDGET" ? [] : [{ factClass: "OBSERVED", category: "architecture",
         statement: "A session cleanup function is present in the submitted implementation.", sourceUnitIds: [units[1].id], evidenceQuotes: [evidenceQuotes[1]] }], contradictions: [], unknowns: [] };
       else if (schemaName === "solution_fact_verification") value = { factResults: jsonSection(prompt, "SOLUTION_FACT_CANDIDATES", "SOURCE_PACKET").map((fact) => ({
         factId: fact.id, status: "SUPPORTED", rationale: "The quoted implementation summary identifies the cleanup function.", checkedSourceUnitIds: fact.sourceUnitIds, conflictingSourceUnitIds: []
@@ -450,7 +461,8 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
       else if (schemaName === "claim_verification" || schemaName === "claim_adjudication") {
         value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", schemaName === "claim_adjudication" ? "VERIFICATIONS" : "SOURCE_PACKET"));
         if (schemaName === "claim_verification") value = { ...value, status: "PARTIAL", rationale: "Independent adjudication is needed for the limited implementation statement." };
-      } else if (schemaName === "readiness_synthesis") {
+      } else if (schemaName === "readiness_synthesis" && verificationDeadline) value = { items: [] };
+      else if (schemaName === "readiness_synthesis") {
         const [finding] = jsonSection(prompt + "\n", "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA").lockedFindings;
         value = { items: [{ id: "fixture-publication", section: "DOMAIN_NARRATIVE", domain: "B", authority: null,
           text: "The supplied implementation records a session cleanup function.", findingIds: [finding.id], controlIds: ["CTRL-B2"],
@@ -467,9 +479,54 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
   assert.deepEqual(sent.filter(({ routeAttempt, retry }) => !routeAttempt && !retry).map(({ batchId }) => batchId).sort(), accepted.map(({ id }) => id).sort());
   assert.deepEqual(sent.filter(({ batchId }) => batchId === retryBatch.id).map(({ routeAttempt, retry }) => [routeAttempt, retry]), [[0, 0], [0, 1], [1, 0]]);
   assert.deepEqual(afterExtraction, hold);
+  assert.equal(noFetch.mock.callCount(), 0);
+  const { cognitive } = result;
+  if (verificationDeadline) {
+    const runLimited = verificationDeadline === "RUN_BUDGET";
+    const branches = cognitive.coverage.verificationTelemetry.branches;
+    assert.equal(branches.SOLUTION_FACT_VERIFICATION.status, runLimited ? "SKIPPED" : "COMPLETED");
+    assert.equal(cognitive.solutionModel.verifiedFacts.filter(({ status }) => status === "VERIFIED").length, runLimited ? 0 : 1);
+    assert.equal(afterReview.VERIFICATION.calls, hold.VERIFICATION.calls - 1);
+    assert.deepEqual(afterReview.ADJUDICATION, hold.ADJUDICATION);
+    assert.equal(cognitive.claimLedger.length, 1);
+    const [claim] = cognitive.claimLedger;
+    assert.ok(cognitive.coverage.failedStages.includes(`CROSS_PROVIDER_VERIFICATION:${claim.id}`));
+    const verification = cognitive.verificationRecords.find(({ attempt }) => attempt === "PRIMARY");
+    assert.equal(verification.status, "NOT_VERIFIABLE");
+    assert.match(verification.rationale, /COGNITIVE_BUDGET_EXHAUSTED/);
+    assert.ok(cognitive.unresolvedClaims.some(({ claimId }) => claimId === claim.id));
+    assert.equal(cognitive.lockedFindings.length, 0);
+    assert.ok(cognitive.narrative.items.every(({ supportStatus }) => supportStatus !== "FACT_CHECKED"));
+    assert.equal(result.recommendation.outcome, "HUMAN_REVIEW_REQUIRED");
+    assert.equal(cognitive.publicationGate.status, "REPORT_WITHHELD");
+    assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 2);
+    assert.equal(cognitive.budget.inFlightTokens, 0);
+    const reviewAttempts = cognitive.modelExecutionTrace.filter(({ schemaName }) => schemaName === "claim_verification");
+    assert.equal(reviewAttempts.length, 1);
+    const [attempt] = reviewAttempts;
+    assert.equal(attempt.status, "FAILED");
+    assert.equal(attempt.failureCode, "COGNITIVE_BUDGET_EXHAUSTED");
+    assert.equal(attempt.parameters.timeoutSource, verificationDeadline);
+    assert.equal(attempt.parameters.timeoutMs, reviewTimeLeftMs);
+    assert.equal(attempt.latencyMs, slowVerificationMs);
+    assert.equal(attempt.usage.totalTokens, 100);
+    assert.equal(attempt.routeAttempt, 0);
+    assert.equal(attempt.retry, 0);
+    assert.deepEqual(branches.EVIDENCE_VERIFICATION, { status: "FAILED", skipReason: null, completedChecks: 0, failedChecks: 1,
+      failedBeforeTransport: 0, providerAttempts: 1, failedProviderAttempts: 1, attemptsWithUsage: 1, attemptsWithTotalTokens: 1, usageAvailability: "AVAILABLE" });
+    assert.ok(!attempts.some(({ schemaName }) => ["targeted_rescan", "claim_adjudication", "narrative_fact_check"].includes(schemaName)));
+    assert.equal(attempts.some(({ schemaName }) => schemaName === "readiness_synthesis"), !runLimited);
+    assert.equal(reviewWindowMs, runLimited ? reviewTimeLeftMs : limits.maxMs - attempts.find(({ schemaName }) => schemaName === "claim_verification").startMs);
+    t.diagnostic(JSON.stringify({ fixture: "Landing", constraint: verificationDeadline, approvedRunMs: limits.maxMs,
+      approvedVerificationStageMs: limits.maxMsByStage.VERIFICATION, reviewWindowMs, effectiveVerificationMs: attempt.parameters.timeoutMs,
+      simulatedLatencyMs: attempt.latencyMs, protectedCalls: { verification: hold.VERIFICATION.calls, adjudication: hold.ADJUDICATION.calls },
+      recoveryAttemptsRemaining: scenario.extraAttempts - cognitive.budget.executionAllowances.additionalAttempts,
+      failureCode: attempt.failureCode, claimStatus: verification.status, readiness: result.recommendation.outcome,
+      publication: cognitive.publicationGate.status }));
+    return;
+  }
   assert.equal(afterReview.VERIFICATION.calls, hold.VERIFICATION.calls - 1);
   assert.equal(afterReview.ADJUDICATION.calls, hold.ADJUDICATION.calls - 1);
-  const { cognitive } = result;
   assert.equal(cognitive.solutionModel.verifiedFacts.filter(({ status }) => status === "VERIFIED").length, 1);
   const [claim] = cognitive.claimLedger;
   assert.equal(cognitive.claimLedger.length, 1);
@@ -490,7 +547,6 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
   assert.ok(reviewWindowMs >= reviewTraces.reduce((total, { parameters }) => total + parameters.timeoutMs, 0));
   assert.deepEqual(Object.values(measuredOperations).map(({ elapsedMs: _elapsedMs, ...size }) => size), cognitive.modelExecutionTrace
     .filter(({ schemaName }) => !/^domain_[a-f]_claims$/.test(schemaName)).map(({ requestSize }) => requestSize));
-  assert.equal(noFetch.mock.callCount(), 0);
 
   if (review) {
     assert.deepEqual(cognitive.budget.reviewed, run.approvedBudget);
@@ -559,6 +615,10 @@ async function replayLandingWholeRun(t, { reviewed = false } = {}) {
 
 test("Landing-style whole-run replay reconciles planned batches with independent review and publication", (t) => replayLandingWholeRun(t));
 test("Landing-style reviewed budget replays independent review and publication with a bounded repair and fallback", (t) => replayLandingWholeRun(t, { reviewed: true }));
+for (const verificationDeadline of ["RUN_BUDGET", "STAGE_BUDGET"]) {
+  test(`Landing-style reviewed verification rejects a response beyond the ${verificationDeadline} deadline`,
+    (t) => replayLandingWholeRun(t, { reviewed: true, verificationDeadline }));
+}
 
 test("whole-run accounting includes cross-provider verification, rescan, adjudication and publication challenge", async () => {
   const { run, ...options } = await landingFixture();

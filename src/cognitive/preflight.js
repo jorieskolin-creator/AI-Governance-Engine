@@ -97,6 +97,7 @@ export function publicPreflightView(run) {
     intakeCandidates: run.intakeCandidates,
     acquiredFacts: run.acquiredFacts,
     sourceIngestion: run.sourceIngestion,
+    projectRootReview: run.projectRootReview ?? null,
     acquisitionDiagnostics: run.acquisitionDiagnostics ?? null,
     intakeGapAnalysis: run.intakeGapAnalysis ?? null,
     retrievalPlan: run.retrievalPlan ?? null,
@@ -147,7 +148,7 @@ export async function createPreflight(input, options = {}) {
     packets: packetize(screened.sourceUnits, options.maxPacketChars), trace: [], result: null, error: null
   };
   validatePacketEvidence(run);
-  qualifyLocalIntakeBriefs(run.localSourceUnits);
+  run.projectRootReview = qualifyLocalIntakeBriefs(run.localSourceUnits);
   const qualifiedUnits = screened.localSourceUnits.filter((item) => item.path !== "intended-use-dossier.json" && permitsLocalIntake(item));
   run.solutionProfile = discoverSolutionProfile(qualifiedUnits, validated.dossier);
   run.initialSolutionProfile = run.solutionProfile;
@@ -183,6 +184,7 @@ export function publicDiscoveryView(run) {
     dlpFindings: run.dlpFindings,
     sourceManifest: run.registeredSources,
     sourceIngestion: run.sourceIngestion,
+    projectRootReview: run.projectRootReview ?? null,
     acquisitionDiagnostics: run.acquisitionDiagnostics ?? null,
     intakeGapAnalysis: run.intakeGapAnalysis ?? null,
     retrievalPlan: run.retrievalPlan ?? null,

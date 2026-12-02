@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { describeAnalysisAdmissionRejection, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "../public/intake-controls.js";
+import { describeAnalysisAdmissionRejection, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
 
@@ -72,6 +72,26 @@ test("GenAI Intake proposals are optional and require an explicit safe-summary r
 
 const node = (tagName, className, text = "") => ({ tagName, className, children: [], append(...children) { this.children.push(...children); },
   get textContent() { return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join("\n"); } });
+
+test("Intake shows a scoped project-root review action when a root README competes with a nested project", async () => {
+  const view = publicPreflightView(await createPreflight({ sources: [
+    { path: "README.md", mimeType: "text/markdown", content: "# Robin Overview\n\nIntended purpose: Describe the outer selection." },
+    { path: "apps/robin/package.json", mimeType: "application/json", content: '{"name":"robin-workspace"}' },
+    { path: "apps/robin/README.md", mimeType: "text/markdown", content: "# Robin Workspace\n\nIntended purpose: Sort synthetic notebooks." }
+  ] }));
+  assert.deepEqual(view.projectRootReview, { reasonCode: "ROOT_README_AND_NESTED_PROJECT" });
+  const root = node("section");
+  renderProjectRootReview(root, node, null);
+  renderProjectRootReview(root, node, { reasonCode: "UNSUPPORTED_DIAGNOSTIC" });
+  assert.deepEqual(root.children, []);
+  renderProjectRootReview(root, node, view.projectRootReview);
+  assert.match(root.textContent, /README at the root and a project manifest in a nested folder/);
+  assert.match(root.textContent, /Select the intended project folder.*run discovery again/);
+  assert.match(root.textContent, /keep this selection.*manually/);
+  assert.equal(root.children[0].children.at(-1).href, "#source-intake");
+  assert.match(index, /id="source-intake"/);
+  assert.match(app, /renderProjectRootReview\(root, el, latestDiscoveryContext\?\.projectRootReview\)/);
+});
 
 test("Intake presentation renders real file diagnostics, local provenance and the clipped proposal preview separately", async () => {
   const sources = [

@@ -497,6 +497,7 @@ const server = http.createServer(async (request, response) => {
         sourceManifest: run.registeredSources,
         dlpFindings: run.dlpFindings,
         sourceIngestion: run.sourceIngestion,
+        projectRootReview: run.projectRootReview,
         acquisitionDiagnostics: run.acquisitionDiagnostics,
         intakeGapAnalysis: run.intakeGapAnalysis,
         discoveryRecheck,

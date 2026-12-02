@@ -173,6 +173,7 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(nestedPreflight.body.sourceIngestion.repositoryScope.assessedRoot, "Outer folder");
     assert.deepEqual(nestedPreflight.body.sourceIngestion, nestedDiscover.body.sourceIngestion);
     for (const view of [nestedDiscover.body, nestedPreflight.body]) {
+      assert.equal(view.projectRootReview, null);
       assert.equal(view.acquisitionDiagnostics.counts.PARSED, 2);
       assert.equal(view.acquisitionDiagnostics.counts.CONTENT_EXTRACTED, 2);
       assert.equal(view.acquisitionDiagnostics.counts.INTAKE_USEFUL, 1);
@@ -189,6 +190,28 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(purpose.sanitizedCandidate, "Route synthetic tickets.");
     assert.equal(purpose.providerCandidate, null);
     assert.deepEqual(purpose.sourceRefs.map(({ sourceId }) => sourceId), [readme.id]);
+
+    const competingSources = [...nestedSources,
+      { path: "apps/cedar/package.json", mimeType: "application/json", content: '{"name":"cedar-workshop"}' }];
+    const competingRequest = { sources: competingSources, repositoryScope: { ...nestedRequest.repositoryScope,
+      inventory: competingSources.map(({ path }) => ({ path })) } };
+    const competing = await post("/api/v2/runs/preflight", competingRequest);
+    assert.equal(competing.status, 201);
+    assert.deepEqual(competing.body.projectRootReview, { reasonCode: "MULTIPLE_PROJECT_ROOTS" });
+    assert.deepEqual(competing.body.sourceIngestion.items.map(({ path }) => path), competingRequest.repositoryScope.inventory.map(({ path }) => path).sort());
+    assert.equal(purposeField(competing.body).status, "UNKNOWN");
+    const refreshed = await post(`/api/v2/runs/${competing.body.runId}/discover`, {});
+    const legacy = await post("/api/discover", competingRequest);
+    assert.equal(refreshed.status, 200);
+    assert.equal(legacy.status, 200);
+    for (const result of [refreshed, legacy]) assert.deepEqual(result.body.projectRootReview, competing.body.projectRootReview);
+
+    const singleRoot = await post("/api/v2/runs/preflight", { ...competingRequest, repositoryScope: { ...competingRequest.repositoryScope,
+      exclusions: [{ path: "apps/cedar/", reason: "Separate synthetic project" }] } });
+    assert.equal(singleRoot.status, 201);
+    assert.equal(singleRoot.body.projectRootReview, null);
+    assert.equal(purposeField(singleRoot.body).value, "Route synthetic tickets.");
+    assert.deepEqual(singleRoot.body.sourceIngestion.items.map(({ path }) => path), competing.body.sourceIngestion.items.map(({ path }) => path));
 
     const preflight = await request(baseUrl, "/api/v2/runs/preflight", {
       method: "POST",

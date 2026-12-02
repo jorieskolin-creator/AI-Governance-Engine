@@ -40,6 +40,7 @@ export function serializeDurableRun(run, now = new Date()) {
   delete durableRun.documentationHandoff;
   delete durableRun.initialSolutionProfile;
   delete durableRun.declaredTopicDraft;
+  delete durableRun.projectRootReview;
   for (const packet of durableRun.packets ?? []) {
     for (const unit of packet.sourceUnits ?? []) {
       if (unit.media) unit.media.data = "";

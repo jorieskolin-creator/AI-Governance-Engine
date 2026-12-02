@@ -52,6 +52,28 @@ export function renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostic
   root.append(card);
 }
 
+const projectRootReviewMessages = {
+  MULTIPLE_PROJECT_ROOTS: "Project manifests were found in more than one folder.",
+  MULTIPLE_PROJECT_MANIFESTS: "Multiple project manifests were found in one folder.",
+  MULTIPLE_ROOT_READMES: "More than one README was submitted at the selection root.",
+  ROOT_README_AND_NESTED_PROJECT: "The selection contains a README at the root and a project manifest in a nested folder.",
+  ROOT_SUBJECT_MISMATCH: "The root README and project manifest identify different solutions.",
+  MULTIPLE_STANDALONE_SUBJECTS: "The Word briefs identify more than one solution."
+};
+
+export function renderProjectRootReview(root, el, review) {
+  const reason = review?.reasonCode;
+  if (!Object.hasOwn(projectRootReviewMessages, reason)) return;
+  const card = el("div", "discovery-fact");
+  const action = el("a", "", "Review source selection");
+  action.href = "#source-intake";
+  const guidance = reason === "MULTIPLE_STANDALONE_SUBJECTS"
+    ? "Select the documents for the intended solution and run discovery again, or enter the intended solution details manually in the current Intake."
+    : "Select the intended project folder, include relevant standalone documents, and run discovery again. You can also keep this selection and enter the intended solution details manually.";
+  card.append(el("strong", "", "Review which solution is in scope"), el("span", "", projectRootReviewMessages[reason]), el("small", "", guidance), action);
+  root.append(card);
+}
+
 export function renderProposalPreview(el, { packets, proposalRouteAvailable, routeIssues = [], privacyBlocked, eligibleFactCount }) {
   const details = el("details", "discovery-candidate-details");
   const preview = packets.flatMap((packet) => packet.preview ?? []);

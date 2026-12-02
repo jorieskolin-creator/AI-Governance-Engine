@@ -3,18 +3,21 @@ import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
 import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "../src/cognitive/domain-gap-planner.js";
 import { validateProviderEvidence } from "../src/cognitive/evidence-egress.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
-import { confirmPreflightDossier, createPreflight, packetize } from "../src/cognitive/preflight.js";
+import { confirmPreflightDossier, createPreflight, packetize, validateExecutionPacketManifest } from "../src/cognitive/preflight.js";
+import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { parseAndScreenSources } from "../src/cognitive/source-intake.js";
 import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { stableStringify } from "../src/core/hash.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { buildDeclarationComparison } from "../src/intake/declaration-comparison.js";
+import { isSubjectBoundIntakeExcerpt } from "../src/intake/domain-stage-packets.js";
 import { deniesProviderClaims } from "../src/intake/evidence-qualification.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
@@ -109,7 +112,7 @@ async function approve({ run, labels }) {
   assert.ok([...unitLabels.values()].every(Boolean));
   const claimLabels = new Set(units
     .filter((unit) => !deniesProviderClaims(unit) && unit.evidenceKind !== "DECLARATION").map(({ id }) => unitLabels.get(id)));
-  for (const label of ["reference", "generic", "readme", "brief", "testCode"]) assert.ok(!claimLabels.has(label), `${label}: no claim-eligible unit`);
+  for (const label of ["reference", "generic", "testCode"]) assert.ok(!claimLabels.has(label), `${label}: no claim-eligible unit`);
   releaseLocalEvidenceForCognitiveExecution(run);
   assert.equal(run.localSourceUnits.length, 0);
   return { unitLabels, unitKinds, claimLabels };
@@ -296,6 +299,95 @@ test("B1: a named standalone Word brief works, but generic, copied and competing
     assert.equal(candidate(run, "name").acquisitionState, "UNKNOWN", sources[0].path);
     assert.equal(candidate(run, "intendedPurpose").acquisitionState, "UNKNOWN", sources[0].path);
     assert.deepEqual(candidate(run, "intendedPurpose").sourceRefs, []);
+    const dossier = { ...structuredClone(SAMPLE_REQUEST.dossier), name: "Juniper Portfolio", intendedPurpose: purpose };
+    await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } });
+    assert.ok(run.packets.flatMap(({ sourceUnits }) => sourceUnits).every((unit) => !isSubjectBoundIntakeExcerpt(unit)), sources[0].path);
+  }
+});
+
+test("A1 uses only the exact subject-bound declaration after Intake confirmation", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline only"); });
+  const nestedReadme = { ...fixtureSource(fixture.readme), path: "apps/juniper/README.md" };
+  nestedReadme.content += "\n\nIntended use: Compare public project summaries.\n\nUnrelated setup paragraph marker.";
+  const manifest = { ...fixtureSource(fixture.manifest), path: "apps/juniper/package.json" };
+  const brief = fixtureSource(fixture.brief);
+  const knowledge = await loadKnowledgeSnapshot({ env: {} });
+  const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  for (const [sources, expectedPaths] of [[[brief], [brief.path]],
+    [[nestedReadme, manifest, brief, fixtureSource(fixture.addendum)], [nestedReadme.path, brief.path]]]) {
+    const run = await createPreflight({ sources });
+    const inventory = structuredClone(run.sourceIngestion);
+    const original = new Map(run.localSourceUnits.map((unit) => [unit.sourceId, structuredClone(unit)]));
+    const priorExcerpts = run.packets.flatMap(({ sourceUnits }) => sourceUnits).filter(isSubjectBoundIntakeExcerpt);
+    assert.deepEqual(priorExcerpts, []);
+    const dossier = { ...structuredClone(SAMPLE_REQUEST.dossier), name: "Juniper Portfolio", intendedPurpose: purpose };
+    await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } });
+    assert.deepEqual(run.sourceIngestion, inventory);
+    assert.equal(run.dossier.intendedPurpose, purpose);
+    const packetUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+    const excerpts = packetUnits.filter(isSubjectBoundIntakeExcerpt);
+    assert.deepEqual(sorted(excerpts.map(({ sourceId }) => original.get(sourceId).path)), sorted(expectedPaths));
+    for (const unit of excerpts) {
+      const local = original.get(unit.sourceId);
+      const source = run.registeredSources.find(({ id }) => id === unit.sourceId);
+      assert.deepEqual(run.localSourceUnits.find(({ id }) => id === local.id), local);
+      assert.equal(local.evidenceRole, "CONTEXT_ONLY");
+      assert.equal(source.rawContentPolicy, "LOCAL_ONLY");
+      assert.equal(unit.derivation.parentSha256, source.sha256);
+      assert.equal(unit.locator, local.locator);
+      assert.equal(unit.evidenceRole, "SOLUTION_DECLARATION");
+      assert.equal(unit.assuranceCeiling, "DECLARED");
+      assert.deepEqual(packetUnits.filter(({ sourceId }) => sourceId === source.id), [unit]);
+      assert.deepEqual(JSON.parse(unit.content).sanitizedExcerpt, ["Solution name: Juniper Portfolio", `Intended purpose: ${purpose}`,
+        ...(local.path === nestedReadme.path ? ["Intended purpose: Compare public project summaries."] : [])].join("\n"));
+    }
+    if (expectedPaths.includes(nestedReadme.path)) {
+      const suggestions = run.domainGapAnalysis.domains.filter(({ retrievalDisposition }) => retrievalDisposition === "DOMAIN_SEMANTIC_REREAD_POSSIBLE")
+        .map(({ domain }) => ({ domain, searchThemes: ["project card scope"], synonymTerms: [] }));
+      const client = new StructuredModelClient({ policy, transport: async ({ profile }) => ({ value: { suggestions }, responseModel: profile.model }) });
+      const { plan } = await planDomainGapRetrieval(run, { confirmed: true, purpose: DOMAIN_GAP_PLANNING_PURPOSE,
+        domainGapAnalysisHash: run.domainGapAnalysis.analysisHash, providers: ["MOONSHOT"] }, { knowledge, policy, client });
+      executeDomainGapReread(run, { confirmed: true, purpose: DOMAIN_LOCAL_REREAD_PURPOSE, planHash: plan.planHash });
+      assert.deepEqual(run.packets.flatMap(({ sourceUnits }) => sourceUnits).filter(isSubjectBoundIntakeExcerpt), excerpts);
+    }
+    run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers })) }, run);
+    const recovered = deserializeDurableRun(serializeDurableRun(run));
+    assert.deepEqual(recovered.localSourceUnits, []);
+    assert.ok(!JSON.stringify(recovered).includes("Unrelated setup paragraph marker"));
+    validateExecutionPacketManifest(recovered);
+    const plan = buildOfflineDomainExecutionPlan(recovered, options);
+    const batch = plan.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-A1"));
+    assert.equal(batch?.status, "PLANNED");
+    assert.ok(excerpts.every(({ id }) => batch.sourceUnitIds.includes(id)));
+    const index = new Map(assessmentWorkItems(knowledge, recovered.dossier, "A").map((item) => [item.objectId, item]));
+    const { packets } = adaptiveDomainBatchRequest(recovered, batch, batch.workItemIds.map((id) => index.get(id)), options);
+    for (const { provider } of batch.routes) validateProviderEvidence(recovered, packets, provider);
+
+    // A changed assessed subject must not retain an excerpt admitted by the older approval.
+    const revised = { ...dossier, name: "Cedar Workshop" };
+    await confirmPreflightDossier(run, { dossier: revised, resolutions: createIntakeResolutionDraft(revised, run.initialSolutionProfile),
+      approval: { confirmed: true, actorRef: "TEST_USER" }, priorRevisionRef: run.approvedIntake.snapshotHash });
+    assert.ok(run.packets.flatMap(({ sourceUnits }) => sourceUnits).every((unit) => !isSubjectBoundIntakeExcerpt(unit)));
+    assert.ok(excerpts.every(({ sourceId }) => run.registeredSources.find(({ id }) => id === sourceId).evidenceRole === "CONTEXT_ONLY"));
+    assert.throws(() => validateProviderEvidence(run, packets, batch.routes[0].provider), /not authorized|unapproved source unit/);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("A1 keeps declarations that require truncation or redaction local", async () => {
+  const path = "apps/juniper/README.md";
+  const manifest = { ...fixtureSource(fixture.manifest), path: "apps/juniper/package.json" };
+  for (const localPurpose of ["Analyze ".repeat(145).trim(), "Read public data at https://example.net/resources."]) {
+    const sources = [{ path, mimeType: "text/markdown", content: `# Juniper Portfolio\n\nIntended purpose: ${localPurpose}` }, manifest];
+    const run = await createPreflight({ sources });
+    assert.equal(candidate(run, "intendedPurpose").sanitizedCandidate, localPurpose);
+    const dossier = { ...structuredClone(SAMPLE_REQUEST.dossier), name: "Juniper Portfolio", intendedPurpose: purpose };
+    await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } });
+    const source = run.registeredSources.find((item) => item.path === path);
+    assert.equal(source.evidenceRole, "CONTEXT_ONLY");
+    assert.equal(run.sourceIngestion.items.find((item) => item.path === path).limitedEvidenceRole, "CONTEXT_ONLY");
+    assert.ok(run.packets.flatMap(({ sourceUnits }) => sourceUnits).filter(({ sourceId }) => sourceId === source.id).every(deniesProviderClaims));
+    assert.ok(!JSON.stringify(run.packets).includes(localPurpose));
   }
 });
 
@@ -341,16 +433,15 @@ test("Step A: rooted vs nested qualification and full/reduced × fixed/adaptive 
   assert.equal(purposeDecision(full.run).value, purposeDecision(reduced.run).value);
   assert.deepEqual(full.run.approvedIntake.effectiveDossier, reduced.run.approvedIntake.effectiveDossier);
   assert.notEqual(full.run.approvedIntake.snapshotHash, reduced.run.approvedIntake.snapshotHash);
-  // The B4 binding fix removes one adaptive batch from each fixture.
+  // The reduced fixture now has a claim-eligible A1 declaration from its nested README.
   const baselineCalls = { full: { fixed: [4, 4, 4, 4, 0, 4], adaptive: [3, 4, 3, 5, 0, 3] },
-    reduced: { fixed: [0, 4, 0, 4, 0, 4], adaptive: [0, 3, 0, 2, 0, 1] } };
+    reduced: { fixed: [4, 4, 0, 4, 0, 4], adaptive: [1, 3, 0, 2, 0, 1] } };
   for (const [scope, { run }, labels] of [["full", full, fullLabels], ["reduced", reduced, smallerLabels]]) {
     for (const mode of ["fixed", "adaptive"]) {
       const { calls, material, unrelated } = await measure(t, { run, ...labels, knowledge, mode, scope });
       assert.deepEqual(calls, baselineCalls[scope][mode]);
       for (const { label, status } of material) {
-        const expected = scope === "reduced" && reducedLabels.has(label) ? "EXCLUDED_BY_SCOPE"
-          : ["readme", "brief"].includes(label) ? "NO_ELIGIBLE_PACKET" : "CO_SELECTED";
+        const expected = scope === "reduced" && reducedLabels.has(label) ? "EXCLUDED_BY_SCOPE" : "CO_SELECTED";
         assert.equal(status, expected, `${scope} ${mode}: ${label}`);
       }
       assert.equal(unrelated[0].status, mode === "fixed" ? "CO_SELECTED" : "NOT_CO_SELECTED");
@@ -391,13 +482,7 @@ test("Step D1: audit pre-batch bindings against the full-scope evidence oracle",
   const material = materialPairs.map(observe);
   // The executed retention record does not describe model selection (C1).
   const unrelated = [...unrelatedPairs, ["executed", "CTRL-C1"]].map(observe);
-  for (const { label, signals, reason, coSelected } of material) {
-    if (["readme", "brief"].includes(label)) {
-      assert.equal(reason, "NO_ELIGIBLE_PACKET", label);
-    } else {
-      assert.ok(signals.includes("CRITERION_TARGETED") && coSelected, label);
-    }
-  }
+  for (const { label, signals, coSelected } of material) assert.ok(signals.includes("CRITERION_TARGETED") && coSelected, label);
   // Retention alone does not bind to B4. The unrelated C1 hint is still domain-only.
   assert.deepEqual(unrelated.map(({ signals, coSelected }) => [signals, coSelected]), [
     [[], false], [[], false], [["DOMAIN_ONLY"], true]
@@ -427,8 +512,7 @@ test("Step D2: targeted batches preserve the labeled full-scope pairs, with broa
   // These expected source/criterion pairs are independent of the routing audit.
   for (const pair of materialPairs) {
     const before = selected(baseline, pair);
-    if (["readme", "brief"].includes(pair[0])) assert.deepEqual(before, [], pair.join("/"));
-    else assert.ok(before.length, pair.join("/"));
+    assert.ok(before.length, pair.join("/"));
     assert.deepEqual(selected(trial, pair), before, pair.join("/"));
   }
   assert.ok(selected(baseline, ["executed", "CTRL-C1"]).length);

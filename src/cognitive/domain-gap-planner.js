@@ -7,6 +7,7 @@ import {
   createDomainGovernanceExcerptUnits,
   DOMAIN_EVIDENCE_ROUTING_REGISTRY,
   DOMAIN_GAP_ANALYSIS_VERSION,
+  isSubjectBoundIntakeExcerpt,
   validateDomainGapAnalysis,
   validateDomainStagePacketManifest
 } from "../intake/domain-stage-packets.js";
@@ -240,14 +241,16 @@ export function executeDomainGapReread(run, input, options = {}) {
   const domainSearchOverrides = Object.fromEntries(
     plan.suggestions.map((suggestion) => [suggestion.domain, { searchThemes: suggestion.searchThemes, synonymTerms: suggestion.synonymTerms }])
   );
-  const refreshedExcerpts = createDomainGovernanceExcerptUnits(run.localSourceUnits, run.registeredSources, { domainSearchOverrides });
-  const retainedUnits = run.packets
-    .flatMap((packet) => packet.sourceUnits)
-    .filter((unit) => unit.evidenceKind !== "DOMAIN_GOVERNANCE_EXCERPT");
+  const sourceUnits = run.packets.flatMap((packet) => packet.sourceUnits);
+  const intakeExcerpts = sourceUnits.filter(isSubjectBoundIntakeExcerpt);
+  const refreshedExcerpts = createDomainGovernanceExcerptUnits(run.localSourceUnits, run.registeredSources, {
+    domainSearchOverrides, reservedExcerptCount: intakeExcerpts.length
+  });
+  const retainedUnits = sourceUnits.filter((unit) => unit.evidenceKind !== "DOMAIN_GOVERNANCE_EXCERPT");
   const dossierUnits = retainedUnits.filter((unit) => unit.path === "intended-use-dossier.json");
   const nonDossierUnits = retainedUnits.filter((unit) => unit.path !== "intended-use-dossier.json");
 
-  const packets = packetize([...nonDossierUnits, ...refreshedExcerpts, ...dossierUnits], options.maxPacketChars);
+  const packets = packetize([...nonDossierUnits, ...refreshedExcerpts, ...intakeExcerpts, ...dossierUnits], options.maxPacketChars);
   const executionPacketManifest = createExecutionPacketManifest({ ...run, packets });
   const afterStagePackets = buildDomainStagePackets({
     packets,

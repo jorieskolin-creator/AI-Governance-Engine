@@ -11,10 +11,10 @@ import { createAcquiredFactPackage } from "../intake/acquired-facts.js";
 import { createAcquisitionDiagnostics } from "../intake/acquisition-diagnostics.js";
 import { createIntakeCandidatePackage, validateIntakeCandidatePackage } from "../intake/candidate-contract.js";
 import { createIntakeGapAnalysis } from "../intake/gap-analysis.js";
-import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits } from "../intake/domain-stage-packets.js";
+import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits, createSubjectBoundIntakeExcerpts, isSubjectBoundIntakeExcerpt } from "../intake/domain-stage-packets.js";
 import { approvedDocumentation, discoverDeclaredTopics, splitDocumentationInput } from "../intake/documentation-input.js";
 import { preferredDocumentationDraft } from "../../public/documentation-handoff.js";
-import { permitsLocalDeclaration, permitsLocalIntake, qualifyLocalIntakeBriefs } from "../intake/evidence-qualification.js";
+import { EVIDENCE_ROLES, permitsLocalDeclaration, permitsLocalIntake, qualificationForRole, qualifyLocalIntakeBriefs } from "../intake/evidence-qualification.js";
 import { evidencePacketHash, qualificationHash, validatePacketEvidence } from "./evidence-egress.js";
 
 const DEFAULT_PACKET_CHARS = 18_000;
@@ -304,8 +304,16 @@ export async function confirmPreflightDossier(run, input, options = {}) {
     content: JSON.stringify(effectiveDossier), metadata: { kind: "DECLARATION" }
   }], { approvedIntake: true });
   const domainExcerptUnits = createDomainGovernanceExcerptUnits(sourceUnits, run.registeredSources);
-  const registeredSources = [...run.registeredSources.filter((item) => item.path !== "intended-use-dossier.json"), ...dossierSource.registeredSources];
-  const packets = packetize([...transmissionUnits, ...domainExcerptUnits, ...dossierSource.sourceUnits], options.maxPacketChars);
+  const intakeExcerpts = createSubjectBoundIntakeExcerpts(sourceUnits, run.registeredSources, effectiveDossier.name, domainExcerptUnits.length);
+  const excerptsBySource = new Map(intakeExcerpts.map((unit) => [unit.sourceId, unit.id]));
+  const previousExcerptSourceIds = new Set(allTransmissionUnits.filter(isSubjectBoundIntakeExcerpt).map(({ sourceId }) => sourceId));
+  const registeredSources = run.registeredSources.filter((item) => item.path !== "intended-use-dossier.json").map((source) => {
+    // Qualify the assessment descriptor for its one derivative. Keep the acquisition inventory and local unit unchanged.
+    if (excerptsBySource.has(source.id)) return { ...source, ...qualificationForRole(EVIDENCE_ROLES.SOLUTION_DECLARATION), derivedUnitIds: [excerptsBySource.get(source.id)] };
+    if (previousExcerptSourceIds.has(source.id)) return { ...source, ...qualificationForRole(EVIDENCE_ROLES.CONTEXT_ONLY), derivedUnitIds: [] };
+    return source;
+  }).concat(dossierSource.registeredSources);
+  const packets = packetize([...transmissionUnits.filter(({ sourceId }) => !excerptsBySource.has(sourceId)), ...domainExcerptUnits, ...intakeExcerpts, ...dossierSource.sourceUnits], options.maxPacketChars);
   const executionPacketManifest = createExecutionPacketManifest({ ...run, approvedIntake, registeredSources, packets });
   run.solutionProfile = solutionProfile;
   run.dossier = structuredClone(effectiveDossier);

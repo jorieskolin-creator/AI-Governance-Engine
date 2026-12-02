@@ -259,8 +259,12 @@ export function qualifyLocalIntakeBriefs(localUnits) {
   const rootReadmes = [...byPath].filter(([path, units]) => isRootReadme(path) && units[0].evidenceRole === R.SOLUTION_DECLARATION);
   const rootReadmeUnits = rootReadmes[0]?.[1];
   const rootBrief = rootReadmes.length === 1 && singleCleanUnit(rootReadmeUnits) ? briefDeclaration(rootReadmeUnits[0]) : null;
-  const rootAmbiguous = rootReadmes.length > 1 || Boolean(project && rootReadmes.length
-    && (project.directory || rootBrief && subjectKey(rootBrief.name) !== subjectKey(project.name)));
+  let rootReadmeIssue = null;
+  if (rootReadmes.length > 1) rootReadmeIssue = "MULTIPLE_ROOT_READMES";
+  else if (project && rootReadmes.length) {
+    if (project.directory) rootReadmeIssue = "ROOT_README_AND_NESTED_PROJECT";
+    else if (rootBrief && !intakeBriefMatchesSubject(rootBrief, project.name)) rootReadmeIssue = "ROOT_SUBJECT_MISMATCH";
+  }
   const docs = [...byPath].filter(([path, [unit]]) => unit.format === "DOCX" || unit.format === "TEXT" && path.includes("/") && rootReadme.test(path.split("/").at(-1)));
   const candidates = docs.map(([path, units]) => {
     const unit = units[0];
@@ -271,12 +275,19 @@ export function qualifyLocalIntakeBriefs(localUnits) {
   const docxSubjects = new Set(candidates.filter(({ word }) => word).map(({ declaration }) => declaration && subjectKey(declaration.name)).filter(Boolean));
   for (const { path, units, declaration, word } of candidates) {
     // Do not choose between possible roots or between distinct standalone subjects.
-    const matchesProject = project && !rootAmbiguous && declaration && subjectKey(project.name) === subjectKey(declaration.name);
+    const matchesProject = project && !rootReadmeIssue && intakeBriefMatchesSubject(declaration, project.name);
     const matchesRootBrief = !manifests.length && declaration && rootBrief && subjectKey(rootBrief.name) === subjectKey(declaration.name);
     const standalone = !manifests.length && !rootReadmes.length && docxSubjects.size === 1;
     const admitted = declaration && (word ? matchesProject || matchesRootBrief || standalone : matchesProject && directory(path) === project.directory);
     for (const unit of units) unit.localIntakeBrief = admitted ? declaration : null;
   }
+  if (manifests.length > 1) {
+    const rootCount = new Set(manifests.map(([path]) => directory(path))).size;
+    return { reasonCode: rootCount > 1 ? "MULTIPLE_PROJECT_ROOTS" : "MULTIPLE_PROJECT_MANIFESTS" };
+  }
+  if (rootReadmeIssue) return { reasonCode: rootReadmeIssue };
+  if (!manifests.length && !rootReadmes.length && docxSubjects.size > 1) return { reasonCode: "MULTIPLE_STANDALONE_SUBJECTS" };
+  return null;
 }
 
 export function hasValidEvidenceQualification(unit) {

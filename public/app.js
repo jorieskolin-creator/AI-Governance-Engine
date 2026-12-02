@@ -4,7 +4,7 @@ import {
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
-import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProposalPreview } from "/intake-controls.js";
+import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
@@ -1014,6 +1014,7 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
   const ingestion = latestDiscoveryContext?.sourceIngestion;
   const root = $("discovery-results"); root.replaceChildren();
   renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics: acquisitionDiagnostics, screeningCount: dlpFindings.length });
+  renderProjectRootReview(root, el, latestDiscoveryContext?.projectRootReview);
   renderSourceIngestionExceptions(root, ingestion, acquisitionDiagnostics);
   const credentialShapes = dlpFindings.filter((item) => ["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY"].includes(item.type)).length;
   const ambiguousAssignments = dlpFindings.filter((item) => item.type === "ASSIGNED_SECRET").length;
@@ -1134,6 +1135,7 @@ async function discoverCaseInformation() {
       intakeCandidates: preflight.intakeCandidates,
       acquiredFacts: preflight.acquiredFacts,
       sourceIngestion: preflight.sourceIngestion,
+      projectRootReview: preflight.projectRootReview,
       sourceManifest: preflight.sourceManifest,
       acquisitionDiagnostics: preflight.acquisitionDiagnostics,
       intakeGapAnalysis: preflight.intakeGapAnalysis,
@@ -1199,6 +1201,7 @@ async function refreshDiscoveryContext(runId) {
     intakeCandidates: view.intakeCandidates,
     acquiredFacts: view.acquiredFacts,
     sourceManifest: view.sourceManifest,
+    projectRootReview: view.projectRootReview,
     acquisitionDiagnostics: view.acquisitionDiagnostics,
     intakeGapAnalysis: view.intakeGapAnalysis,
     retrievalPlan: view.retrievalPlan,

@@ -349,7 +349,7 @@ test("Landing-style whole-run stress case cannot fit default time limits even wi
   t.diagnostic(`Domain alone in the timeout/repair/fallback stress case: ${plan.contingency.stages.DOMAIN_ASSESSMENT.elapsedMs / 1000}s vs 900s whole-run cap`);
 });
 
-test("Landing-style whole-run replay reconciles planned batches with independent review and publication", async (t) => {
+async function replayLandingWholeRun(t, { reviewed = false } = {}) {
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline test cannot fetch"); });
   const { run, ...fixture } = await landingFixture();
   const options = { ...fixture, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
@@ -362,21 +362,48 @@ test("Landing-style whole-run replay reconciles planned batches with independent
   const sourceUnitIds = units.map(({ id }) => id);
   const evidenceQuotes = units.map(({ id, content }) => ({ sourceUnitId: id, quote: content }));
   let time = 0;
-  const hold = Object.fromEntries(["VERIFICATION", "ADJUDICATION"].map((stage) =>
+  const baselineHold = Object.fromEntries(["VERIFICATION", "ADJUDICATION"].map((stage) =>
     [stage, { calls: planned.length, tokens: 16_000 * planned.length }]));
-  const budget = new ModelBudget({ now: () => time, maxAdditionalAttempts: 4, protectedHeadroomByStage: hold });
+  let review;
+  let scenario;
+  let budget;
+  if (reviewed) {
+    t.mock.method(performance, "now", () => time);
+    const defaults = new ModelBudget().view();
+    const reviewOptions = { ...options, budget: defaults, maxExtraAttempts: 8 };
+    const defaultPreview = buildBudgetReview(run, { ...reviewOptions, limits: budgetReviewLimits(defaults) });
+    assert.deepEqual(defaultPreview.scenarios.map(({ status }) => status), ["BLOCKED", "BLOCKED", "BLOCKED"]);
+    assert.throws(() => approvedBudgetScenario(defaultPreview, defaultPreview.previewHash, "HALF"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+    const ceilings = budgetReviewLimits(defaults, {
+      run: { elapsedMs: 1_350_000 },
+      stages: { DOMAIN_ASSESSMENT: { elapsedMs: 800_000, tokens: 740_000 }, VERIFICATION: { elapsedMs: 1_000_000 },
+        ADJUDICATION: { elapsedMs: 410_000, tokens: 270_000 }, FACT_CHECK: { calls: 5, tokens: 220_000 } }
+    });
+    review = buildBudgetReview(run, { ...reviewOptions, limits: ceilings });
+    scenario = approvedBudgetScenario(review, review.previewHash, "HALF");
+    assert.equal(scenario.status, "HIGHER_BUDGET_REQUIRED");
+    assert.equal(review.scenarios.find(({ id }) => id === "MAXIMUM").status, "BLOCKED");
+    budget = modelBudgetForReview(review, scenario);
+    run.approvedBudget = { previewHash: review.previewHash, workPlanHash: review.workPlanHash, scenarioId: scenario.id,
+      extraAttempts: scenario.extraAttempts, limits: scenario.offeredLimits };
+  } else {
+    budget = new ModelBudget({ now: () => time, maxAdditionalAttempts: 4, protectedHeadroomByStage: baselineHold });
+  }
+  const hold = budget.remainingProtectedHeadroom();
   const limits = budget.view();
   const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget: limits });
   const accepted = domainPlan.batches.filter(({ status }) => status === "PLANNED");
   assert.deepEqual(planned, accepted);
   assert.equal(domainPlan.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
+  if (review) assert.equal(domainExecutionWorkHash(domainPlan), review.workPlanHash);
   releaseLocalEvidenceForCognitiveExecution(run);
   const sent = []; const measuredOperations = {};
+  const attempts = [];
   let peakDomainInFlight = 0;
   let afterExtraction;
   let afterReview;
   let reviewWindowMs;
-  const result = await executeCognitiveRun(run, { ...options, budget, onCheckpoint: ({ step, status }) => {
+  const result = await executeCognitiveRun(run, { ...options, budget, expectedWorkPlanHash: review?.workPlanHash, onCheckpoint: ({ step, status }) => {
     if (step === "EVIDENCE_VERIFICATION" && status === "RUNNING") {
       afterExtraction = budget.remainingProtectedHeadroom();
       reviewWindowMs = limits.maxMs - budget.view().elapsedMs;
@@ -385,6 +412,9 @@ test("Landing-style whole-run replay reconciles planned batches with independent
   }, transport: (request) => {
     const { profile, prompt, schemaName, schema, routeAttempt, retry } = request;
     const { stage } = run.transmissionManifest.at(-1);
+    const snapshot = budget.view();
+    attempts.push({ role: profile.role, schemaName, startMs: time, finishMs: time + 1000, inFlightTokens: snapshot.inFlightTokens,
+      stageInFlightTokens: snapshot.inFlightTokensByStage[profile.role] });
     time += 1000;
     let value;
     if (/^domain_[a-f]_claims$/.test(schemaName)) {
@@ -395,7 +425,6 @@ test("Landing-style whole-run replay reconciles planned batches with independent
       const route = batch.routes[routeAttempt];
       assert.equal(profile.id, route.profileId);
       assert.equal(sha256(JSON.stringify(serializeProviderRequest(profile, prompt, schemaName, schema).body)), (retry ? route.repair : route.normal).bodyHash);
-      const snapshot = budget.view();
       const reserved = snapshot.inFlightTokensByStage.DOMAIN_ASSESSMENT;
       peakDomainInFlight = Math.max(peakDomainInFlight, reserved);
       assert.ok(snapshot.tokens + snapshot.inFlightTokens + hold.VERIFICATION.tokens + hold.ADJUDICATION.tokens <= limits.maxTokens);
@@ -451,7 +480,7 @@ test("Landing-style whole-run replay reconciles planned batches with independent
   assert.ok(cognitive.lockedFindings[0].evidenceLinks.every(({ locallyVerified }) => locallyVerified));
   assert.ok(cognitive.narrative.items.some(({ supportStatus }) => supportStatus === "FACT_CHECKED"));
   assert.equal(cognitive.budget.calls, accepted.length + 10);
-  assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 4);
+  assert.equal(cognitive.budget.executionAllowances.additionalAttempts, reviewed ? 2 : 4);
   assert.equal(cognitive.budget.unknownUsageAttempts, 1);
   assert.equal(cognitive.budget.reportedTokens, (cognitive.budget.calls - 1) * 100);
   assert.equal(cognitive.budget.tokens, cognitive.budget.reportedTokens + cognitive.budget.estimatedTokensCharged);
@@ -461,6 +490,42 @@ test("Landing-style whole-run replay reconciles planned batches with independent
   assert.ok(reviewWindowMs >= reviewTraces.reduce((total, { parameters }) => total + parameters.timeoutMs, 0));
   assert.deepEqual(Object.values(measuredOperations).map(({ elapsedMs: _elapsedMs, ...size }) => size), cognitive.modelExecutionTrace
     .filter(({ schemaName }) => !/^domain_[a-f]_claims$/.test(schemaName)).map(({ requestSize }) => requestSize));
+  assert.equal(noFetch.mock.callCount(), 0);
+
+  if (review) {
+    assert.deepEqual(cognitive.budget.reviewed, run.approvedBudget);
+    assert.equal(cognitive.budget.maxMs, scenario.offeredLimits.run.elapsedMs);
+    assert.equal(cognitive.budget.executionAllowances.maxAdditionalAttempts, scenario.extraAttempts);
+    const summarize = (observed, inFlightKey) => {
+      const schemas = new Set(observed.map(({ schemaName }) => schemaName));
+      const traces = cognitive.modelExecutionTrace.filter(({ schemaName }) => schemas.has(schemaName));
+      assert.equal(traces.length, observed.length);
+      return {
+        calls: traces.length,
+        tokens: traces.reduce((sum, { requestSize }) => sum + requestSize.estimatedInputTokens + requestSize.reservedOutputTokens, 0),
+        elapsedMs: observed.at(-1).finishMs - observed[0].startMs,
+        peakInFlightTokens: Math.max(...observed.map((attempt) => attempt[inFlightKey])),
+        missingTotalUsage: traces.filter(({ usage }) => usage?.totalTokens == null).length
+      };
+    };
+    const observed = summarize(attempts, "inFlightTokens");
+    const byStage = Object.fromEntries(Object.keys(scenario.required.stages).map((role) =>
+      [role, summarize(attempts.filter((attempt) => attempt.role === role), "stageInFlightTokens")]));
+    assert.equal(observed.calls, cognitive.budget.calls);
+    assert.equal(observed.elapsedMs, cognitive.budget.elapsedMs);
+    assert.equal(observed.missingTotalUsage, cognitive.budget.unknownUsageAttempts);
+    for (const [role, actual] of Object.entries(byStage)) assert.equal(actual.calls, cognitive.budget.callsByStage[role]);
+    for (const [scope, actual, forecast] of [["RUN", observed, scenario.required.run],
+      ...Object.entries(byStage).map(([role, actual]) => [role, actual, scenario.required.stages[role]])]) {
+      for (const metric of ["calls", "tokens", "elapsedMs"]) {
+        assert.ok(actual[metric] <= forecast[metric], `${scope} ${metric}: used ${actual[metric]}, forecast ${forecast[metric]}`);
+      }
+    }
+    t.diagnostic(JSON.stringify({ fixture: "Landing", scenario: scenario.id, forecast: scenario.required,
+      defaultShortfalls: scenario.defaultShortfalls, observed, byStage, reportedTokens: cognitive.budget.reportedTokens,
+      estimatedTokensCharged: cognitive.budget.estimatedTokensCharged, reviewWindowMs, additionalAttempts: cognitive.budget.executionAllowances.additionalAttempts }));
+    return;
+  }
 
   // Use observed non-domain request sizes as samples. Other eligible attempts and response shapes remain unknown.
   const stages = { solutionUnderstanding: "SOLUTION_UNDERSTANDING", solutionFactVerification: "SOLUTION_FACT_VERIFICATION",
@@ -485,13 +550,15 @@ test("Landing-style whole-run replay reconciles planned batches with independent
   const { configuredAttemptTimeoutMs, domainConcurrency } = domainPlan.feasibility;
   const extractionStressMs = domainScheduleMs(accepted, domainConcurrency, ({ routes }) => routes.length * 2 * configuredAttemptTimeoutMs);
   assert.ok(extractionStressMs > limits.maxMs);
-  assert.equal(noFetch.mock.callCount(), 0);
   t.diagnostic(JSON.stringify({ fixture: "Landing", domainPlan: domainPlan.feasibility, boundedReplay: {
     calls: cognitive.budget.calls, callsByStage: cognitive.budget.callsByStage, reportedTokens: cognitive.budget.reportedTokens,
     estimatedTokensCharged: cognitive.budget.estimatedTokensCharged, peakDomainInFlight, elapsedMs: cognitive.budget.elapsedMs, hold,
     measuredOperations, reviewWindowMs
   }, extractionStressMs, estimate }));
-});
+}
+
+test("Landing-style whole-run replay reconciles planned batches with independent review and publication", (t) => replayLandingWholeRun(t));
+test("Landing-style reviewed budget replays independent review and publication with a bounded repair and fallback", (t) => replayLandingWholeRun(t, { reviewed: true }));
 
 test("whole-run accounting includes cross-provider verification, rescan, adjudication and publication challenge", async () => {
   const { run, ...options } = await landingFixture();

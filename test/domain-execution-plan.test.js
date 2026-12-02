@@ -3,14 +3,14 @@ import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { sha256 } from "../src/core/hash.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainScheduleMs, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { checkCognitiveAdmission, executeCognitiveRun, measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
 import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
 import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
-import { ModelBudget } from "../src/cognitive/provider-client.js";
+import { ModelBudget, renderProviderAttempt } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
@@ -345,6 +345,150 @@ test("Landing-style whole-run stress case cannot fit default time limits even wi
   assert.equal(plan.independentReviewHeadroom.requiredByStage, null);
   assert.ok(plan.independentReviewHeadroom.missing.includes("claimVerification:COUNT"));
   t.diagnostic(`Domain alone in the timeout/repair/fallback stress case: ${plan.contingency.stages.DOMAIN_ASSESSMENT.elapsedMs / 1000}s vs 900s whole-run cap`);
+});
+
+test("Landing-style whole-run replay reconciles planned batches with independent review and publication", async (t) => {
+  const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline test cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const options = { ...fixture, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
+  const planned = buildOfflineDomainExecutionPlan(run, options).batches.filter(({ status }) => status === "PLANNED");
+  const target = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  const retryBatch = planned.find(({ id }) => id !== target.id);
+  const byPath = sourceUnitsByPath(run);
+  const units = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) =>
+    byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE"));
+  const sourceUnitIds = units.map(({ id }) => id);
+  const evidenceQuotes = units.map(({ id, content }) => ({ sourceUnitId: id, quote: content }));
+  let time = 0;
+  const hold = Object.fromEntries(["VERIFICATION", "ADJUDICATION"].map((stage) =>
+    [stage, { calls: planned.length, tokens: 16_000 * planned.length }]));
+  const budget = new ModelBudget({ now: () => time, maxAdditionalAttempts: 4, protectedHeadroomByStage: hold });
+  const limits = budget.view();
+  const domainPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget: limits });
+  const accepted = domainPlan.batches.filter(({ status }) => status === "PLANNED");
+  assert.deepEqual(planned, accepted);
+  assert.equal(domainPlan.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const sent = []; const measuredOperations = {};
+  let peakDomainInFlight = 0;
+  let afterExtraction;
+  let afterReview;
+  let reviewWindowMs;
+  const result = await executeCognitiveRun(run, { ...options, budget, onCheckpoint: ({ step, status }) => {
+    if (step === "EVIDENCE_VERIFICATION" && status === "RUNNING") {
+      afterExtraction = budget.remainingProtectedHeadroom();
+      reviewWindowMs = limits.maxMs - budget.view().elapsedMs;
+    }
+    if (step === "EVIDENCE_VERIFICATION" && status === "COMPLETED") afterReview = budget.remainingProtectedHeadroom();
+  }, transport: (request) => {
+    const { profile, prompt, schemaName, schema, routeAttempt, retry } = request;
+    const { stage } = run.transmissionManifest.at(-1);
+    time += 1000;
+    let value;
+    if (/^domain_[a-f]_claims$/.test(schemaName)) {
+      const workItemIds = jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId);
+      const batch = accepted.find((item) => item.workItemIds[0] === workItemIds[0]);
+      assert.deepEqual(workItemIds, batch.workItemIds);
+      assert.deepEqual([...prompt.matchAll(/^SOURCE_UNIT (\S+)/gm)].map(([, id]) => id).sort(), batch.sourceUnitIds);
+      const route = batch.routes[routeAttempt];
+      assert.equal(profile.id, route.profileId);
+      assert.equal(sha256(JSON.stringify(serializeProviderRequest(profile, prompt, schemaName, schema).body)), (retry ? route.repair : route.normal).bodyHash);
+      const snapshot = budget.view();
+      const reserved = snapshot.inFlightTokensByStage.DOMAIN_ASSESSMENT;
+      peakDomainInFlight = Math.max(peakDomainInFlight, reserved);
+      assert.ok(snapshot.tokens + snapshot.inFlightTokens + hold.VERIFICATION.tokens + hold.ADJUDICATION.tokens <= limits.maxTokens);
+      assert.deepEqual(budget.remainingProtectedHeadroom(), hold);
+      sent.push({ batchId: batch.id, routeAttempt, retry });
+      if (batch.id === retryBatch.id && !routeAttempt) {
+        if (!retry) return { value: {}, responseModel: profile.model, usage: { inputTokens: 25 } };
+        throw Object.assign(new Error("Synthetic extraction failure"), { statusCode: 503, usage: { totalTokens: 100 } });
+      }
+      value = { claims: batch.id !== target.id ? [] : [{ claimType: "CONTROL_SUPPORT", controlIds: ["CTRL-B2"],
+        statement: "The submitted implementation records retention cleanup and a distinct transcript store.", sourceUnitIds, evidenceQuotes,
+        assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [], domains: ["B"],
+        severity: "HIGH", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static evidence only."] }] };
+    } else {
+      const size = renderProviderAttempt({ ...request, preserveEvidence: true }).size;
+      measuredOperations[stage] = { ...size, elapsedMs: 1000 };
+      if (schemaName === "solution_model") value = { facts: [{ factClass: "OBSERVED", category: "architecture",
+        statement: "A session cleanup function is present in the submitted implementation.", sourceUnitIds: [units[1].id], evidenceQuotes: [evidenceQuotes[1]] }], contradictions: [], unknowns: [] };
+      else if (schemaName === "solution_fact_verification") value = { factResults: jsonSection(prompt, "SOLUTION_FACT_CANDIDATES", "SOURCE_PACKET").map((fact) => ({
+        factId: fact.id, status: "SUPPORTED", rationale: "The quoted implementation summary identifies the cleanup function.", checkedSourceUnitIds: fact.sourceUnitIds, conflictingSourceUnitIds: []
+      })) };
+      else if (schemaName === "targeted_rescan") value = { claims: [] };
+      else if (schemaName === "claim_verification" || schemaName === "claim_adjudication") {
+        value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", schemaName === "claim_adjudication" ? "VERIFICATIONS" : "SOURCE_PACKET"));
+        if (schemaName === "claim_verification") value = { ...value, status: "PARTIAL", rationale: "Independent adjudication is needed for the limited implementation statement." };
+      } else if (schemaName === "readiness_synthesis") {
+        const [finding] = jsonSection(prompt + "\n", "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA").lockedFindings;
+        value = { items: [{ id: "fixture-publication", section: "DOMAIN_NARRATIVE", domain: "B", authority: null,
+          text: "The supplied implementation records a session cleanup function.", findingIds: [finding.id], controlIds: ["CTRL-B2"],
+          gateIds: [], evidenceIds: [], actionIds: [] }] };
+      } else if (schemaName === "narrative_fact_check") value = { supported: true,
+        itemResults: jsonSection(prompt, "SYNTHESIS", "LOCKED_FINDINGS").items.filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC").map(({ id }) => ({
+          itemId: id, status: "SUPPORTED", rationale: "The statement stays within the cited implementation evidence.", correctedText: "",
+          issueType: null, affectedFindingIds: [], affectedActionIds: []
+        })) };
+      else assert.fail(`Unexpected fixture request: ${schemaName}`);
+    }
+    return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+  } });
+  assert.deepEqual(sent.filter(({ routeAttempt, retry }) => !routeAttempt && !retry).map(({ batchId }) => batchId).sort(), accepted.map(({ id }) => id).sort());
+  assert.deepEqual(sent.filter(({ batchId }) => batchId === retryBatch.id).map(({ routeAttempt, retry }) => [routeAttempt, retry]), [[0, 0], [0, 1], [1, 0]]);
+  assert.deepEqual(afterExtraction, hold);
+  assert.equal(afterReview.VERIFICATION.calls, hold.VERIFICATION.calls - 1);
+  assert.equal(afterReview.ADJUDICATION.calls, hold.ADJUDICATION.calls - 1);
+  const { cognitive } = result;
+  assert.equal(cognitive.solutionModel.verifiedFacts.filter(({ status }) => status === "VERIFIED").length, 1);
+  const [claim] = cognitive.claimLedger;
+  assert.equal(cognitive.claimLedger.length, 1);
+  const primary = cognitive.verificationRecords.find(({ attempt }) => attempt === "PRIMARY");
+  const adjudication = cognitive.verificationRecords.find(({ attempt }) => attempt === "ADJUDICATION");
+  assert.equal(new Set([claim.extractor.provider, primary.verifierProvider, adjudication.verifierProvider]).size, 3);
+  assert.deepEqual(cognitive.lockedFindings[0].sourceUnitIds, sourceUnitIds);
+  assert.ok(cognitive.lockedFindings[0].evidenceLinks.every(({ locallyVerified }) => locallyVerified));
+  assert.ok(cognitive.narrative.items.some(({ supportStatus }) => supportStatus === "FACT_CHECKED"));
+  assert.equal(cognitive.budget.calls, accepted.length + 10);
+  assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 4);
+  assert.equal(cognitive.budget.unknownUsageAttempts, 1);
+  assert.equal(cognitive.budget.reportedTokens, (cognitive.budget.calls - 1) * 100);
+  assert.equal(cognitive.budget.tokens, cognitive.budget.reportedTokens + cognitive.budget.estimatedTokensCharged);
+  assert.equal(cognitive.budget.inFlightTokens, 0);
+  assert.ok(peakDomainInFlight > Math.max(...accepted.map(({ routes }) => routes[0].normal.estimatedInputTokens + routes[0].normal.reservedOutputTokens)));
+  const reviewTraces = cognitive.modelExecutionTrace.filter(({ schemaName }) => ["claim_verification", "claim_adjudication", "targeted_rescan"].includes(schemaName));
+  assert.ok(reviewWindowMs >= reviewTraces.reduce((total, { parameters }) => total + parameters.timeoutMs, 0));
+  assert.deepEqual(Object.values(measuredOperations).map(({ elapsedMs: _elapsedMs, ...size }) => size), cognitive.modelExecutionTrace
+    .filter(({ schemaName }) => !/^domain_[a-f]_claims$/.test(schemaName)).map(({ requestSize }) => requestSize));
+
+  // Use observed non-domain request sizes as samples. Other eligible attempts and response shapes remain unknown.
+  const stages = { solutionUnderstanding: "SOLUTION_UNDERSTANDING", solutionFactVerification: "SOLUTION_FACT_VERIFICATION",
+    targetedRescan: "TARGETED_RESCAN", claimVerificationRecheck: "EVIDENCE_VERIFICATION_RECHECK", claimAdjudication: "ADJUDICATION",
+    synthesis: "CONTROLLED_SYNTHESIS", factCheck: "FINAL_FACT_CHECK" };
+  const estimates = Object.fromEntries(Object.entries(stages).map(([operation, stage]) => [operation, { primary: measuredOperations[stage] }]));
+  const estimate = buildOfflineWholeRunExecutionPlan(run, { ...options, budget: limits, workload: {
+    maxDomainClaimsPerBatch: options.maxDomainClaimsPerBatch, ambiguousRouting: false, solutionFactVerification: true, estimates,
+    claimVerificationSamples: { claims: [claim], primaryElapsedMs: 1000, contingencyAttemptElapsedMs: 120000 }
+  } });
+  assert.equal(estimate.domainPlanHash, domainPlan.manifestHash);
+  assert.equal(run.trace.find(({ stage, adaptivePlanHash }) => stage === "PACKET_ROUTING" && adaptivePlanHash).adaptivePlanHash, estimate.domainPlanHash);
+  assert.deepEqual(estimate.primary.missing, []);
+  assert.deepEqual(estimate.primary.beforeClaimReview.violations, []);
+  for (const [stage, capacity] of Object.entries(estimate.independentReviewHeadroom.requiredByStage)) {
+    assert.equal(capacity.calls, hold[stage].calls);
+    assert.ok(capacity.tokens <= hold[stage].tokens);
+  }
+  assert.equal(estimate.status, "DOES_NOT_FIT_MODELED_LIMITS");
+  assert.ok(estimate.contingency.violations.some(({ scope, metric }) => scope === "DOMAIN_ASSESSMENT" && metric === "tokens"));
+  assert.ok(estimate.contingency.missing.includes("factCheckClaimReanalysis:ATTEMPTS"));
+  const { configuredAttemptTimeoutMs, domainConcurrency } = domainPlan.feasibility;
+  const extractionStressMs = domainScheduleMs(accepted, domainConcurrency, ({ routes }) => routes.length * 2 * configuredAttemptTimeoutMs);
+  assert.ok(extractionStressMs > limits.maxMs);
+  assert.equal(noFetch.mock.callCount(), 0);
+  t.diagnostic(JSON.stringify({ fixture: "Landing", domainPlan: domainPlan.feasibility, boundedReplay: {
+    calls: cognitive.budget.calls, callsByStage: cognitive.budget.callsByStage, reportedTokens: cognitive.budget.reportedTokens,
+    estimatedTokensCharged: cognitive.budget.estimatedTokensCharged, peakDomainInFlight, elapsedMs: cognitive.budget.elapsedMs, hold,
+    measuredOperations, reviewWindowMs
+  }, extractionStressMs, estimate }));
 });
 
 test("whole-run accounting includes cross-provider verification, rescan, adjudication and publication challenge", async () => {

@@ -201,17 +201,21 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
   const options = { knowledge, policy, maxDomainClaimsPerBatch, domainConcurrency, adaptiveDomainBatching: true };
   const previewOptions = { ...options, budget: defaults, maxExtraAttempts: 8 };
   const defaultPreview = buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults) });
-  assert.deepEqual(defaultPreview.scenarios.map(({ status }) => status),
-    [reduced ? "FITS_DEFAULT" : "BLOCKED", "BLOCKED", "BLOCKED"]);
+  assert.deepEqual(defaultPreview.scenarios.map(({ status }) => status), ["BLOCKED", "BLOCKED", "BLOCKED"]);
+  if (reduced) assert.deepEqual(defaultPreview.scenarios[0].defaultShortfalls, [
+    { scope: "VERIFICATION", metric: "elapsedMs", required: 635_000, limit: 600_000 },
+    { scope: "ADJUDICATION", metric: "elapsedMs", required: 440_000, limit: 300_000 }
+  ]);
+  const reducedScopeCeilings = { stages: { VERIFICATION: { elapsedMs: 640_000 }, ADJUDICATION: { elapsedMs: 450_000 } } };
   const fullScopeCeilings = {
     run: { tokens: 2_010_000, elapsedMs: 1_800_000 },
-    stages: { DOMAIN_ASSESSMENT: { tokens: 1_025_000, elapsedMs: 1_000_000 },
-      VERIFICATION: { tokens: 540_000, elapsedMs: 1_300_000 }, ADJUDICATION: { tokens: 335_000, elapsedMs: 370_000 } }
+    stages: { DOMAIN_ASSESSMENT: { tokens: 1_025_000, elapsedMs: 1_600_000 },
+      VERIFICATION: { tokens: 540_000, elapsedMs: 1_650_000 }, ADJUDICATION: { tokens: 335_000, elapsedMs: 1_220_000 } }
   };
-  const preview = reduced ? defaultPreview : buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults, fullScopeCeilings) });
+  const preview = buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults, reduced ? reducedScopeCeilings : fullScopeCeilings) });
   const scenario = approvedBudgetScenario(preview, preview.previewHash, "NONE");
-  assert.equal(scenario.status, reduced ? "FITS_DEFAULT" : "HIGHER_BUDGET_REQUIRED");
-  if (reduced) assert.deepEqual(scenario.offeredLimits, defaultPreview.limits.defaults);
+  assert.equal(scenario.status, "HIGHER_BUDGET_REQUIRED");
+  if (reduced) assert.deepEqual(scenario.offeredLimits.run, defaultPreview.limits.defaults.run);
   assert.deepEqual(preview.scenarios.slice(1).map(({ status }) => status), ["BLOCKED", "BLOCKED"]);
   const budget = modelBudgetForReview(preview, scenario);
   run.approvedBudget = { previewHash: preview.previewHash, workPlanHash: preview.workPlanHash, scenarioId: scenario.id,

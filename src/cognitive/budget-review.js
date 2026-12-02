@@ -60,11 +60,21 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
   const phases = [];
   const extras = [];
   let elapsed = 0;
-  function phase(operation, stage, demand) {
-    if (!demand.calls) return;
-    invariant(metrics.every((key) => Number.isSafeInteger(demand[key]) && demand[key] >= 0), "Invalid reviewed workload size");
-    phases.push({ operation, stage, ...demand, startMs: elapsed });
-    elapsed += demand.elapsedMs;
+  function schedule(repeats, ...steps) {
+    if (!repeats) return;
+    const active = steps.filter(({ calls }) => calls !== 0);
+    const cycleMs = active.reduce((sum, step) => sum + step.elapsedMs, 0);
+    invariant(Number.isSafeInteger(elapsed + repeats * cycleMs), "Invalid reviewed schedule length");
+    let offsetMs = 0;
+    for (const { stage, calls, tokens, elapsedMs } of active) {
+      const demand = { calls: repeats * calls, tokens: repeats * tokens, elapsedMs: repeats * elapsedMs };
+      invariant(metrics.every((key) => Number.isSafeInteger(demand[key]) && demand[key] >= 0), "Invalid reviewed workload size");
+      // Repeated serial steps share a span from first start to last finish.
+      phases.push({ stage, ...demand, startMs: elapsed + offsetMs,
+        finishMs: elapsed + (repeats - 1) * cycleMs + offsetMs + elapsedMs });
+      offsetMs += elapsedMs;
+    }
+    elapsed += repeats * cycleMs;
   }
   function extra(stage, demand, count = 1) {
     // At most the approved allowance can be used, even if a large job has many eligible branches.
@@ -75,38 +85,41 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
     if (repair) extra(stage, { calls: 1, tokens: repair, elapsedMs });
     if (item.fallback) extra(stage, resource(item.fallback, elapsedMs));
   }
-  function estimated(operation, stage, count, inputTokens, elapsedMs, flexOnly = false) {
+  function estimated(stage, count, inputTokens, elapsedMs, flexOnly = false) {
     const output = Math.max(0, ...policy.profiles.filter(({ role }) => role === stage).map(({ maxOutputTokens }) => maxOutputTokens));
     const demand = { calls: 1, tokens: inputTokens + output, elapsedMs };
-    if (!flexOnly) phase(operation, stage, { calls: count, tokens: count * demand.tokens, elapsedMs: count * elapsedMs });
     // The dynamic request may include repair instructions and route-specific overhead.
     extra(stage, { ...demand, tokens: demand.tokens + 256 }, count * (flexOnly ? 3 : 2));
-    return { calls: count, tokens: count * demand.tokens };
+    return { stage, ...demand };
   }
 
-  phase("Opening understanding", "SOLUTION_UNDERSTANDING", resource(opening.primary, 45_000));
+  schedule(1, { stage: "SOLUTION_UNDERSTANDING", ...resource(opening.primary, 45_000) },
+    estimated("VERIFICATION", 1, Math.max(2_000, opening.primary.estimatedInputTokens), 30_000),
+    { stage: "DOMAIN_ASSESSMENT", calls: planned.length, tokens: plan.feasibility.primaryTokens, elapsedMs: plan.feasibility.targetDomainMs });
   rendered("SOLUTION_UNDERSTANDING", opening, 45_000);
-  estimated("Solution facts", "VERIFICATION", 1, Math.max(2_000, opening.primary.estimatedInputTokens), 30_000);
-  phase("Criterion batches", "DOMAIN_ASSESSMENT", { calls: planned.length, tokens: plan.feasibility.primaryTokens, elapsedMs: plan.feasibility.targetDomainMs });
   for (const { routes } of planned) {
     rendered("DOMAIN_ASSESSMENT", { repair: routes.slice(0, 2).map((route) => route.repair), fallback: routes[1]?.normal }, 45_000);
   }
   const largestBatch = Math.max(0, ...planned.map(({ routes }) => routes[0].normal.estimatedInputTokens));
   const verifyInput = Math.max(3_500, largestBatch);
-  const verification = estimated("Independent claim checks", "VERIFICATION", claimBound, verifyInput, CLAIM_VERIFICATION_ESTIMATE_MS);
-  estimated("Disputed claim rescans", "DOMAIN_ASSESSMENT", claimBound, verifyInput + 1_000, 20_000);
-  estimated("Disputed claim rechecks", "VERIFICATION", claimBound, verifyInput, 15_000);
-  const adjudication = estimated("Disputed claim adjudication", "ADJUDICATION", claimBound, verifyInput + 2_000, 20_000);
-  estimated("Synthesis", "SYNTHESIS", 1, 13_500 + claimBound * 800, 45_000);
-  estimated("Final fact check", "FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000);
-  estimated("Publication challenge", "ADJUDICATION", claimBound, verifyInput + 2_000, 20_000, true);
-  estimated("Repaired narrative check", "FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000, true);
-  const holds = { VERIFICATION: verification, ADJUDICATION: adjudication };
+  const verification = estimated("VERIFICATION", claimBound, verifyInput, CLAIM_VERIFICATION_ESTIMATE_MS);
+  const rescan = estimated("DOMAIN_ASSESSMENT", claimBound, verifyInput + 1_000, 20_000);
+  const recheck = estimated("VERIFICATION", claimBound, verifyInput, 15_000);
+  const adjudication = estimated("ADJUDICATION", claimBound, verifyInput + 2_000, 20_000);
+  schedule(claimBound, verification, rescan, recheck, adjudication);
+  schedule(1, estimated("SYNTHESIS", 1, 13_500 + claimBound * 800, 45_000),
+    estimated("FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000));
+  estimated("ADJUDICATION", claimBound, verifyInput + 2_000, 20_000, true);
+  estimated("FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000, true);
+  const holds = {
+    VERIFICATION: { calls: claimBound, tokens: claimBound * verification.tokens },
+    ADJUDICATION: { calls: claimBound, tokens: claimBound * adjudication.tokens }
+  };
   const baseRun = { ...addMany(phases), elapsedMs: elapsed };
   const baseStages = Object.fromEntries(stages.map((stage) => {
     const rows = phases.filter((row) => row.stage === stage);
     const last = rows.at(-1);
-    return [stage, { ...addMany(rows), elapsedMs: last ? last.startMs + last.elapsedMs - rows[0].startMs : 0 }];
+    return [stage, { ...addMany(rows), elapsedMs: last ? last.finishMs - rows[0].startMs : 0 }];
   }));
   const scenarios = [["NONE", 0], ["HALF", Math.floor(maxExtraAttempts / 2)], ["MAXIMUM", maxExtraAttempts]].map(([id, extraAttempts]) => {
     const run = withExtra(baseRun, extras, extraAttempts);
@@ -130,7 +143,7 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
     unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
     estimatedResponseDependentWork: true
   };
-  // The full plan hash already binds the work. Keep approvals compatible with existing queued runs.
+  // The full plan hash already binds the work. Changes in scenarios are reflected in the preview hash.
   return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan) };
 }
 

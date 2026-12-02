@@ -376,8 +376,8 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
     assert.throws(() => approvedBudgetScenario(defaultPreview, defaultPreview.previewHash, "HALF"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
     const ceilings = budgetReviewLimits(defaults, {
       run: { elapsedMs: 1_350_000 },
-      stages: { DOMAIN_ASSESSMENT: { elapsedMs: 800_000, tokens: 740_000 }, VERIFICATION: { elapsedMs: 1_000_000 },
-        ADJUDICATION: { elapsedMs: 410_000, tokens: 270_000 }, FACT_CHECK: { calls: 5, tokens: 220_000 } }
+      stages: { DOMAIN_ASSESSMENT: { elapsedMs: 1_150_000, tokens: 740_000 }, VERIFICATION: { elapsedMs: 1_200_000 },
+        ADJUDICATION: { elapsedMs: 910_000, tokens: 270_000 }, FACT_CHECK: { calls: 5, tokens: 220_000 } }
     });
     review = buildBudgetReview(run, { ...reviewOptions, limits: ceilings });
     scenario = approvedBudgetScenario(review, review.previewHash, "HALF");
@@ -635,8 +635,15 @@ test("reviewed budget replay measures elapsed stage spans for two interleaved di
   t.mock.method(performance, "now", () => time);
   const options = { knowledge, policy, maxDomainClaimsPerBatch: 1, domainConcurrency: 1, adaptiveDomainBatching: true };
   const defaults = new ModelBudget().view();
-  const preview = buildBudgetReview(run, { ...options, budget: defaults, limits: budgetReviewLimits(defaults), maxExtraAttempts: 8 });
+  const preview = buildBudgetReview(run, { ...options, budget: defaults, limits: budgetReviewLimits(defaults), maxExtraAttempts: 0 });
   assert.equal(preview.claimBound, 2);
+  const { previewHash, workPlanHash, ...priorPreview } = structuredClone(preview);
+  for (const { required } of priorPreview.scenarios) {
+    required.stages.DOMAIN_ASSESSMENT.elapsedMs = 160_000;
+    required.stages.VERIFICATION.elapsedMs = 220_000;
+    required.stages.ADJUDICATION.elapsedMs = 40_000;
+  }
+  assert.throws(() => approvedBudgetScenario(preview, sha256(priorPreview), "NONE"), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
   const chosen = approvedBudgetScenario(preview, preview.previewHash, "NONE");
   assert.equal(chosen.status, "FITS_DEFAULT");
   const budget = modelBudgetForReview(preview, chosen);
@@ -736,10 +743,7 @@ test("reviewed budget replay measures elapsed stage spans for two interleaved di
     const observedMs = attempts.at(-1).finishMs - attempts[0].startMs;
     return [role, { forecastMs: forecast.elapsedMs, observedMs, differenceMs: observedMs - forecast.elapsedMs }];
   }));
-  // Characterize the current preview. Reconcile the stage forecast when it follows the actual order.
-  assert.deepEqual(Object.fromEntries(Object.entries(stageSpans).map(([role, span]) => [role, span.differenceMs])), {
-    SOLUTION_UNDERSTANDING: 0, DOMAIN_ASSESSMENT: 35_000, VERIFICATION: 20_000, ADJUDICATION: 50_000, SYNTHESIS: 0, FACT_CHECK: 0
-  });
+  assert.ok(Object.values(stageSpans).every(({ differenceMs }) => differenceMs === 0));
   t.diagnostic(JSON.stringify({ claims: preview.claimBound, calls: cognitive.budget.calls, runMs: cognitive.budget.elapsedMs, stageSpans }));
 });
 

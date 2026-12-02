@@ -6,6 +6,8 @@ After Intake confirmation, size the opening and adaptive domain requests using t
 
 Compare zero, half and all of the configured extra-attempt allowance. Round half down. Pick the most expensive eligible attempts for each resource so that the middle scenario accounts for uneven request sizes. Display whole-run and stage calls, reserved tokens and estimated elapsed time beside their caps. Label time assumptions and response-dependent estimates. The configured allowance defines the maximum scenario.
 
+Measure each base stage span from its first attempt through its last. The dispute timeline repeats primary verification, rescan, recheck and adjudication in claim order. Other work between two attempts in the same stage counts against that stage's deadline. [Measured stage spans](sae-interleaved-dispute-timing.md)
+
 | Assessment phase | Work included in all scenarios |
 | --- | --- |
 | Opening understanding | One request sized from the rendered body. |
@@ -22,6 +24,8 @@ Show the estimate between approved Intake and execution. Mark blocked batches an
 ## 3. Enforce the approved limits
 
 Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve capacity for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.
+
+A corrected stage span changes the reviewed preview hash. Any affected approval must be reviewed again against the new forecast before dispatch.
 
 Reviewed execution protects the modeled 15 seconds per pending primary claim check. Earlier attempts, including repairs and fallbacks, use the cutoff that leaves that time under the run clock and any active verification-stage clock. Opening solution-fact verification can start the stage clock. Each primary claim check releases its own window, and the worker uses the actual claim count at this point. It releases unused capacity before synthesis. A cutoff can appear as `PROTECTED_REVIEW_TIME` in the attempt trace. The approved hard caps still govern late responses.
 

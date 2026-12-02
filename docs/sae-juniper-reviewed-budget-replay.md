@@ -1,5 +1,7 @@
 # Juniper reviewed budget replay
 
+The tables below record the original forecast. Corrected stage spans require higher verification and adjudication ceilings for reduced scope, even with zero extra attempts. [Current forecast](sae-interleaved-dispute-timing.md#rechecked-budget-scenarios)
+
 The pinned nested Juniper fixture was replayed at full and reduced scope with the same scripted disputed claim and zero extra attempts. Both runs completed independent solution-fact verification, claim verification and recheck, adjudication, synthesis, and the final fact check. The worker matched the work-plan hash and rendered batches. Reduced scope deliberately excludes the DOCX brief, contradictory addendum, counterevidence store, and executed test record. Its incomplete source coverage remains visible in the outcome.
 
 ```bash
@@ -41,7 +43,7 @@ Full scope exceeds default caps for all three scenarios. The zero-extra scenario
 | Adjudication | Reserved tokens | 200,000 | 329,994 |
 | Adjudication | Elapsed seconds | 300 | 360 |
 
-Reduced scope fits defaults only with zero extra attempts. Its half scenario exceeds the elapsed-time caps for the run, verification and adjudication, and the call and token caps for fact checking. Maximum adds shortfalls in domain elapsed time and adjudication tokens.
+In the original forecast, reduced scope fit defaults with zero extra attempts. Its half scenario exceeded the elapsed-time caps for the run, verification and adjudication, and the call and token caps for fact checking. Maximum added shortfalls in domain elapsed time and adjudication tokens.
 
 The full replay preserves the labeled A1 declarations, B2 implementation and counterevidence, D2 executed-test evidence, and exact F5 obligation at the declared ceiling. B2 storage evidence is absent from B4 routing. The executable domain request p95 and maximum were 8,400 estimated input tokens for full scope and 7,178 for reduced scope. Full scope still exceeds the 8,000 p95 target.
 

@@ -4,7 +4,7 @@ import {
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
-import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "/intake-controls.js";
+import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
@@ -1013,7 +1013,8 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
   const candidates = new Map((latestDiscoveryContext?.intakeCandidates?.candidates ?? []).map((item) => [item.fieldId, item]));
   const ingestion = latestDiscoveryContext?.sourceIngestion;
   const root = $("discovery-results"); root.replaceChildren();
-  renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics: acquisitionDiagnostics, screeningCount: dlpFindings.length });
+  renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics: acquisitionDiagnostics, screeningCount: dlpFindings.length,
+    stageCounts: latestDiscoveryContext?.acquisitionStageCounts });
   renderProjectRootReview(root, el, latestDiscoveryContext?.projectRootReview);
   renderSourceIngestionExceptions(root, ingestion, acquisitionDiagnostics);
   const credentialShapes = dlpFindings.filter((item) => ["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY"].includes(item.type)).length;
@@ -1138,6 +1139,7 @@ async function discoverCaseInformation() {
       projectRootReview: preflight.projectRootReview,
       sourceManifest: preflight.sourceManifest,
       acquisitionDiagnostics: preflight.acquisitionDiagnostics,
+      acquisitionStageCounts: preflight.acquisitionStageCounts,
       intakeGapAnalysis: preflight.intakeGapAnalysis,
       retrievalPlan: preflight.retrievalPlan,
       localReread: preflight.localReread,
@@ -1203,6 +1205,7 @@ async function refreshDiscoveryContext(runId) {
     sourceManifest: view.sourceManifest,
     projectRootReview: view.projectRootReview,
     acquisitionDiagnostics: view.acquisitionDiagnostics,
+    acquisitionStageCounts: view.acquisitionStageCounts,
     intakeGapAnalysis: view.intakeGapAnalysis,
     retrievalPlan: view.retrievalPlan,
     localReread: view.localReread,
@@ -1644,7 +1647,8 @@ async function approveContent(event) {
     }
     approvedIntakeRevision = { runId, snapshotHash: confirmed.approvedIntake.snapshotHash };
     lastApprovedSnapshotHash = confirmed.approvedIntake.snapshotHash;
-    $("intake-approval-status").textContent = `Content approved (revision ${confirmed.approvedIntake.revision}). Select Start analysis when ready.`;
+    const assessmentFiles = describeAssessmentBoundFiles(confirmed.acquisitionStageCounts?.assessmentBoundFiles);
+    $("intake-approval-status").textContent = `Content approved (revision ${confirmed.approvedIntake.revision}). ${assessmentFiles} Select Start analysis when ready.`;
     $("start-analysis-button").disabled = false;
     $("intake-enrichment-choice").classList.add("hidden");
     updateAcquisitionActions();

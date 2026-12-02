@@ -26,9 +26,16 @@ export function intakeSourceReferences(fact, fieldId, { citations, candidate, so
   return `No submitted source established ${intakeFieldLabel(fieldId).toLowerCase()}.`;
 }
 
-export function renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics, screeningCount }) {
+const availableCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+export function describeAssessmentBoundFiles(value) {
+  if (!availableCount(value)) return "File count for confirmed assessment packets unavailable.";
+  return `${value} ${value === 1 ? "file has" : "files have"} eligible evidence in confirmed assessment packets.`;
+}
+
+export function renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics, screeningCount, stageCounts }) {
   const counts = diagnostics?.counts;
-  const parsed = counts?.PARSED ?? ingestion?.parsedCount;
+  const parsed = stageCounts?.parsedFiles ?? counts?.PARSED ?? ingestion?.parsedCount;
   const heading = el("div", "discovery-heading");
   heading.append(el("strong", "", "Detected Assessment Intake draft"),
     el("span", "", `${parsed == null ? "Parsed file count unavailable" : `${parsed} files parsed`} · ${screeningCount} local screening indicator(s)`));
@@ -37,9 +44,13 @@ export function renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostic
 
   const items = ingestion?.items;
   const card = el("div", "discovery-fact");
+  const intakeQualified = stageCounts?.intakeQualifiedFiles;
+  const proposalEligible = stageCounts?.proposalEligibleFiles;
   card.append(el("strong", "", "Evidence acquisition diagnostics"),
-    el("span", "", `${counts.SELECTED} files inventoried · ${counts.CONTENT_EXTRACTED} with extracted text · ${counts.INTAKE_USEFUL} contributed local Intake evidence · ${counts.PRIVACY_BLOCKED} blocked by privacy screening`),
-    el("small", "", "The total number of files qualified for local Intake search is not reported. Files can qualify without contributing evidence. Assessment criterion coverage is separate and is not shown here."),
+    el("span", "", `${counts.SELECTED} files inventoried · ${stageCounts?.extractedFiles ?? counts.CONTENT_EXTRACTED} with extracted text · ${stageCounts?.intakeContributingFiles ?? counts.INTAKE_USEFUL} contributed local Intake evidence · ${counts.PRIVACY_BLOCKED} blocked by privacy screening`),
+    el("small", "", [availableCount(intakeQualified) ? `${intakeQualified} qualified for local Intake search` : "Intake-qualified file count unavailable",
+      availableCount(proposalEligible) ? `${proposalEligible} supplied controlled facts eligible for optional proposals` : "Proposal-eligible file count unavailable"].join(" · ")),
+    el("small", "", "The file count for confirmed assessment packets appears after Intake approval."),
     el("small", "", `${diagnostics.sourceSilence.count} files had extracted text but contributed no local Intake evidence and had no reported technical loss or privacy block. This does not establish that the information is absent.`));
   if (Array.isArray(items)) {
     const excluded = items.filter(({ disposition }) => disposition === "EXCLUDED_BY_SCOPE").length;

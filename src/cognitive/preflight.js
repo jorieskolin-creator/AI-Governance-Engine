@@ -8,7 +8,7 @@ import { activeIntakeAnswers, INTAKE_QUESTIONNAIRE } from "../knowledge/intake-q
 import { buildSourceIngestionManifest, prepareRepositoryScope } from "../core/source-ingestion.js";
 import { createApprovedIntakeSnapshot, validateApprovedIntakeSnapshot } from "../intake/contracts.js";
 import { createAcquiredFactPackage } from "../intake/acquired-facts.js";
-import { createAcquisitionDiagnostics } from "../intake/acquisition-diagnostics.js";
+import { acquisitionStageCounts, createAcquisitionDiagnostics } from "../intake/acquisition-diagnostics.js";
 import { createIntakeCandidatePackage, validateIntakeCandidatePackage } from "../intake/candidate-contract.js";
 import { createIntakeGapAnalysis } from "../intake/gap-analysis.js";
 import { buildDomainStagePackets, createDomainGapAnalysis, createDomainGovernanceExcerptUnits, createSubjectBoundIntakeExcerpts, isSubjectBoundIntakeExcerpt } from "../intake/domain-stage-packets.js";
@@ -99,6 +99,7 @@ export function publicPreflightView(run) {
     sourceIngestion: run.sourceIngestion,
     projectRootReview: run.projectRootReview ?? null,
     acquisitionDiagnostics: run.acquisitionDiagnostics ?? null,
+    acquisitionStageCounts: acquisitionStageCounts(run),
     intakeGapAnalysis: run.intakeGapAnalysis ?? null,
     retrievalPlan: run.retrievalPlan ?? null,
     localReread: run.localReread ?? null,
@@ -150,6 +151,7 @@ export async function createPreflight(input, options = {}) {
   validatePacketEvidence(run);
   run.projectRootReview = qualifyLocalIntakeBriefs(run.localSourceUnits);
   const qualifiedUnits = screened.localSourceUnits.filter((item) => item.path !== "intended-use-dossier.json" && permitsLocalIntake(item));
+  run.intakeQualifiedSourceCount = new Set(qualifiedUnits.map(({ sourceId }) => sourceId)).size;
   run.solutionProfile = discoverSolutionProfile(qualifiedUnits, validated.dossier);
   run.initialSolutionProfile = run.solutionProfile;
   run.declaredTopicDraft = discoverDeclaredTopics(screened.localSourceUnits.filter((unit) => unit.path !== "intended-use-dossier.json" && permitsLocalDeclaration(unit)));
@@ -186,6 +188,7 @@ export function publicDiscoveryView(run) {
     sourceIngestion: run.sourceIngestion,
     projectRootReview: run.projectRootReview ?? null,
     acquisitionDiagnostics: run.acquisitionDiagnostics ?? null,
+    acquisitionStageCounts: acquisitionStageCounts(run),
     intakeGapAnalysis: run.intakeGapAnalysis ?? null,
     retrievalPlan: run.retrievalPlan ?? null,
     localReread: run.localReread ?? null,

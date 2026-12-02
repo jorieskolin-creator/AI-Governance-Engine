@@ -19,7 +19,7 @@ import { INTAKE_FIELD_REGISTRY, validateQuestionnaireAgainstRegistry } from "./i
 import { validateApprovedIntakeSnapshot } from "./intake/contracts.js";
 import { buildDeclarationComparison, validateDeclarationComparison } from "./intake/declaration-comparison.js";
 import { createAcquiredFactSelectionUnit, validateAcquiredFactPackage } from "./intake/acquired-facts.js";
-import { setAcquisitionGenAiStatus } from "./intake/acquisition-diagnostics.js";
+import { acquisitionStageCounts, setAcquisitionGenAiStatus } from "./intake/acquisition-diagnostics.js";
 import { planIntakeRetrieval, RETRIEVAL_PLANNING_PURPOSE } from "./cognitive/retrieval-planner.js";
 import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "./cognitive/domain-gap-planner.js";
 import { COGNITIVE_PROVIDERS } from "./cognitive/provider-adapters.js";
@@ -499,6 +499,7 @@ const server = http.createServer(async (request, response) => {
         sourceIngestion: run.sourceIngestion,
         projectRootReview: run.projectRootReview,
         acquisitionDiagnostics: run.acquisitionDiagnostics,
+        acquisitionStageCounts: acquisitionStageCounts(run),
         intakeGapAnalysis: run.intakeGapAnalysis,
         discoveryRecheck,
         citationIndex: run.packets.flatMap((packet) => packet.sourceUnits.map((unit) => ({ sourceUnitId: unit.id, path: unit.path, locator: unit.locator, sha256: unit.sha256 })))

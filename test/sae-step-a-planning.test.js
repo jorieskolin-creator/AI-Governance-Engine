@@ -9,7 +9,7 @@ import { assessmentWorkItems } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { checkCognitiveAdmission, executeCognitiveRun } from "../src/cognitive/pipeline.js";
-import { confirmPreflightDossier, createPreflight, packetize, validateExecutionPacketManifest } from "../src/cognitive/preflight.js";
+import { confirmPreflightDossier, createPreflight, packetize, publicPreflightView, validateExecutionPacketManifest } from "../src/cognitive/preflight.js";
 import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { parseAndScreenSources } from "../src/cognitive/source-intake.js";
 import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "../src/cognitive/provider-client.js";
@@ -313,9 +313,11 @@ test("A1 uses only the exact subject-bound declaration after Intake confirmation
   const brief = fixtureSource(fixture.brief);
   const knowledge = await loadKnowledgeSnapshot({ env: {} });
   const options = { knowledge, policy, budget: new ModelBudget(budgetOptions).view(), maxDomainClaimsPerBatch, domainConcurrency };
+  const contextOnly = fixtureSource(fixture.generic);
   for (const [sources, expectedPaths] of [[[brief], [brief.path]],
-    [[nestedReadme, manifest, brief, fixtureSource(fixture.addendum)], [nestedReadme.path, brief.path]]]) {
+    [[nestedReadme, manifest, brief, fixtureSource(fixture.addendum), contextOnly], [nestedReadme.path, brief.path]]]) {
     const run = await createPreflight({ sources });
+    assert.equal(publicPreflightView(run).acquisitionStageCounts.assessmentBoundFiles, null);
     const inventory = structuredClone(run.sourceIngestion);
     const original = new Map(run.localSourceUnits.map((unit) => [unit.sourceId, structuredClone(unit)]));
     const priorExcerpts = run.packets.flatMap(({ sourceUnits }) => sourceUnits).filter(isSubjectBoundIntakeExcerpt);
@@ -324,6 +326,8 @@ test("A1 uses only the exact subject-bound declaration after Intake confirmation
     await confirmPreflightDossier(run, { dossier, resolutions: createIntakeResolutionDraft(dossier, run.solutionProfile), approval: { confirmed: true, actorRef: "TEST_USER" } });
     assert.deepEqual(run.sourceIngestion, inventory);
     assert.equal(run.dossier.intendedPurpose, purpose);
+    const confirmedCounts = publicPreflightView(run).acquisitionStageCounts;
+    assert.equal(confirmedCounts.assessmentBoundFiles, sources.includes(contextOnly) ? 4 : 1);
     const packetUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
     const excerpts = packetUnits.filter(isSubjectBoundIntakeExcerpt);
     assert.deepEqual(sorted(excerpts.map(({ sourceId }) => original.get(sourceId).path)), sorted(expectedPaths));
@@ -353,6 +357,9 @@ test("A1 uses only the exact subject-bound declaration after Intake confirmation
     run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers })) }, run);
     const recovered = deserializeDurableRun(serializeDurableRun(run));
     assert.deepEqual(recovered.localSourceUnits, []);
+    assert.deepEqual(publicPreflightView(recovered).acquisitionStageCounts, confirmedCounts);
+    const { intakeQualifiedSourceCount, ...olderRun } = recovered;
+    assert.equal(publicPreflightView(olderRun).acquisitionStageCounts.intakeQualifiedFiles, null);
     assert.ok(!JSON.stringify(recovered).includes("Unrelated setup paragraph marker"));
     validateExecutionPacketManifest(recovered);
     const plan = buildOfflineDomainExecutionPlan(recovered, options);
@@ -369,6 +376,7 @@ test("A1 uses only the exact subject-bound declaration after Intake confirmation
       approval: { confirmed: true, actorRef: "TEST_USER" }, priorRevisionRef: run.approvedIntake.snapshotHash });
     assert.ok(run.packets.flatMap(({ sourceUnits }) => sourceUnits).every((unit) => !isSubjectBoundIntakeExcerpt(unit)));
     assert.ok(excerpts.every(({ sourceId }) => run.registeredSources.find(({ id }) => id === sourceId).evidenceRole === "CONTEXT_ONLY"));
+    assert.equal(publicPreflightView(run).acquisitionStageCounts.assessmentBoundFiles, sources.includes(contextOnly) ? 2 : 0);
     assert.throws(() => validateProviderEvidence(run, packets, batch.routes[0].provider), /not authorized|unapproved source unit/);
   }
   assert.equal(fetch.mock.callCount(), 0);

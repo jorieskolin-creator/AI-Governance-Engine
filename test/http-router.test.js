@@ -154,6 +154,7 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     const scopedConfirmed = await post(scopedConfirmUrl, { ...scopedApproval, expectedAcquisitionManifestHash: revisedScope.body.sourceIngestion.manifestHash });
     assert.equal(scopedConfirmed.status, 200, JSON.stringify(scopedConfirmed.body.error));
     assert.equal(scopedConfirmed.body.executionPacketManifest.acquisitionManifestHash, revisedScope.body.sourceIngestion.manifestHash);
+    assert.equal(scopedConfirmed.body.acquisitionStageCounts.assessmentBoundFiles, 2);
     const scopedExecute = await post(`/api/v2/runs/${revisedScope.body.runId}/execute`, {});
     assert.equal(scopedExecute.status, 409);
     assert.match(scopedExecute.body.error, /requires its expected approved Intake snapshot hash/);
@@ -174,6 +175,8 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.deepEqual(nestedPreflight.body.sourceIngestion, nestedDiscover.body.sourceIngestion);
     for (const view of [nestedDiscover.body, nestedPreflight.body]) {
       assert.equal(view.projectRootReview, null);
+      assert.deepEqual(view.acquisitionStageCounts, { parsedFiles: 2, extractedFiles: 2, intakeQualifiedFiles: 1,
+        intakeContributingFiles: 1, proposalEligibleFiles: 0, assessmentBoundFiles: null });
       assert.equal(view.acquisitionDiagnostics.counts.PARSED, 2);
       assert.equal(view.acquisitionDiagnostics.counts.CONTENT_EXTRACTED, 2);
       assert.equal(view.acquisitionDiagnostics.counts.INTAKE_USEFUL, 1);
@@ -205,6 +208,7 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(refreshed.status, 200);
     assert.equal(legacy.status, 200);
     for (const result of [refreshed, legacy]) assert.deepEqual(result.body.projectRootReview, competing.body.projectRootReview);
+    for (const result of [refreshed, legacy]) assert.deepEqual(result.body.acquisitionStageCounts, competing.body.acquisitionStageCounts);
 
     const singleRoot = await post("/api/v2/runs/preflight", { ...competingRequest, repositoryScope: { ...competingRequest.repositoryScope,
       exclusions: [{ path: "apps/cedar/", reason: "Separate synthetic project" }] } });

@@ -211,6 +211,10 @@ export function localDeclarationText(unit) {
 const localBriefPurpose = /^\s*(?:[-*]\s*)?(?:intended purpose|intended use|purpose)\s*[:=]\s*(.+?)\s*$/i;
 const localBriefTitle = /^(.{2,140}?)\s*[:–—-]\s*(?:intended use|intended purpose|purpose)(?: brief)?$/i;
 const subjectKey = (name) => String(name ?? "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+export function intakeBriefMatchesSubject(brief, name) {
+  const subject = subjectKey(name);
+  return Boolean(subject && subjectKey(brief?.name) === subject);
+}
 const usableSubject = (name) => distinctiveSolutionName(name) && name.length <= 140
   && !/^(?:your|example|sample|template|placeholder|insert|tbd|untitled|getting started|welcome|how to)\b|[\[\]{}<>]/i.test(name);
 const directory = (path) => path.slice(0, Math.max(0, path.lastIndexOf("/")));

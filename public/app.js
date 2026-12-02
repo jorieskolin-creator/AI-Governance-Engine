@@ -979,7 +979,7 @@ function renderSourceIngestionExceptions(root, ingestion, diagnostics) {
     root.append(details);
   }
   if (items.some(({ disposition, path, format }) => disposition === "PARSED" && (format === "DOCX" || /\/readme(?:\.[^/]+)?$/i.test(path)))) {
-    root.append(el("p", "field-hint", "Context Only describes the assessment evidence role, not local Intake extraction. If a nested README or Word brief did not contribute the project name or purpose, review the declaration and the selected project. For multiple projects, select the intended project folder, include relevant standalone documents, and review the new scope. You can also enter the missing details yourself."));
+    root.append(el("p", "field-hint", "A nested README or Word brief can contribute to local Intake. After confirmation, an exact screened declaration can support assessment of intended purpose when it matches the approved solution. If the name or purpose is missing, review the declaration and the selected project. For multiple projects, select the intended project folder, include relevant standalone documents, and review the new scope. You can also enter the missing details yourself."));
   }
   const diagnosticsByPath = new Map((diagnostics?.items ?? []).map((item) => [item.path, item]));
   const needsDetail = (item) => item && (item.technicalLossScope !== "NONE" || item.states.includes("PRIVACY_BLOCKED"));
@@ -997,7 +997,7 @@ function renderSourceIngestionExceptions(root, ingestion, diagnostics) {
     const diagnostic = diagnosticsByPath.get(item.path);
     const notes = [];
     if (item.disposition !== "PARSED" && item.limitedEvidenceRole !== "DECLARATION_ONLY_HANDOFF") notes.push(reason);
-    if (diagnostics && item.limitedEvidenceRole === "CONTEXT_ONLY") notes.push("Context is not eligible to support an assessment claim; local Intake contribution is separate.");
+    if (diagnostics && item.limitedEvidenceRole === "CONTEXT_ONLY") notes.push("Source content stays local. A matching name and purpose can support assessment only through a screened declaration after Intake confirmation.");
     if (diagnostics && item.limitedEvidenceRole === "REFERENCE_ONLY") notes.push("Reference or example material does not supply Intake facts or assessment claims.");
     if (diagnostic?.technicalLossReasonCodes.length) notes.push(diagnostic.technicalLossReasonCodes.map(label).join(", "));
     if (diagnostic?.states.includes("PRIVACY_BLOCKED")) notes.push("Privacy screening blocked model use for this run.");

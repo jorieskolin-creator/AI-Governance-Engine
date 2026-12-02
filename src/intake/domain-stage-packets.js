@@ -1,11 +1,14 @@
 import { ASSURANCE_STATES, classifyArtifact, DOMAINS, invariant } from "../contracts.js";
 import { sha256, stableId, stableStringify } from "../core/hash.js";
 import { sanitizePromptExcerpt } from "./prompt-schema-evidence.js";
-import { deniesProviderClaims, EVIDENCE_ROLES, hasValidEvidenceQualification, localDeclarationText, qualificationForRole } from "./evidence-qualification.js";
+import { deniesProviderClaims, EVIDENCE_ROLES, hasValidEvidenceQualification, intakeBriefMatchesSubject, localDeclarationText, qualificationForRole } from "./evidence-qualification.js";
 
 export const DOMAIN_EVIDENCE_STAGE_PACKET_VERSION = "domain-evidence-stage-packet-1.0.0";
 export const DOMAIN_GOVERNANCE_EXCERPT_VERSION = "domain-governance-excerpt-1.0.0";
 export const DOMAIN_GAP_ANALYSIS_VERSION = "domain-evidence-gap-analysis-1.0.0";
+const SUBJECT_BOUND_INTAKE_METHOD = "SUBJECT_BOUND_INTAKE_DECLARATION";
+export const isSubjectBoundIntakeExcerpt = (unit) => unit.evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT"
+  && unit.coverage?.method === SUBJECT_BOUND_INTAKE_METHOD;
 
 const TARGET_DOMAIN_PACKET_CHARS = 28_000;
 const HARD_DOMAIN_PACKET_CHARS = 36_000;
@@ -669,50 +672,73 @@ export function createDomainGovernanceExcerptUnits(localSourceUnits = [], regist
 
   scoredCandidates.sort((a, b) => b.maxScore - a.maxScore || a.localUnit.id.localeCompare(b.localUnit.id));
 
-  return scoredCandidates.slice(0, MAX_EXCERPT_UNITS_PER_RUN).map(({ localUnit, domainBindings, sanitizedExcerpt, redactionTypes }) => {
+  const availableSlots = Math.max(0, MAX_EXCERPT_UNITS_PER_RUN - (options.reservedExcerptCount ?? 0));
+  return scoredCandidates.slice(0, availableSlots).map(({ localUnit, domainBindings, sanitizedExcerpt, redactionTypes }) => {
     const owner = sourceById.get(localUnit.sourceId);
-    const sourceHash = owner?.sha256 ?? localUnit.sha256;
     const role = localUnit.evidenceRole ?? owner?.evidenceRole;
     const roleQualification = role ? qualificationForRole(role) : null;
     const maximum = roleQualification?.assuranceCeiling ?? "HUMAN_VALIDATED";
     const assuranceCeiling = ASSURANCE_STATES.includes(localUnit.assuranceCeiling) && ASSURANCE_STATES.indexOf(localUnit.assuranceCeiling) <= ASSURANCE_STATES.indexOf(maximum)
       ? localUnit.assuranceCeiling
       : "DECLARED";
-    const summary = validateDomainGovernanceExcerpt({
-      schemaVersion: DOMAIN_GOVERNANCE_EXCERPT_VERSION,
-      sourceRef: localUnit.sourceId,
-      locator: String(localUnit.locator ?? "document").slice(0, 160),
-      assuranceCeiling,
-      sanitizedExcerpt,
-      redactionTypes,
-      domainBindings
-    });
-    const rendered = stableStringify(summary);
-    return {
-      id: stableId("unit", { sourceId: localUnit.sourceId, locator: summary.locator, domainExcerpt: summary }),
-      sourceId: localUnit.sourceId,
-      parentSourceId: localUnit.sourceId,
-      path: `derived/domain-excerpt/${stableId("domain-excerpt", { sourceId: localUnit.sourceId, locator: summary.locator })}.json`,
-      format: "TEXT",
-      mimeType: "application/json",
-      evidenceKind: "DOMAIN_GOVERNANCE_EXCERPT",
-      evidenceClass: "DERIVED_OBSERVATION",
-      ...(roleQualification ? { evidenceRole: role, evidenceSubject: roleQualification.evidenceSubject } : {}),
-      assuranceCeiling,
-      locator: summary.locator,
-      sha256: sha256(rendered),
-      content: rendered,
-      sensitivity: redactionTypes,
-      transmissionState: "PENDING_APPROVAL",
-      coverage: { sourceHash, method: "BOUNDED_DOMAIN_GOVERNANCE_EXCERPT" },
-      derivation: {
-        contractVersion: DOMAIN_GOVERNANCE_EXCERPT_VERSION,
-        parentSourceId: localUnit.sourceId,
-        parentSha256: sourceHash,
-        rawContentIncluded: false
-      }
-    };
+    return domainExcerptUnit(localUnit, owner?.sha256 ?? localUnit.sha256,
+      { ...roleQualification, assuranceCeiling }, { domainBindings, sanitizedExcerpt, redactionTypes });
   });
+}
+
+export function createSubjectBoundIntakeExcerpts(localSourceUnits, registeredSources, approvedName, existingExcerptCount) {
+  const sourceById = new Map(registeredSources.map((source) => [source.id, source]));
+  const qualification = qualificationForRole(EVIDENCE_ROLES.SOLUTION_DECLARATION);
+  const excerpts = [];
+  for (const unit of localSourceUnits) {
+    if (existingExcerptCount + excerpts.length >= MAX_EXCERPT_UNITS_PER_RUN) break;
+    const brief = unit.localIntakeBrief;
+    if (unit.evidenceRole !== EVIDENCE_ROLES.CONTEXT_ONLY || !hasValidEvidenceQualification(unit) || !intakeBriefMatchesSubject(brief, approvedName)) continue;
+    const source = sourceById.get(unit.sourceId);
+    if (source?.acquisitionLane !== "DOCUMENT_LOCAL_ANALYSIS" || source.egressPolicy !== "DETERMINISTIC_SUMMARY_ONLY") continue;
+    const exact = [`Solution name: ${brief.name}`, ...new Set(brief.purposes.map((purpose) => `Intended purpose: ${purpose}`))].join("\n");
+    const { sanitizedExcerpt, redactionTypes } = sanitizePromptExcerpt(exact, MAX_EXCERPT_CHARS);
+    // Keep unsafe or truncated values local. The derivative only contains the exact scoped fields.
+    if (redactionTypes.length || sanitizedExcerpt !== exact) continue;
+    excerpts.push(domainExcerptUnit(unit, source.sha256, qualification, {
+      sanitizedExcerpt, redactionTypes, domainBindings: [{ domain: "A", relevanceTier: "HIGH", score: 6, targetObjectIds: ["A1", "AP-A1"] }]
+    }, SUBJECT_BOUND_INTAKE_METHOD));
+  }
+  return excerpts;
+}
+
+function domainExcerptUnit(localUnit, sourceHash, qualification, excerpt, method = "BOUNDED_DOMAIN_GOVERNANCE_EXCERPT") {
+  const summary = validateDomainGovernanceExcerpt({
+    schemaVersion: DOMAIN_GOVERNANCE_EXCERPT_VERSION,
+    sourceRef: localUnit.sourceId,
+    locator: String(localUnit.locator ?? "document").slice(0, 160),
+    assuranceCeiling: qualification.assuranceCeiling,
+    ...excerpt
+  });
+  const rendered = stableStringify(summary);
+  return {
+    id: stableId("unit", { sourceId: localUnit.sourceId, locator: summary.locator, domainExcerpt: summary }),
+    sourceId: localUnit.sourceId,
+    parentSourceId: localUnit.sourceId,
+    path: `derived/domain-excerpt/${stableId("domain-excerpt", { sourceId: localUnit.sourceId, locator: summary.locator })}.json`,
+    format: "TEXT",
+    mimeType: "application/json",
+    evidenceKind: "DOMAIN_GOVERNANCE_EXCERPT",
+    evidenceClass: "DERIVED_OBSERVATION",
+    ...qualification,
+    locator: summary.locator,
+    sha256: sha256(rendered),
+    content: rendered,
+    sensitivity: excerpt.redactionTypes,
+    transmissionState: "PENDING_APPROVAL",
+    coverage: { sourceHash, method },
+    derivation: {
+      contractVersion: DOMAIN_GOVERNANCE_EXCERPT_VERSION,
+      parentSourceId: localUnit.sourceId,
+      parentSha256: sourceHash,
+      rawContentIncluded: false
+    }
+  };
 }
 
 export function buildDomainStagePackets({ packets = [], dlpFindings = [], sourceIngestion = null } = {}) {

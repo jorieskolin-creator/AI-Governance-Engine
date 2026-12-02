@@ -3,6 +3,7 @@ import { sha256 } from "./core/hash.js";
 import { EVIDENCE_ACQUISITION_VERSION, INGESTION_DISPOSITIONS, LIMITED_SOURCE_ROLES } from "./core/source-ingestion.js";
 import { REPOSITORY_SCOPE_VERSION, SOURCE_INGESTION_VERSION } from "../public/upload-types.js";
 import { COGNITIVE_CONTRACT_VERSION, COVERAGE_STATES, PUBLICATION_STATES } from "./cognitive/contracts.js";
+import { VERIFICATION_BRANCHES } from "./cognitive/verification-telemetry.js";
 
 export const READINESS_PACKAGE_VERSIONS = Object.freeze(["1.4.0", "2.6.0"]);
 
@@ -337,6 +338,30 @@ const COGNITIVE_ARRAY_FIELDS = Object.freeze([
   "modelExecutionTrace", "integrityIncidents"
 ]);
 
+const VERIFICATION_BRANCH_COUNT_FIELDS = ["completedChecks", "failedChecks", "failedBeforeTransport", "providerAttempts", "failedProviderAttempts", "attemptsWithUsage", "attemptsWithTotalTokens"];
+const VERIFICATION_BRANCH_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["status", "skipReason", "usageAvailability", ...VERIFICATION_BRANCH_COUNT_FIELDS],
+  properties: {
+    status: { enum: ["SKIPPED", "COMPLETED", "PARTIAL", "FAILED"], description: "Execution status of the checks in this branch. Verdicts are in the verification records." },
+    skipReason: { type: ["string", "null"] },
+    usageAvailability: { enum: ["NOT_ATTEMPTED", "UNAVAILABLE", "PARTIAL", "AVAILABLE"], description: "AVAILABLE requires measured total tokens for each provider attempt." },
+    ...Object.fromEntries(VERIFICATION_BRANCH_COUNT_FIELDS.map((field) => [field, { type: "integer", minimum: 0 }]))
+  }
+};
+const VERIFICATION_TELEMETRY_SCHEMA = {
+  type: "object", additionalProperties: false,
+  required: ["branches", "locallyRejectedClaimCount", "solutionFactIntegrityIssueCount", "narrativeFactCheckIntegrityValid"],
+  properties: {
+    branches: {
+      type: "object", additionalProperties: false, required: [...VERIFICATION_BRANCHES],
+      properties: Object.fromEntries(VERIFICATION_BRANCHES.map((branch) => [branch, VERIFICATION_BRANCH_SCHEMA]))
+    },
+    locallyRejectedClaimCount: { type: "integer", minimum: 0 },
+    solutionFactIntegrityIssueCount: { type: ["integer", "null"], minimum: 0 },
+    narrativeFactCheckIntegrityValid: { type: ["boolean", "null"] }
+  }
+};
+
 const COGNITIVE_SCHEMA = Object.freeze({
   type: "object", additionalProperties: false,
   required: ["contractVersion", "rolloutMode", "authorityBoundary", ...COGNITIVE_OBJECT_FIELDS, ...COGNITIVE_ARRAY_FIELDS],
@@ -345,7 +370,7 @@ const COGNITIVE_SCHEMA = Object.freeze({
     rolloutMode: { const: "ENABLED" },
     authorityBoundary: { type: "string", minLength: 1 },
     solutionModel: { type: "object" },
-    coverage: { type: "object", required: ["complete"], properties: { complete: { type: "boolean" } } },
+    coverage: { type: "object", required: ["complete"], properties: { complete: { type: "boolean" }, verificationTelemetry: VERIFICATION_TELEMETRY_SCHEMA } },
     coverageMatrix: COVERAGE_MATRIX_SCHEMA,
     narrative: { type: "object" },
     factCheck: { type: "object" },

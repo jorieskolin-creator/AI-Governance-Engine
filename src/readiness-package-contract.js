@@ -406,6 +406,29 @@ export function readinessPackageJsonSchema(schemaVersion = "2.6.0") {
     },
     evidence: { type: "array", items: EVIDENCE_ITEM_SCHEMA },
     sourceIngestion: SOURCE_INGESTION_SCHEMA,
+    assuranceSummary: {
+      type: "object",
+      properties: {
+        sourceOmissions: {
+          type: "object", additionalProperties: false, required: ["diagnosticsAvailable", "sources"],
+          properties: {
+            diagnosticsAvailable: { type: "boolean" },
+            sources: { type: "array", items: {
+              type: "object", additionalProperties: false, required: ["path", "issues"],
+              properties: {
+                path: { type: "string" },
+                issues: { type: "array", minItems: 1, items: {
+                  type: "object", additionalProperties: false, required: ["code", "label", "reasonCodes", "recoveryAction"],
+                  properties: {
+                    code: { type: "string" }, label: { type: "string" }, reasonCodes: STRING_ARRAY_SCHEMA, recoveryAction: { type: "string" }
+                  }
+                } }
+              }
+            } }
+          }
+        }
+      }
+    },
     dimensions: DIMENSIONS_SCHEMA,
     hardGates: { type: "array", items: HARD_GATE_ITEM_SCHEMA },
     humanDecisionRequirements: { type: "array", items: HUMAN_DECISION_ITEM_SCHEMA },

@@ -20,6 +20,7 @@ import { SEMANTIC_INTAKE_EVIDENCE_VERSION, validateSemanticIntakeEvidence } from
 import { createTabularEvidenceUnit, TABULAR_EVIDENCE_SUMMARY_VERSION, validateTabularEvidenceSummary } from "../src/intake/tabular-evidence.js";
 import { setAcquisitionGenAiStatus, validateAcquisitionDiagnostics } from "../src/intake/acquisition-diagnostics.js";
 import { applyQuestionCheckboxChoice } from "../public/intake-controls.js";
+import { projectSourceOmissions } from "../public/source-omissions.js";
 import {
   classifyUploadPath, MACOS_METADATA_REASON, normalizeRepositoryPath, normalizeScopeExclusions, previewRepositoryFile,
   previewRepositorySelection, provisionalIngestionManifest, readReviewedRepositoryFiles, REPOSITORY_SCOPE_VERSION,
@@ -161,6 +162,12 @@ test("reviewed acquisition excludes demo data before screening and discloses omi
   assert.equal(manifest.coverageStatus, "INCOMPLETE_REVIEW_REQUIRED");
   assert.equal(manifest.relevantExclusionCount, 4);
   assert.equal(manifest.repositoryScope.exclusions[0].reason, "Separate runtime review");
+  const omissions = projectSourceOmissions(manifest, run.acquisitionDiagnostics);
+  const issueByPath = new Map(omissions.sources.map(({ path, issues }) => [path, issues[0]]));
+  assert.equal(issueByPath.get("src/production-route.js").code, "EXCLUDED_BY_SCOPE");
+  assert.match(issueByPath.get("src/production-route.js").recoveryAction, /revise the scope selection/);
+  assert.deepEqual(issueByPath.get("src/unsubmitted.js").reasonCodes, ["SOURCE_NOT_SUBMITTED"]);
+  assert.equal(issueByPath.get("src/policy.unknownlang").code, "UNSUPPORTED_FORMAT");
   const withoutExclusions = await createPreflight({ sources, repositoryScope: reviewedScope(sources.map(({ path }) => ({ path }))) }, options);
   assert.equal(withoutExclusions.sourceIngestion.coverageStatus, "SUBMITTED_SCOPE_ONLY");
   assert.equal(withoutExclusions.sourceIngestion.items.find(({ path }) => path === sources[1].path).limitedEvidenceRole, "REFERENCE_ONLY");
@@ -240,6 +247,14 @@ test("synthetic regression inputs distinguish technical loss from genuine source
   assert.equal(diagnostics.items.find((item) => item.path.endsWith("narrative-architecture.html")).intakeFactCount, 0);
   assert.ok(diagnostics.items.find((item) => item.path.endsWith("labelled-intake.txt")).states.includes("INTAKE_USEFUL"));
   assert.doesNotMatch(JSON.stringify(publicPreflightView(run).acquisitionDiagnostics), /Fixture-only hidden value/);
+  const intake = publicPreflightView(run);
+  const omissions = projectSourceOmissions(intake.sourceIngestion, intake.acquisitionDiagnostics);
+  const issues = Object.fromEntries(omissions.sources.map(({ path, issues }) => [path, issues.map(({ code }) => code)]));
+  assert.deepEqual(issues["synthetic/reference-repository.zip"], ["UNSUPPORTED_CONTAINER"]);
+  assert.deepEqual(issues["synthetic/broken-report.pdf"], ["SOURCE_PARSE_FAILED"]);
+  assert.ok(issues["synthetic/unreviewed-screen.png"].includes("PRIVACY_BLOCKED"));
+  assert.deepEqual(issues["synthetic/narrative-architecture.html"], ["CONTEXT_ONLY"], "silence adds no technical omission to a limited-role source");
+  assert.doesNotMatch(JSON.stringify(omissions), /Fixture-only hidden value/);
 
   const tampered = structuredClone(diagnostics);
   tampered.sourceSilence.count = 99;

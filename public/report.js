@@ -1,6 +1,7 @@
 import { sanitizeRestrictedText, sanitizeRestrictedValue } from "./content-policy.js";
+import { projectSourceOmissions, SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN } from "./source-omissions.js";
 
-export const REPORT_VERSION = "assurance-report-1.6.0";
+export const REPORT_VERSION = "assurance-report-1.7.0";
 
 const array = (value) => Array.isArray(value) ? value : [];
 const label = (value) => String(value ?? "").replaceAll("_", " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -305,6 +306,18 @@ function authorityMarkup(summary) {
   return section("11", "Formal decision rights", "Human Authority", `<p class="report-lead">${escapeHtml(summary.humanAuthority.boundary)}</p><div class="authority-grid">${requirements.length ? requirements.map((item) => `<article class="authority-card"><div><h3>${escapeHtml(label(item.authority))}</h3>${status(item.status)}</div><p>${escapeHtml(array(item.reasons).join(" · "))}</p></article>`).join("") : `<p class="report-empty">No additional named authority review was triggered. Formal approval remains external to the Engine.</p>`}</div>`);
 }
 
+function sourceOmissionsMarkup(pkg, summary) {
+  const view = summary.sourceOmissions ?? projectSourceOmissions(pkg.sourceIngestion);
+  if (!view) return `<h3>Source omissions and limitations</h3><p class="report-empty">Source omission records are unavailable for this result.</p>`;
+  const rows = view.sources.flatMap(({ path, issues }) => issues.map(({ label: issueLabel, reasonCodes, recoveryAction }) =>
+    `<tr><td><span class="report-trace">${escapeHtml(path)}</span></td><td>${escapeHtml([issueLabel, ...reasonCodes.map(label)].join(" · "))}</td><td>${escapeHtml(recoveryAction)}</td></tr>`));
+  const diagnostics = view.diagnosticsAvailable ? "" : `<p class="report-empty">${escapeHtml(SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN)}</p>`;
+  const body = rows.length
+    ? `<div class="report-table-scroll"><table class="report-table"><thead><tr><th>Source</th><th>Reason</th><th>Recovery action</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+    : `<p class="report-empty">No source omissions or limitations were recorded in the available records.</p>`;
+  return `<h3>Source omissions and limitations</h3>${diagnostics}${body}`;
+}
+
 function auditMarkup(pkg, summary) {
   const values = [
     ["Package hash", pkg.packageHash], ["Ruleset", pkg.rulesetVersion], ["Knowledge version", pkg.knowledge?.version],
@@ -313,7 +326,7 @@ function auditMarkup(pkg, summary) {
     ["Report generator", REPORT_VERSION], ["Source-ingestion manifest", pkg.sourceIngestion?.manifestHash],
     ["Complete evidence", `${summary.auditReference?.evidenceCount ?? 0} record(s) in canonical JSON ${summary.auditReference?.canonicalJsonPath ?? "$.evidence"}`]
   ];
-  return section("12", "Audit reference", "Audit Identity", `<div class="trace-meta">${values.map(([name, value]) => `<div><span>${escapeHtml(name)}</span><code>${escapeHtml(displayValue(value))}</code></div>`).join("")}</div><p class="report-empty">The protected canonical JSON is the complete audit artifact. Raw evidence and full identifiers are intentionally excluded from HTML and PDF.</p>`);
+  return section("12", "Audit reference", "Audit Identity", `<div class="trace-meta">${values.map(([name, value]) => `<div><span>${escapeHtml(name)}</span><code>${escapeHtml(displayValue(value))}</code></div>`).join("")}</div><p class="report-empty">The protected canonical JSON is the complete audit artifact. Raw evidence and full identifiers are intentionally excluded from HTML and PDF.</p>${sourceOmissionsMarkup(pkg, summary)}`);
 }
 
 function reportBodyMarkup(pkg) {

@@ -19,6 +19,7 @@ import { validateDomainGapAnalysis, validateDomainStagePacketManifest } from "..
 import { cancellationError } from "../src/cognitive/failure-policy.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 import { assessmentStatusRows, criterionOutcomeRows, criterionOutcomesMarkup, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
+import { projectSourceOmissions, SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN } from "../public/source-omissions.js";
 
 const ALL_PROVIDERS = ["OPENAI", "XAI", "MOONSHOT"];
 const ALL_CREDENTIALS = { OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" };
@@ -298,7 +299,10 @@ test("offline claim verification measures the actual primary, repair and fallbac
 });
 
 test("admission uses the fixed-batch call floor and the exact opening reservation on durable safe evidence", async () => {
-  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  const run = await createPreflight(preflightInput([...broadGovernanceSource(), {
+    path: "supplement.html", mimeType: "text/html",
+    content: "<p>Supplement</p><script>window.omissionFixturePrivateContent = true;</script>"
+  }]));
   await confirmPreflightDossier(run, approvedInput(run, structuredClone(SAMPLE_REQUEST.dossier)));
   run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
   run.declarationComparison = buildDeclarationComparison(run.approvedIntake, run.localSourceUnits, run.registeredSources);
@@ -318,6 +322,20 @@ test("admission uses the fixed-batch call floor and the exact opening reservatio
   assert.deepEqual(lowCalls.violations, [{ stage: "RUN", metric: "CALLS", required: allowed.minimumCalls.RUN, limit: allowed.minimumCalls.RUN - 1 }]);
   const lowTokens = plan({ maxTokens: 100 });
   const result = await executeCognitiveRun(recovered, { ...options, transport: mockTransport });
+  const stored = deserializeDurableRun(serializeDurableRun(recovered)).result;
+  assert.equal(stored.packageHash, result.packageHash);
+  assert.deepEqual(stored.assuranceSummary.sourceOmissions, projectSourceOmissions(run.sourceIngestion, run.acquisitionDiagnostics));
+  assert.ok(stored.assuranceSummary.sourceOmissions.sources.find(({ path }) => path === "supplement.html").issues.some(({ code }) => code === "PARTIAL_EXTRACTION"));
+  const rendered = { replaceChildren() {}, innerHTML: "" };
+  renderAssuranceSummary(rendered, stored);
+  const exported = standaloneReportHtml(stored);
+  assert.ok(exported.includes(rendered.innerHTML));
+  assert.match(exported, /Partial extraction.*Review which content was missed/);
+  assert.doesNotMatch(exported, /omissionFixturePrivateContent/);
+  const legacy = { ...stored, assuranceSummary: { ...stored.assuranceSummary } };
+  delete legacy.assuranceSummary.sourceOmissions;
+  assert.ok(standaloneReportHtml(legacy).includes(SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN));
+  assert.doesNotMatch(standaloneReportHtml(legacy), /Partial extraction.*Review which content was missed/);
   const trace = result.cognitive.modelExecutionTrace[0];
   assert.equal(trace.schemaName, "solution_model");
   const required = trace.requestSize.estimatedInputTokens + trace.requestSize.reservedOutputTokens;

@@ -1335,7 +1335,11 @@ export async function executeCognitiveRun(run, options = {}) {
     authorityBoundary: "The Engine recommends readiness and required actions. Authorized humans make formal decisions."
   };
   const lockedEvidence = [...evidenceFromLockedFindings(lockedFindings, sourceUnits, now), ...scanner.evidence];
-  const result = await assessVerifiedSolution({ runId: run.id, dossier: run.dossier, registeredSources: run.registeredSources, sourceIngestion: run.sourceIngestion, registryFindings: scanner.registryFindings, solutionModel, solutionProfile: run.solutionProfile, declaredDocumentation, declarationComparison, lockedEvidence, lockedFindings, cognitiveCoverage, cognitive }, { knowledge });
+  const result = await assessVerifiedSolution({
+    runId: run.id, dossier: run.dossier, registeredSources: run.registeredSources, sourceIngestion: run.sourceIngestion,
+    acquisitionDiagnostics: run.acquisitionDiagnostics, registryFindings: scanner.registryFindings, solutionModel, solutionProfile: run.solutionProfile,
+    declaredDocumentation, declarationComparison, lockedEvidence, lockedFindings, cognitiveCoverage, cognitive
+  }, { knowledge });
   run.result = result; run.status = "COMPLETED"; run.stage = "COMPLETED"; run.completedAt = new Date().toISOString();
   return result;
 }

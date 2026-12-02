@@ -11,6 +11,7 @@ import { loadKnowledgeSnapshot, knowledgeManifestView } from "./knowledge/provid
 import { buildAssessmentIntake, buildDocumentationReadiness, discoverSolutionProfile } from "./core/solution-profile.js";
 import { buildSourceIngestionManifest } from "./core/source-ingestion.js";
 import { validateReadinessPackage } from "./readiness-package-contract.js";
+import { projectSourceOmissions } from "../public/source-omissions.js";
 
 const ENGINE_VERSION = "governance-engine-0.3.0";
 const RULESET_VERSION = "readiness-rules-2.1.0";
@@ -69,7 +70,7 @@ function solutionUnderstanding(dossier, registry, evidence, sourceIngestion) {
   };
 }
 
-async function buildPackage({ dossier, knowledge, registry, evidence, registryFindings, solution, solutionProfile, sourceIngestion, trace, startedAt, runId, schemaVersion, cognitiveCoverage, cognitive, declaredDocumentation, declarationComparison, lockedFindings = [] }) {
+async function buildPackage({ dossier, knowledge, registry, evidence, registryFindings, solution, solutionProfile, sourceIngestion, acquisitionDiagnostics, trace, startedAt, runId, schemaVersion, cognitiveCoverage, cognitive, declaredDocumentation, declarationComparison, lockedFindings = [] }) {
   const documentationReadiness = buildDocumentationReadiness(solutionProfile, dossier.targetStage, sourceIngestion, declarationComparison);
   const assessmentIntake = buildAssessmentIntake(dossier, solutionProfile, documentationReadiness, registry.registeredSources, sourceIngestion, declaredDocumentation);
   const applicability = await timed(trace, "applicability", () => evaluateApplicability(knowledge.requirements, dossier, startedAt));
@@ -101,6 +102,7 @@ async function buildPackage({ dossier, knowledge, registry, evidence, registryFi
     schemaVersion, recommendation, dimensions: readiness.dimensions, transitionBoundary, gates, domains, actions,
     humanDecisions, evidence, solution, assessmentIntake, solutionProfile, documentationReadiness, knowledge: knowledgeView, cognitive
   });
+  if (acquisitionDiagnostics) assuranceSummary.sourceOmissions = projectSourceOmissions(sourceIngestion, acquisitionDiagnostics);
   const completedAt = new Date();
   const draft = {
     schemaVersion,
@@ -189,6 +191,7 @@ export async function assessVerifiedSolution(input, options = {}) {
   const pkg = await buildPackage({
     dossier, knowledge, registry, evidence, registryFindings: registry.findings,
     solution: { ...input.solutionModel, sourceIngestion }, solutionProfile, sourceIngestion, trace, startedAt, runId: input.runId,
+    acquisitionDiagnostics: input.acquisitionDiagnostics,
     schemaVersion: "2.6.0", cognitiveCoverage: input.cognitiveCoverage,
     cognitive: input.cognitive, declaredDocumentation: input.declaredDocumentation, declarationComparison: input.declarationComparison,
     lockedFindings: input.lockedFindings ?? input.cognitive?.lockedFindings ?? []

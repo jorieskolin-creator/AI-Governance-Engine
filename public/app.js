@@ -4,12 +4,11 @@ import {
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
 } from "/upload-types.js";
 import { sanitizeRestrictedValue } from "/content-policy.js";
+import { projectSourceOmissions, SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN } from "/source-omissions.js";
 import { applyQuestionCheckboxChoice, describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeFieldLabel, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "/intake-controls.js";
 import {
   embeddedDocumentationHandoff,
   HANDOFF_MAX_BYTES,
-  HANDOFF_REVIEW_INSTRUCTION,
-  HANDOFF_REVIEW_ONLY,
   handoffControlDrafts,
   isNoInformationOffered,
   NO_INFORMATION_OFFERED,
@@ -958,7 +957,7 @@ function updateAcquisitionActions() {
   $("execute-local-reread").disabled = false;
 }
 
-function renderSourceIngestionExceptions(root, ingestion, diagnostics) {
+function renderSourceIngestionExceptions(root, ingestion, omissions) {
   const scope = ingestion?.repositoryScope;
   const exclusions = new Map(scope?.exclusions.map(({ path, reason }) => [path, reason]));
   if (scope) {
@@ -981,27 +980,24 @@ function renderSourceIngestionExceptions(root, ingestion, diagnostics) {
   if (items.some(({ disposition, path, format }) => disposition === "PARSED" && (format === "DOCX" || /\/readme(?:\.[^/]+)?$/i.test(path)))) {
     root.append(el("p", "field-hint", "A nested README or Word brief can contribute to local Intake. After confirmation, an exact screened declaration can support assessment of intended purpose when it matches the approved solution. If the name or purpose is missing, review the declaration and the selected project. For multiple projects, select the intended project folder, include relevant standalone documents, and review the new scope. You can also enter the missing details yourself."));
   }
-  const diagnosticsByPath = new Map((diagnostics?.items ?? []).map((item) => [item.path, item]));
-  const needsDetail = (item) => item && (item.technicalLossScope !== "NONE" || item.states.includes("PRIVACY_BLOCKED"));
-  const exceptions = items.filter((item) => item.reasonCode !== MACOS_METADATA_REASON
-    && (item.disposition !== "PARSED" || item.limitedEvidenceRole || needsDetail(diagnosticsByPath.get(item.path))));
+  if (!omissions?.diagnosticsAvailable) root.append(el("p", "field-hint", SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN));
+  const skippedPaths = new Set(skipped.map(({ path }) => path));
+  const exceptions = (omissions?.sources ?? []).filter(({ path }) => !skippedPaths.has(path));
   if (!exceptions.length) return;
+  const scopeRulesByPath = new Map(items.filter(({ scopeRulePath }) => scopeRulePath).map(({ path, scopeRulePath }) => [path, scopeRulePath]));
   const details = el("details", "discovery-candidate-details");
   details.append(el("summary", "", `Review ${exceptions.length} source ingestion exception(s)`));
-  details.append(el("p", "field-hint", "These files were excluded, unavailable, or admitted for a limited evidence role. Their source-level limitations do not automatically apply to every Intake field."));
+  details.append(el("p", "field-hint", "These are file-level limitations. Review the evidence for each Intake field separately."));
   const list = el("ul", "discovery-candidates");
-  for (const item of exceptions) {
-    const reason = item.scopeRulePath ? `${exclusions.get(item.scopeRulePath)} (rule: ${item.scopeRulePath}; potentially material)`
-      : item.reasonCode === HANDOFF_REVIEW_ONLY ? HANDOFF_REVIEW_INSTRUCTION : label(item.reasonCode);
-    const decision = item.limitedEvidenceRole ? `Limited evidence role: ${label(item.limitedEvidenceRole)}` : label(item.disposition);
-    const diagnostic = diagnosticsByPath.get(item.path);
-    const notes = [];
-    if (item.disposition !== "PARSED" && item.limitedEvidenceRole !== "DECLARATION_ONLY_HANDOFF") notes.push(reason);
-    if (diagnostics && item.limitedEvidenceRole === "CONTEXT_ONLY") notes.push("Source content stays local. A matching name and purpose can support assessment only through a screened declaration after Intake confirmation.");
-    if (diagnostics && item.limitedEvidenceRole === "REFERENCE_ONLY") notes.push("Reference or example material does not supply Intake facts or assessment claims.");
-    if (diagnostic?.technicalLossReasonCodes.length) notes.push(diagnostic.technicalLossReasonCodes.map(label).join(", "));
-    if (diagnostic?.states.includes("PRIVACY_BLOCKED")) notes.push("Privacy screening blocked model use for this run.");
-    list.append(el("li", "", [item.path, decision, ...new Set(notes)].join(" · ")));
+  for (const { path, issues } of exceptions) {
+    const row = el("li");
+    row.append(el("strong", "", path));
+    const scopeRule = scopeRulesByPath.get(path);
+    if (scopeRule) row.append(el("div", "", `${exclusions.get(scopeRule) ?? "Reviewed exclusion"} (rule: ${scopeRule}; potentially material)`));
+    for (const { label: issueLabel, reasonCodes, recoveryAction } of issues) {
+      row.append(el("div", "", [issueLabel, ...reasonCodes.map(label), recoveryAction].join(" · ")));
+    }
+    list.append(row);
   }
   details.append(list); root.append(details);
 }
@@ -1016,7 +1012,7 @@ function renderDiscovery(profile, dlpFindings = [], recheck = null, citationInde
   renderIntakeAcquisitionSummary(root, el, { ingestion, diagnostics: acquisitionDiagnostics, screeningCount: dlpFindings.length,
     stageCounts: latestDiscoveryContext?.acquisitionStageCounts });
   renderProjectRootReview(root, el, latestDiscoveryContext?.projectRootReview);
-  renderSourceIngestionExceptions(root, ingestion, acquisitionDiagnostics);
+  renderSourceIngestionExceptions(root, ingestion, projectSourceOmissions(ingestion, acquisitionDiagnostics));
   const credentialShapes = dlpFindings.filter((item) => ["PRIVATE_KEY", "CREDENTIAL", "AWS_ACCESS_KEY"].includes(item.type)).length;
   const ambiguousAssignments = dlpFindings.filter((item) => item.type === "ASSIGNED_SECRET").length;
   if (credentialShapes || ambiguousAssignments) {
@@ -1486,7 +1482,8 @@ function renderTrace(pkg) {
   const grid = el("div", "trace-grid");
   for (const [name, value] of values) { const item = el("div", "trace-item"); item.append(el("span", "", name), el("code", "", value)); grid.append(item); }
   $("trace").replaceChildren(grid);
-  if (pkg.sourceIngestion?.repositoryScope) renderSourceIngestionExceptions($("trace"), pkg.sourceIngestion);
+  if (pkg.sourceIngestion) renderSourceIngestionExceptions($("trace"), pkg.sourceIngestion,
+    pkg.assuranceSummary?.sourceOmissions ?? projectSourceOmissions(pkg.sourceIngestion));
 }
 
 function selectView(view) {

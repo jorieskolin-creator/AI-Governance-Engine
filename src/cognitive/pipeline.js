@@ -26,6 +26,7 @@ import { buildDomainStagePackets, validateDomainStagePacketManifest } from "../i
 import { evidencePacketHash, qualificationHash, validatePacketEvidence, validateProviderEvidence } from "./evidence-egress.js";
 import { validateExecutionPacketManifest } from "./preflight.js";
 import { deniesProviderClaims } from "../intake/evidence-qualification.js";
+import { createVerificationTelemetry } from "./verification-telemetry.js";
 
 const HIGH_INTEGRITY = new Set(["HIGH", "CRITICAL"]);
 const unique = (values) => [...new Set(values.filter(Boolean))];
@@ -820,10 +821,16 @@ function applyFactCheck(synthesis, checked, allowCorrections) {
   };
 }
 
-async function runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders = [], discretionary = false }) {
-  const profiles = profilesForPackets(policy, "FACT_CHECK", run, [], { excludeProviders, requireAll: false });
-  const checked = await generateWithEvidence(client, run, "FINAL_FACT_CHECK", [], { profile: profiles[0], fallbackProfiles: profiles.slice(1), prompt: factCheckPrompt(synthesis, lockedFindings, provisional), schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA, packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }), promptVersion: PROMPT_VERSIONS.factCheck, discretionary });
-  return { profile: checked.profile, value: checked.value };
+function runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, verificationTelemetry, excludeProviders = [], discretionary = false }) {
+  return verificationTelemetry.check(discretionary ? "FINAL_FACT_CHECK_REPAIR" : "FINAL_FACT_CHECK", async () => {
+    const [profile, ...fallbackProfiles] = profilesForPackets(policy, "FACT_CHECK", run, [], { excludeProviders, requireAll: false });
+    return generateWithEvidence(client, run, "FINAL_FACT_CHECK", [], {
+      profile, fallbackProfiles, prompt: factCheckPrompt(synthesis, lockedFindings, provisional),
+      schemaName: "narrative_fact_check", schema: FACT_CHECK_SCHEMA,
+      packetHash: sha256({ synthesis, lockedFindings: lockedFindings.map((item) => item.id) }),
+      promptVersion: PROMPT_VERSIONS.factCheck, discretionary
+    });
+  });
 }
 
 function assessmentPromptContext(run, sourceUnits) {
@@ -971,6 +978,7 @@ export async function executeCognitiveRun(run, options = {}) {
   }
   const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
   const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
+  const verificationTelemetry = createVerificationTelemetry(client);
   let adaptivePlan = null;
   if (options.adaptiveDomainBatching) {
     invariant(client.budget === budget, "Adaptive domain batching requires the admitted execution budget");
@@ -1006,12 +1014,16 @@ export async function executeCognitiveRun(run, options = {}) {
     if (observed.length) {
       const factPackets = selectPacketUnits(solutionPackets, observed.flatMap((item) => item.sourceUnitIds));
       try {
-        const verifierProfiles = profilesForPackets(policy, "VERIFICATION", run, factPackets, { excludeProviders: [solutionProfile.provider] });
-        let verifier = verifierProfiles[0];
-        const approvedPackets = transmittedPackets(run, verifier.provider, factPackets);
-        const checked = await generateWithEvidence(client, run, "SOLUTION_FACT_VERIFICATION", approvedPackets, { profile: verifier, fallbackProfiles: verifierProfiles.slice(1), prompt: solutionFactVerificationPrompt({ candidateFacts: observed }, allUnits(approvedPackets)), schemaName: "solution_fact_verification", schema: SOLUTION_FACT_VERIFICATION_SCHEMA, packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.solutionVerification });
-        verifier = checked.profile;
-        solutionModel = applySolutionFactVerification(candidate, checked.value, verifier);
+        solutionModel = await verificationTelemetry.check("SOLUTION_FACT_VERIFICATION", async () => {
+          const [verifier, ...fallbackProfiles] = profilesForPackets(policy, "VERIFICATION", run, factPackets, { excludeProviders: [solutionProfile.provider] });
+          const approvedPackets = transmittedPackets(run, verifier.provider, factPackets);
+          const checked = await generateWithEvidence(client, run, "SOLUTION_FACT_VERIFICATION", approvedPackets, {
+            profile: verifier, fallbackProfiles, prompt: solutionFactVerificationPrompt({ candidateFacts: observed }, allUnits(approvedPackets)),
+            schemaName: "solution_fact_verification", schema: SOLUTION_FACT_VERIFICATION_SCHEMA,
+            packetHash: packetHash(approvedPackets), promptVersion: PROMPT_VERSIONS.solutionVerification
+          });
+          return applySolutionFactVerification(candidate, checked.value, checked.profile);
+        });
         if (solutionModel.integrityIssues.length) failedStages.push("SOLUTION_FACT_VERIFICATION_INCOMPLETE");
       } catch (error) {
         rethrowFatal(error);
@@ -1190,8 +1202,10 @@ export async function executeCognitiveRun(run, options = {}) {
       const claimPackets = citedPackets();
       let checked;
       try {
-        const request = primaryClaimVerificationRequest(run, policy, claim, claimPackets);
-        checked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, request);
+        checked = await verificationTelemetry.check("EVIDENCE_VERIFICATION", () => {
+          const request = primaryClaimVerificationRequest(run, policy, claim, claimPackets);
+          return generateWithEvidence(client, run, "EVIDENCE_VERIFICATION", claimPackets, request);
+        });
       } catch (error) {
         rethrowFatal(error);
         history.push(verificationRecord(claim, null, { status: "NOT_VERIFIABLE", rationale: `Independent verification unavailable: ${classifyCognitiveFailure(error).code}.`, checkedSourceUnitIds: [], conflictingSourceUnitIds: [] }, "PRIMARY"));
@@ -1203,10 +1217,14 @@ export async function executeCognitiveRun(run, options = {}) {
         if (shouldRescan(claim, verification, consolidated.contradictionGraph, sourceUnits)) {
           let extractorProfiles;
           try { extractorProfiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, claimPackets, { preferredProfileIds: [claim.extractor.profileId], excludeProviders: [verifierProfile.provider] }); }
-          catch { extractorProfiles = []; }
+          catch { extractorProfiles = []; verificationTelemetry.unavailable("TARGETED_RESCAN"); }
           if (extractorProfiles.length) {
             try {
-              const rescanned = await generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, { profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()), schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.rescan, discretionary: true, maxClaims: maxDomainClaimsPerBatch === undefined ? undefined : 1 });
+              const rescanned = await verificationTelemetry.check("TARGETED_RESCAN", () => generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, {
+                profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()),
+                schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets),
+                promptVersion: PROMPT_VERSIONS.rescan, discretionary: true, maxClaims: maxDomainClaimsPerBatch === undefined ? undefined : 1
+              }));
               if (rescanned.value.claims[0]) {
                 try {
                   const revised = createGovernanceClaim(rescanned.value.claims[0], { provider: rescanned.profile.provider, model: rescanned.profile.model, profileId: rescanned.profile.id, domain: claim.extractor.domain, rescanOf: originalClaim.id });
@@ -1215,14 +1233,25 @@ export async function executeCognitiveRun(run, options = {}) {
                 } catch { claim = originalClaim; }
               }
               const recheckPackets = citedPackets();
-              const recheckProfiles = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
-              const rechecked = await generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, { profile: recheckProfiles[0], fallbackProfiles: recheckProfiles.slice(1), prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.verification, discretionary: true });
+              const rechecked = await verificationTelemetry.check("EVIDENCE_VERIFICATION_RECHECK", () => {
+                const [profile, ...fallbackProfiles] = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
+                return generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, {
+                  profile, fallbackProfiles, prompt: verificationPrompt(claim, citedUnits()), schemaName: "claim_verification", schema: VERIFICATION_SCHEMA,
+                  packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.verification, discretionary: true
+                });
+              });
               verifierProfile = rechecked.profile;
               verification = verificationRecord(claim, verifierProfile, rechecked.value, "TARGETED_RESCAN"); history.push(verification);
               if (!["SUPPORTED", "UNSUPPORTED"].includes(verification.status)) {
                 try {
-                  const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
-                  const adjudicated = await generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, history, citedUnits()), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.adjudication, useProtectedHeadroom: true });
+                  const adjudicated = await verificationTelemetry.check("ADJUDICATION", () => {
+                    const [profile, ...fallbackProfiles] = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
+                    return generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, {
+                      profile, fallbackProfiles, prompt: adjudicationPrompt(claim, history, citedUnits()),
+                      schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA,
+                      packetHash: packetHash(recheckPackets), promptVersion: PROMPT_VERSIONS.adjudication, useProtectedHeadroom: true
+                    });
+                  });
                   history.push(verificationRecord(claim, adjudicated.profile, adjudicated.value, "ADJUDICATION"));
                 } catch (error) {
                   rethrowFatal(error);
@@ -1284,7 +1313,7 @@ export async function executeCognitiveRun(run, options = {}) {
     await beginOrchestrationStep(run, "FINAL_FACT_CHECK", onCheckpoint);
     let factCheckStepStatus;
     try {
-      const checked = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: synthesisProvider ? [synthesisProvider] : [] }); factCheck = checked.value;
+      const checked = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, verificationTelemetry, excludeProviders: synthesisProvider ? [synthesisProvider] : [] }); factCheck = checked.value;
       let applied = applyFactCheck(synthesis, factCheck, true); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
       const groundingTriggers = applied.triggers.filter((item) => item.issueType === "REFERENCE_OR_GROUNDING_ERROR" && item.affectedFindingIds.length);
       if (groundingTriggers.length) {
@@ -1298,8 +1327,14 @@ export async function executeCognitiveRun(run, options = {}) {
             const previous = verificationRecords.filter((item) => item.claimId === claim.id);
             const challenge = { id: stableId("verification-challenge", { findingId, triggers: groundingTriggers }), claimId: claim.id, verifierProvider: checked.profile.provider, verifierModel: checked.profile.model, status: "CONFLICTING", rationale: groundingTriggers.filter((item) => item.affectedFindingIds.includes(findingId)).map((item) => item.rationale).join(" "), checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], attempt: "FACT_CHECK_GROUNDING_CHALLENGE" };
             try {
-              const adjudicatorProfiles = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
-              const rechecked = await generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, { profile: adjudicatorProfiles[0], fallbackProfiles: adjudicatorProfiles.slice(1), prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits), schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA, packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication, discretionary: true });
+              const rechecked = await verificationTelemetry.check("FACT_CHECK_CLAIM_REANALYSIS", () => {
+                const [profile, ...fallbackProfiles] = profilesForPackets(policy, "ADJUDICATION", run, claimPackets, { excludeProviders: unique([claim.extractor.provider, checked.profile.provider]) });
+                return generateWithEvidence(client, run, "FACT_CHECK_CLAIM_REANALYSIS", claimPackets, {
+                  profile, fallbackProfiles, prompt: adjudicationPrompt(claim, [...previous, challenge], citedUnits),
+                  schemaName: "claim_adjudication", schema: VERIFICATION_SCHEMA,
+                  packetHash: packetHash(claimPackets), promptVersion: PROMPT_VERSIONS.adjudication, discretionary: true
+                });
+              });
               const record = verificationRecord(claim, rechecked.profile, rechecked.value, "FACT_CHECK_REANALYSIS"); verificationRecords.push(challenge, record);
               const adjudicated = createAdjudicatedClaim(claim, [...previous, challenge, record], sourceUnits, knowledge); adjudicatedClaims.push(adjudicated);
               const locked = lockAdjudicatedClaim(claim, adjudicated, sourceUnits); findingLockRecords.push(locked.lockRecord); replacement = locked.finding;
@@ -1312,7 +1347,7 @@ export async function executeCognitiveRun(run, options = {}) {
         provisional = await buildProvisional();
       }
       if (applied.repairsPending) {
-        const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, excludeProviders: [checked.profile.provider], discretionary: true });
+        const repairedCheck = await runFactCheck({ client, policy, run, synthesis, lockedFindings, provisional, verificationTelemetry, excludeProviders: [checked.profile.provider], discretionary: true });
         factCheck = repairedCheck.value; applied = applyFactCheck(synthesis, factCheck, false); synthesis = applied.synthesis; factCheckIntegrity = applied.integrity;
         for (const trigger of applied.triggers) reanalysisTrace.push({ id: stableId("reanalysis", trigger), trigger: trigger.issueType, itemId: trigger.itemId, status: trigger.issueType === "NARRATIVE_WORDING_ERROR" && factCheckIntegrity.valid ? "RESOLVED" : "QUARANTINED", rationale: trigger.rationale });
       }
@@ -1326,10 +1361,23 @@ export async function executeCognitiveRun(run, options = {}) {
 
   const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount: domainResults.filter((item) => item.status === "COMPLETED").length, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
   const publicationGate = evaluatePublicationGate({ coverageMatrix, findingLockRecords, unresolvedClaims, factCheckIntegrity, narrative: synthesis, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents, reanalysisTrace });
+  const locallyRejectedClaimCount = new Set(verificationRecords
+    .filter(({ attempt }) => attempt === "LOCAL_EVIDENCE_INTEGRITY" || attempt === "LOCAL_BATCH_EVIDENCE_INTEGRITY")
+    .map(({ claimId }) => claimId)).size;
+  const branches = verificationTelemetry.snapshot({
+    SOLUTION_FACT_VERIFICATION: solutionStepStatus === "FAILED" ? "SOLUTION_UNDERSTANDING_FAILED" : "NO_ELIGIBLE_SOLUTION_FACTS",
+    EVIDENCE_VERIFICATION: locallyRejectedClaimCount ? "NO_CLAIMS_PASSED_LOCAL_CHECKS" : "NO_ELIGIBLE_DOMAIN_CLAIMS",
+    FINAL_FACT_CHECK: "NO_ELIGIBLE_NARRATIVE_ITEMS"
+  });
+  const verificationSummary = {
+    branches, locallyRejectedClaimCount,
+    solutionFactIntegrityIssueCount: branches.SOLUTION_FACT_VERIFICATION.completedChecks ? solutionModel.integrityIssues.length : null,
+    narrativeFactCheckIntegrityValid: branches.FINAL_FACT_CHECK.completedChecks && !failedStages.includes("FINAL_FACT_CHECK") ? factCheckIntegrity.valid : null
+  };
   const cognitive = {
     contractVersion: COGNITIVE_CONTRACT_VERSION, rolloutMode: "ENABLED", solutionModel, derivedSourceUnits: derivedSourceUnits.map(({ content, ...item }) => ({ ...item, contentHash: sha256(content) })),
     claimLedger: [...claimRecords.values()], contradictionGraph: consolidated.contradictionGraph, verificationRecords, adjudicatedClaims, unresolvedClaims, lockedFindings, findingLockRecords,
-    coverage: cognitiveCoverage, coverageMatrix, narrative: publicationGate.status === "REPORT_WITHHELD" ? deterministicNarrative(provisional, lockedFindings) : synthesis, factCheck, factCheckIntegrity,
+    coverage: { ...cognitiveCoverage, verificationTelemetry: verificationSummary }, coverageMatrix, narrative: publicationGate.status === "REPORT_WITHHELD" ? deterministicNarrative(provisional, lockedFindings) : synthesis, factCheck, factCheckIntegrity,
     reanalysisTrace, publicationGate, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents,
     transmissionManifest: run.transmissionManifest, modelExecutionTrace: client.traces, budget: budget.view(),
     authorityBoundary: "The Engine recommends readiness and required actions. Authorized humans make formal decisions."

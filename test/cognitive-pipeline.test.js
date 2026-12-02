@@ -247,6 +247,44 @@ test("v2 accepts only verified claims into the deterministic readiness package",
   assert.ok(run.stepLedger.records.every((item) => ["COMPLETED", "PARTIAL", "FAILED", "SKIPPED"].includes(item.status)));
 });
 
+test("verification telemetry counts actual fallback and repair attempts without inventing token usage", async () => {
+  const run = await createPreflight(preflightInput(broadGovernanceSource()));
+  run.approval = validateExecutionApproval({ approvedPackets: run.packets.map(({ id }) => ({ packetId: id, providers: ALL_PROVIDERS })) }, run);
+  const result = await executeCognitiveRun(run, {
+    policy: modelPolicy(ALL_CREDENTIALS), knowledge: await loadKnowledgeSnapshot({ env: {} }),
+    transport: async (request) => {
+      assert.doesNotMatch(request.prompt, /verificationTelemetry|attemptsWithTotalTokens/);
+      const { schemaName, routeAttempt, retry } = request;
+      if (schemaName === "solution_fact_verification" && routeAttempt === 0) {
+        throw Object.assign(new Error("Synthetic provider failure"), { statusCode: 503 });
+      }
+      const output = await mockTransport(request);
+      if (schemaName === "solution_fact_verification" && retry === 0) {
+        return { ...output, value: {}, usage: { inputTokens: 10 } };
+      }
+      if (schemaName === "claim_verification") return { ...output, usage: null };
+      return output;
+    }
+  });
+  const { branches, solutionFactIntegrityIssueCount, narrativeFactCheckIntegrityValid } = result.cognitive.coverage.verificationTelemetry;
+  assert.deepEqual(branches.SOLUTION_FACT_VERIFICATION, {
+    status: "COMPLETED", skipReason: null, completedChecks: 1, failedChecks: 0, failedBeforeTransport: 0,
+    providerAttempts: 3, failedProviderAttempts: 2, attemptsWithUsage: 2, attemptsWithTotalTokens: 1, usageAvailability: "PARTIAL"
+  });
+  assert.equal(solutionFactIntegrityIssueCount, 0);
+  const evidence = branches.EVIDENCE_VERIFICATION;
+  assert.equal(evidence.completedChecks, result.cognitive.verificationRecords.filter(({ attempt }) => attempt === "PRIMARY").length);
+  assert.ok(evidence.providerAttempts > 0);
+  assert.equal(evidence.attemptsWithUsage, 0);
+  assert.equal(evidence.usageAvailability, "UNAVAILABLE");
+  assert.equal(branches.FINAL_FACT_CHECK.usageAvailability, "AVAILABLE");
+  assert.equal(narrativeFactCheckIntegrityValid, true);
+  assert.doesNotMatch(JSON.stringify(branches), /governance\/system-overview|Synthetic provider failure/);
+  const { packageHash: _hash, ...olderResult } = structuredClone(result);
+  delete olderResult.cognitive.coverage.verificationTelemetry;
+  assert.doesNotThrow(() => validateReadinessPackage({ ...olderResult, packageHash: sha256(olderResult) }));
+});
+
 test("offline claim verification measures the actual primary, repair and fallback request bodies without sending them", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline verification test forbids network access"); });
   const run = await createPreflight(preflightInput(broadGovernanceSource()));
@@ -324,6 +362,7 @@ test("admission uses the fixed-batch call floor and the exact opening reservatio
   const result = await executeCognitiveRun(recovered, { ...options, transport: mockTransport });
   const stored = deserializeDurableRun(serializeDurableRun(recovered)).result;
   assert.equal(stored.packageHash, result.packageHash);
+  assert.deepEqual(stored.cognitive.coverage.verificationTelemetry, result.cognitive.coverage.verificationTelemetry);
   assert.deepEqual(stored.assuranceSummary.sourceOmissions, projectSourceOmissions(run.sourceIngestion, run.acquisitionDiagnostics));
   assert.ok(stored.assuranceSummary.sourceOmissions.sources.find(({ path }) => path === "supplement.html").issues.some(({ code }) => code === "PARTIAL_EXTRACTION"));
   const rendered = { replaceChildren() {}, innerHTML: "" };
@@ -513,6 +552,13 @@ test("a partial recheck does not lock a claim when its required adjudication can
   assert.ok(!result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-A1")));
   assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-D1")));
   assert.equal(run.stepLedger.records.find(({ step }) => step === "EVIDENCE_VERIFICATION").status, "PARTIAL");
+  const { ADJUDICATION: adjudication, EVIDENCE_VERIFICATION_RECHECK: recheck } = result.cognitive.coverage.verificationTelemetry.branches;
+  assert.equal(recheck.completedChecks, 1);
+  assert.equal(adjudication.status, "FAILED");
+  assert.equal(adjudication.failedChecks, 1);
+  assert.equal(adjudication.failedBeforeTransport, 1);
+  assert.equal(adjudication.providerAttempts, 0);
+  assert.equal(adjudication.usageAvailability, "NOT_ATTEMPTED");
 });
 
 test("a failed domain checkpoint prevents the next batch and independent verification", async () => {
@@ -604,6 +650,8 @@ test("a fabricated evidence quote is rejected before model verification", async 
   const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 120 }), transport: badQuoteTransport });
   const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
   assert.ok(result.cognitive.verificationRecords.some((item) => item.verifierProvider === "LOCAL" && item.status === "UNSUPPORTED"));
+  assert.ok(result.cognitive.coverage.verificationTelemetry.locallyRejectedClaimCount > 0);
+  assert.equal(result.cognitive.coverage.verificationTelemetry.branches.EVIDENCE_VERIFICATION.skipReason, "NO_CLAIMS_PASSED_LOCAL_CHECKS");
   assert.equal(result.cognitive.lockedFindings.length, 0);
   assert.ok(result.cognitive.unresolvedClaims.length >= 6);
   assert.equal(result.evidence.filter((item) => item.signal === "verified-control-evidence").length, 0);
@@ -726,6 +774,10 @@ test("a fact-check grounding challenge reopens the affected claim and recomputes
   const client = new StructuredModelClient({ policy, budget: new ModelBudget({ maxCalls: 80 }), transport });
   const result = await executeCognitiveRun(run, { policy, client, budget: client.budget, knowledge: await loadKnowledgeSnapshot({ production: false }) });
   assert.equal(reanalysisCalls, 1);
+  const branches = result.cognitive.coverage.verificationTelemetry.branches;
+  assert.equal(branches.FINAL_FACT_CHECK.providerAttempts, 1);
+  assert.equal(branches.FACT_CHECK_CLAIM_REANALYSIS.providerAttempts, reanalysisCalls);
+  assert.equal(branches.FINAL_FACT_CHECK_REPAIR.providerAttempts, factChecks - 1);
   assert.ok(result.cognitive.verificationRecords.some((item) => item.attempt === "FACT_CHECK_REANALYSIS"));
   assert.ok(result.cognitive.reanalysisTrace.some((item) => item.trigger === "FACT_CHECK_GROUNDING_CHALLENGE"));
   assert.equal(result.recommendation.formalApproval, false);

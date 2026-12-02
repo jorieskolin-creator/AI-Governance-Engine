@@ -128,6 +128,12 @@ for (const [scenario, generatedCount, eligible, published, quarantined, skip] of
     assert.deepEqual(check.checkpointStatuses, skip ? ["SKIPPED"] : ["RUNNING", "COMPLETED"]);
     assert.equal(check.mockedReportedTotalTokens, skip ? null : 128);
     assert.equal(cognitive.budget.callsByStage.FACT_CHECK ?? 0, check.calls);
+    const telemetry = cognitive.coverage.verificationTelemetry;
+    assert.equal(telemetry.branches.FINAL_FACT_CHECK.status, skip ? "SKIPPED" : "COMPLETED");
+    assert.equal(telemetry.branches.FINAL_FACT_CHECK.skipReason, skip ? skipReason : null);
+    assert.equal(telemetry.branches.FINAL_FACT_CHECK.providerAttempts, check.calls);
+    assert.equal(telemetry.branches.FINAL_FACT_CHECK.usageAvailability, skip ? "NOT_ATTEMPTED" : "AVAILABLE");
+    assert.equal(telemetry.narrativeFactCheckIntegrityValid, skip ? null : scenario !== "CHECK_MISSING_RESULTS");
     const checkedItems = cognitive.narrative.items.filter(({ supportStatus }) => supportStatus === "FACT_CHECKED");
     assert.equal(generated, generatedCount);
     assert.equal(eligibleItems.length, eligible);

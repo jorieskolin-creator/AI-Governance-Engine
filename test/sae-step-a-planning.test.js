@@ -845,10 +845,17 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
     const full = await acquire(false, false, extraSources);
     const { unitLabels } = await approve(full);
     const { run } = full;
+    const executable = buildOfflineDomainExecutionPlan(run, options);
     const { trial, f5ExcerptIds, authorizesExecution } = compareOfflineBroadHintReview(run, options, { reviewF5Excerpts: true });
     assert.equal(authorizesExecution, false);
-    const planned = trial.batches.filter(({ status }) => status === "PLANNED");
-    assert.equal(planned.length, trial.feasibility.requiredPrimaryCalls);
+    await t.test(`${scenario}: executable bindings`, (sample) => measureSizing(sample, executable, run, unitLabels, f5ExcerptIds, exactLabels));
+    await t.test(`${scenario}: criterion-targeted trial`, (sample) => measureSizing(sample, trial, run, unitLabels, f5ExcerptIds, exactLabels));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+
+  function measureSizing(sample, plan, run, unitLabels, f5ExcerptIds, exactLabels) {
+    const planned = plan.batches.filter(({ status }) => status === "PLANNED");
+    assert.equal(planned.length, plan.feasibility.requiredPrimaryCalls);
     assert.equal(planned.filter(({ workItemIds }) => workItemIds.includes("CTRL-F5")).length, 1);
     const rows = planned.map((batch) => {
       const work = new Map(assessmentWorkItems(knowledge, run.dossier, batch.domain).map((item) => [item.objectId, item]));
@@ -860,6 +867,9 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
         const approvedUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
         for (const unit of excerpts) {
           assert.equal(unit.assuranceCeiling, "DECLARED");
+          const label = unitLabels.get(unit.id);
+          const statement = label === "exception" ? "A monitoring review is not required." : "An audit and monitoring review is required.";
+          assert.ok(JSON.parse(unit.content).sanitizedExcerpt.includes(statement), label);
           assert.deepEqual(unit, approvedUnits.find(({ id }) => id === unit.id));
         }
         assert.ok(batch.workItemIds.includes("AP-F5"));
@@ -871,9 +881,11 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
     })), options.budget, { domainConcurrency });
     const baseline = summarize("baseline");
     const candidate = summarize("candidate");
-    assert.deepEqual(baseline, trial.feasibility);
+    assert.deepEqual(baseline, plan.feasibility);
     assert.equal(candidate.requiredPrimaryCalls, baseline.requiredPrimaryCalls);
     assert.ok(candidate.primaryTokens < baseline.primaryTokens);
+    assert.ok(baseline.maxInputTokens <= baseline.limits.inputHardLimit);
+    assert.ok(candidate.maxInputTokens <= candidate.limits.inputHardLimit);
     const sizes = rows.map(({ domain, workItemIds, measurements }) => ({ domain, workItemIds,
       baseline: Math.max(...measurements.map(({ repair }) => repair.baseline.estimatedInputTokens)),
       candidate: Math.max(...measurements.map(({ repair }) => repair.candidate.estimatedInputTokens)) }));
@@ -884,10 +896,9 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
       return [domain, { calls: domainSizes.length, baseline: domainSizes.length ? Math.max(...domainSizes.map((row) => row.baseline)) : null,
         candidate: domainSizes.length ? Math.max(...domainSizes.map((row) => row.candidate)) : null }];
     }));
-    t.diagnostic(JSON.stringify({ scenario, baseline, candidate, byDomain, overTarget,
+    sample.diagnostic(JSON.stringify({ scenario: sample.name, baseline, candidate, byDomain, overTarget,
       ...(process.env.SAE_STEP_D4_DETAILS === "1" ? { rows } : {}) }));
   }
-  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("B4 binds confidentiality-relevant lineage and preserves the exact B2 retention evidence", async () => {

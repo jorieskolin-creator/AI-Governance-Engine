@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createCanvas } from "@napi-rs/canvas";
 import PDFDocument from "pdfkit";
 import { validateExecutionApproval } from "../src/cognitive/contracts.js";
 import { adaptiveDomainBatchRequest, buildOfflineDomainExecutionPlan } from "../src/cognitive/domain-execution-plan.js";
@@ -92,16 +91,7 @@ test("a mixed PDF preserves page provenance and renders only safe derivatives al
   const monitoringObligation = "The monitoring plan requires an annual review.";
   const email = "reader@example.com";
   const nativeMarker = "Unrelated label for the cover illustration.";
-  const scan = createCanvas(1200, 320);
-  const context = scan.getContext("2d");
-  context.fillStyle = "white";
-  context.fillRect(0, 0, 1200, 320);
-  context.fillStyle = "black";
-  context.font = "36px sans-serif";
-  context.fillText(`Accountable owner: ${accountableOwner}`, 32, 66);
-  context.fillText(monitoringObligation, 32, 132);
-  context.fillText(`Contact: ${email}`, 32, 198);
-  const raster = scan.toBuffer("image/png");
+  const raster = await readFile(new URL("./fixtures/mixed-pdf-ocr-page.png", import.meta.url));
   const pdf = await scannedPdf(raster, [`Solution name: ${name}`, `Intended purpose: ${intendedPurpose}`, nativeMarker]);
   const codeMarker = "linden-local-code-sentinel";
   const pdfPath = "governance-review.pdf";

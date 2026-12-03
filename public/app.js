@@ -1,5 +1,5 @@
 import { assessmentStatusRows, criterionOutcomesMarkup, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
-import { renderBudgetDomainWork } from "/budget-review-work.js";
+import { budgetScenarioNames, budgetScenarioOutcome, renderBudgetDomainWork, renderBudgetScenarioDetails, renderBudgetScenarioList, renderPartialBudgetReview } from "/budget-review-work.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1660,15 +1660,13 @@ async function approveContent(event) {
   }
 }
 
-const budgetScenarioNames = { NONE: "No extra attempts", HALF: "Half of extra attempts", MAXIMUM: "Maximum extra attempts" };
-
-function displayBudgetValue(metric, value) {
-  return metric === "elapsedMs" ? `${Math.ceil(value / 1_000).toLocaleString()} s` : value.toLocaleString();
-}
-
-function requestBudgetChoice(preview) {
+function requestBudgetChoice(preview, runId, snapshotHash) {
   const dialog = $("budget-review-dialog");
   const options = $("budget-review-option");
+  const continueButton = $("budget-review-continue");
+  let hasDeferrals = false;
+  const selectedScenario = () => preview.scenarios.find(({ id }) => id === options.value);
+  const canContinue = () => !hasDeferrals && Boolean(selectedScenario()?.offeredLimits);
   const eligible = preview.scenarios.filter(({ offeredLimits }) => offeredLimits);
   const recommended = eligible.findLast(({ status }) => status === "FITS_DEFAULT") ?? eligible[0] ?? preview.scenarios[0];
   options.replaceChildren(...preview.scenarios.map(({ id, extraAttempts }) => {
@@ -1677,61 +1675,37 @@ function requestBudgetChoice(preview) {
     return option;
   }));
   options.value = recommended.id;
-  const outcome = (scenario) => ({ FITS_DEFAULT: "Fits default caps", HIGHER_BUDGET_REQUIRED: "Higher caps available", BLOCKED: "Unavailable" })[scenario.status];
-  const scenarioList = el("ul", "compact-list");
-  for (const scenario of preview.scenarios) {
-    const { calls, tokens, elapsedMs } = scenario.required.run;
-    scenarioList.append(el("li", "", `${budgetScenarioNames[scenario.id]} · ${calls.toLocaleString()} calls · ${tokens.toLocaleString()} reserved tokens · ${displayBudgetValue("elapsedMs", elapsedMs)} estimated · ${outcome(scenario)}`));
-  }
-  $("budget-review-scenarios").replaceChildren(scenarioList);
+  $("budget-review-scenarios").replaceChildren(renderBudgetScenarioList(el, preview.scenarios));
   const domainWork = renderBudgetDomainWork(el, preview.domainWork);
   $("budget-review-domain-work").replaceChildren(...(domainWork ? [domainWork] : []));
+  const partial = renderPartialBudgetReview(el, preview, {
+    requestForecast: (deferredBatchIds) => postJson(`/api/v2/runs/${encodeURIComponent(runId)}/partial-budget-review`, {
+      expectedSnapshotHash: snapshotHash, expectedWorkPlanHash: preview.workPlanHash, deferredBatchIds
+    }),
+    isCurrent: () => dialog.open && runId === activeRunId && approvedIntakeRevision?.snapshotHash === snapshotHash,
+    onSelectionChange: (selected) => {
+      hasDeferrals = selected;
+      continueButton.disabled = !canContinue();
+    }
+  });
+  $("budget-review-partial-scope").replaceChildren(...(partial ? [partial] : []));
   function showOption() {
-    const scenario = preview.scenarios.find(({ id }) => id === options.value);
-    const message = [outcome(scenario), `${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`];
+    const scenario = selectedScenario();
+    const message = [budgetScenarioOutcome(scenario), `${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`];
     if (scenario.extraAttempts < preview.scenarios.at(-1).extraAttempts) message.push("This choice limits recovery attempts. Work left open will be reported as incomplete.");
     if (preview.unboundItemCount) message.push(`${preview.unboundItemCount} items lack a local evidence binding.`);
     for (const { domain, reason, itemCount } of preview.batchesBlocked) message.push(`Domain ${domain}, ${itemCount} items · ${label(reason)}`);
     $("budget-review-status").textContent = message.join(" · ");
-    const wrap = el("div", "report-table-scroll");
-    const table = el("table", "report-table");
-    const head = el("thead");
-    const header = el("tr");
-    for (const title of ["Scope", "Calls", "Reserved tokens", "Estimated time"]) {
-      const cell = el("th", "", title);
-      cell.scope = "col";
-      header.append(cell);
-    }
-    head.append(header);
-    const body = el("tbody");
-    const capSelection = scenario.offeredLimits ?? preview.limits.maxima;
-    for (const [scope, need] of [["Run", scenario.required.run], ...Object.entries(scenario.required.stages)]) {
-      const caps = scope === "Run" ? preview.limits.defaults.run : preview.limits.defaults.stages[scope];
-      const offered = scope === "Run" ? capSelection.run : capSelection.stages[scope];
-      const row = el("tr");
-      row.append(el("td", "", label(scope)));
-      for (const metric of ["calls", "tokens", "elapsedMs"]) {
-        const selected = offered[metric] === caps[metric] ? "" : ` · ${scenario.offeredLimits ? "offered" : "maximum"} ${displayBudgetValue(metric, offered[metric])}`;
-        row.append(el("td", "", `${displayBudgetValue(metric, need[metric])} / ${displayBudgetValue(metric, caps[metric])}${selected}`));
-      }
-      body.append(row);
-    }
-    table.append(head, body);
-    wrap.append(table);
-    const shortfalls = el("ul", "compact-list");
-    for (const { scope, metric, required, limit } of scenario.defaultShortfalls) {
-      const name = { calls: "calls", tokens: "reserved tokens", elapsedMs: "estimated time" }[metric];
-      shortfalls.append(el("li", "", `${label(scope)} needs ${displayBudgetValue(metric, required)} ${name} · default cap ${displayBudgetValue(metric, limit)}`));
-    }
-    $("budget-review-details").replaceChildren(el("p", "field-hint", "Each cell shows estimated need / default cap."), wrap, shortfalls);
-    $("budget-review-continue").disabled = !scenario.offeredLimits;
+    $("budget-review-details").replaceChildren(...renderBudgetScenarioDetails(el, scenario, preview.limits));
+    continueButton.disabled = !canContinue();
   }
   options.onchange = showOption;
   showOption();
   dialog.returnValue = "";
   dialog.showModal();
   return new Promise((resolve) => dialog.addEventListener("close", () => {
-    resolve(dialog.returnValue === "continue" ? { expectedBudgetPreviewHash: preview.previewHash, budgetScenarioId: options.value } : dialog.returnValue);
+    if (dialog.returnValue === "continue" && canContinue()) resolve({ expectedBudgetPreviewHash: preview.previewHash, budgetScenarioId: options.value });
+    else resolve(dialog.returnValue === "edit" ? "edit" : "");
   }, { once: true }));
 }
 
@@ -1757,7 +1731,7 @@ async function runAssessment() {
         if (reviewedBudgets) {
           const preview = await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/budget-review`, { expectedSnapshotHash: snapshotHash });
           if (runId !== activeRunId || approvedIntakeRevision?.snapshotHash !== snapshotHash) return;
-          selection = await requestBudgetChoice(preview);
+          selection = await requestBudgetChoice(preview, runId, snapshotHash);
           if (selection === "edit") {
             clearIntakeApproval();
             $("assess-button").disabled = !latestDiscoveryContext?.sourceIngestion?.parsedCount;

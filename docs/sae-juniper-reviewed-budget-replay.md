@@ -21,6 +21,25 @@ With explicit test ceilings, the one-dispute transcript completed 26 injected ca
 node --test --test-name-pattern='Juniper reviewed budget.*full scope' test/sae-step-a-planning.test.js
 ```
 
+## Reduced-scope stage timing
+
+The zero-extra forecast for seven planned primary batches reserves an independent dispute path for seven possible claims. Its 39 calls, 804,431 reserved tokens and 790 seconds fit the whole-run default caps. Verification and adjudication exceed their stage caps because their elapsed clocks include work by other stages.
+
+| Stage | Own attempts | Work by other stages inside the span | Elapsed span | Default cap | Shortfall |
+|---|---:|---|---:|---:|---:|
+| Verification | 240 s | 135 s domain extraction, 140 s rescans, 120 s adjudication | 635 s | 600 s | 35 s |
+| Adjudication | 140 s | 120 s rescans, 180 s claim verification and rechecks | 440 s | 300 s | 140 s |
+
+Verification opens at the solution-fact check and ends at the final claim recheck. Its span includes all seven rescans and the first six adjudications. The adjudication span begins after the first claim's recheck and includes the six later claim reviews up to and including their adjudications. Summing the stage spans would count overlapping time twice.
+
+The pinned replay uses one injected dispute and one second per attempt. Its verification clock spans 11 seconds, including three seconds for its own calls and eight for domain assessment. Its single adjudication takes one second. Under the reviewed test ceilings, the replay locks the exact cited evidence with three independent providers, fact-checks the narrative and retains the incomplete source-coverage gate. The replay verifies that response path. The table describes the seven-dispute forecast rather than measured provider latency.
+
+A test-only schedule can examine grouping primary checks, rescans, rechecks and adjudications while keeping each claim's dependencies. With the same modeled attempt durations and no additional parallelism, that order would bring verification to 515 seconds and adjudication to 140 seconds within the same 790-second run. Before considering a runtime change, verify that the schedule preserves exact citations, independent provider selection, protected review time and the outcomes already locked when a later attempt is interrupted. [Stage timing model](sae-interleaved-dispute-timing.md)
+
+```bash
+node --test --test-name-pattern='Juniper reviewed budget.*reduced scope' test/sae-step-a-planning.test.js
+```
+
 ## Original paired replay
 
 The following tables record the original forecast. Corrected stage spans require higher verification and adjudication ceilings for reduced scope, even with zero extra attempts. [Corrected stage-span forecast](sae-interleaved-dispute-timing.md#rechecked-budget-scenarios)

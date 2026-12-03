@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
 import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "../src/cognitive/budget-review.js";
+import { CLAIM_REVIEW_STEPS } from "../src/cognitive/claim-review-timing.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
 import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainExecutionWorkHash, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
 import { DOMAIN_GAP_PLANNING_PURPOSE, DOMAIN_LOCAL_REREAD_PURPOSE, executeDomainGapReread, planDomainGapRetrieval } from "../src/cognitive/domain-gap-planner.js";
@@ -313,6 +314,47 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
     for (const key of ["calls", "tokens", "elapsedMs"]) {
       assert.ok(actual[key] <= forecast[key], `${stage} ${key}: used ${actual[key]}, forecast ${forecast[key]}`);
     }
+  }
+  if (reduced) {
+    const { claimBound } = preview;
+    const { PRIMARY, RESCAN, RECHECK, ADJUDICATION } = CLAIM_REVIEW_STEPS;
+    const forecastTiming = {
+      VERIFICATION: {
+        ownMs: 30_000 + claimBound * (PRIMARY.elapsedMs + RECHECK.elapsedMs),
+        interleavedMs: {
+          DOMAIN_ASSESSMENT: plan.feasibility.targetDomainMs + claimBound * RESCAN.elapsedMs,
+          ADJUDICATION: (claimBound - 1) * ADJUDICATION.elapsedMs
+        }
+      },
+      ADJUDICATION: {
+        ownMs: claimBound * ADJUDICATION.elapsedMs,
+        interleavedMs: {
+          DOMAIN_ASSESSMENT: (claimBound - 1) * RESCAN.elapsedMs,
+          VERIFICATION: (claimBound - 1) * (PRIMARY.elapsedMs + RECHECK.elapsedMs)
+        }
+      }
+    };
+    const replayTiming = {};
+    for (const [role, { ownMs, interleavedMs }] of Object.entries(forecastTiming)) {
+      const { elapsedMs } = scenario.required.stages[role];
+      const stageCapMs = defaultPreview.limits.defaults.stages[role].elapsedMs;
+      assert.equal(ownMs + Object.values(interleavedMs).reduce((sum, duration) => sum + duration, 0), elapsedMs);
+      assert.ok(ownMs < stageCapMs && elapsedMs > stageCapMs, role);
+
+      const stageAttempts = attempts.filter((attempt) => attempt.role === role);
+      const stageSpan = attempts.slice(attempts.indexOf(stageAttempts[0]), attempts.indexOf(stageAttempts.at(-1)) + 1);
+      const stageMsByRole = {};
+      for (const attempt of stageSpan) {
+        stageMsByRole[attempt.role] = (stageMsByRole[attempt.role] ?? 0) + attempt.finishMs - attempt.startMs;
+      }
+      assert.equal(Object.values(stageMsByRole).reduce((sum, duration) => sum + duration, 0), byStage[role].elapsedMs);
+      replayTiming[role] = stageMsByRole;
+    }
+    assert.deepEqual(replayTiming, {
+      VERIFICATION: { VERIFICATION: 3_000, DOMAIN_ASSESSMENT: 8_000 },
+      ADJUDICATION: { ADJUDICATION: 1_000 }
+    });
+    t.diagnostic(JSON.stringify({ reducedScopeTiming: { claimBound, forecastTiming, replayTiming } }));
   }
   t.diagnostic(JSON.stringify({ scope, batchCount: planned.length, forecast: scenario.required, observed, byStage,
     previewStatuses: defaultPreview.scenarios.map(({ id, status, defaultShortfalls }) => ({ id, status, defaultShortfalls })),

@@ -1697,8 +1697,15 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
   $("budget-review-partial-scope").replaceChildren(...(partial ? [partial] : []));
   function showOption() {
     const scenario = selectedScenario();
-    const message = [budgetScenarioOutcome(scenario), `${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`];
-    if (scenario.extraAttempts < preview.scenarios.at(-1).extraAttempts) message.push("This choice limits recovery attempts. Work left open will be reported as incomplete.");
+    const message = [budgetScenarioOutcome(scenario)];
+    if (scenario.status === "BLOCKED") {
+      if (eligible.length) message.push("Select an available scenario.");
+      message.push(partial ? "Edit Intake or review a partial scope." : "Edit Intake to review a different source selection.");
+    } else {
+      if (scenario.status === "HIGHER_BUDGET_REQUIRED") message.push("Approve the offered caps to continue.");
+      if (scenario.extraAttempts < preview.scenarios.at(-1).extraAttempts) message.push("This choice limits recovery attempts. Work left open will be reported as incomplete.");
+    }
+    message.push(`${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`);
     if (preview.unboundItemCount) message.push(`${preview.unboundItemCount} items lack a local evidence binding.`);
     for (const { domain, reason, itemCount } of preview.batchesBlocked) message.push(`Domain ${domain}, ${itemCount} items · ${label(reason)}`);
     $("budget-review-status").textContent = message.join(" · ");

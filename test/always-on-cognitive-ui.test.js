@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { renderBudgetDomainWork, renderPartialBudgetReview } from "../public/budget-review-work.js";
+import { renderBudgetDomainWork, renderBudgetScenarioDetails, renderPartialBudgetReview } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -79,6 +79,36 @@ const interactiveNode = (...args) => Object.assign(node(...args), {
   isConnected: true, setAttribute() {}, focus() {},
   addEventListener(event, handler) { this[event] = handler; },
   replaceChildren(...children) { this.children = children; }
+});
+
+test("reviewed budget explains reduced Juniper's stage-only time shortfalls before the table", () => {
+  const run = { calls: 39, tokens: 804431, elapsedMs: 790000 };
+  const verification = { calls: 15, tokens: 199856, elapsedMs: 635000 };
+  const adjudication = { calls: 7, tokens: 119777, elapsedMs: 440000 };
+  const required = { run, stages: { VERIFICATION: verification, ADJUDICATION: adjudication } };
+  const defaults = { run: { calls: 180, tokens: 1500000, elapsedMs: 900000 }, stages: {
+    VERIFICATION: { calls: 160, tokens: 500000, elapsedMs: 600000 }, ADJUDICATION: { calls: 32, tokens: 200000, elapsedMs: 300000 }
+  } };
+  const scenario = { required, offeredLimits: null, defaultShortfalls: [
+    { scope: "VERIFICATION", metric: "elapsedMs", required: 635000, limit: 600000 },
+    { scope: "ADJUDICATION", metric: "elapsedMs", required: 440000, limit: 300000 }
+  ] };
+  const [wholeRun, shortfalls, clock, , table] = renderBudgetScenarioDetails(node, scenario, { defaults, maxima: defaults });
+  assert.match(wholeRun.textContent, /Whole-run estimates fit default caps/);
+  assert.match(shortfalls.textContent, /Verification needs 635 s.*default cap 600 s/);
+  assert.match(shortfalls.textContent, /Adjudication needs 440 s.*default cap 300 s/);
+  assert.match(clock.textContent, /Stage time includes work by other stages/);
+  assert.match(table.textContent, /790 s \/ 900 s/);
+  assert.doesNotMatch(table.textContent, /offered/);
+
+  const offeredLimits = { run: defaults.run, stages: { VERIFICATION: { ...defaults.stages.VERIFICATION, elapsedMs: 635000 },
+    ADJUDICATION: { ...defaults.stages.ADJUDICATION, elapsedMs: 440000 } } };
+  const offered = renderBudgetScenarioDetails(node, { ...scenario, offeredLimits }, { defaults, maxima: offeredLimits }).at(-1).textContent;
+  assert.match(offered, /635 s \/ 600 s · offered 635 s/);
+  assert.match(offered, /440 s \/ 300 s · offered 440 s/);
+  const runShortfall = { scope: "RUN", metric: "elapsedMs", required: 970000, limit: 900000 };
+  const both = renderBudgetScenarioDetails(node, { ...scenario, defaultShortfalls: [runShortfall, ...scenario.defaultShortfalls] }, { defaults, maxima: defaults });
+  assert.ok(both.every(({ textContent }) => !textContent.includes("Whole-run estimates fit")));
 });
 
 test("budget review presents server batch dispositions, token estimates and omission reasons", () => {

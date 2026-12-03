@@ -24,6 +24,25 @@ The preview groups primary claim checks, rescans, rechecks, and adjudications by
 
 Default caps allow both claims to finish in this fixture. The corrected preview uses the same claim order and exactly matches every simulated span. An approval from the prior forecast fails the preview-hash check when the stage spans change.
 
+## Grouped review experiment
+
+The test reorders the two-dispute replay's recorded attempts by review operation while preserving the original order within each claim. It applies the runtime's deterministic finding lock to the verification records available by each simulated cutoff. The grouped simulation keeps the source-unit IDs, exact quotes and independent providers. With every attempt completed, it produces the same two locked findings as the per-claim replay.
+
+| Measure | Current per-claim order | Grouped simulation |
+|---|---:|---:|
+| Whole run | 395 s | 395 s |
+| Domain assessment span | 195 s | 160 s |
+| Verification span | 240 s | 220 s |
+| Adjudication span | 90 s | 40 s |
+| First finding eligible to lock | 235 s | 285 s |
+| Findings eligible to lock at 250 s | 1 | 0 |
+
+Both orders use 14 calls. A second replay runs the current pipeline and injects a provider timeout at the second claim's primary verification, ending that attempt at 250 seconds on the injected clock. The assessment retains the first locked finding and its evidence. It marks the second claim not verifiable and withholds generated narrative while the deterministic summary still references the retained finding. No fallback reaches transport under the zero-extra allowance.
+
+The grouped simulation still needs 110 seconds of review after the second primary check at 195 seconds, because both claims are open. The existing per-claim calculation at `PRIMARY` with one pending claim reserves 55 seconds. Reusing the serial cursor when counting grouped work would release 55 seconds too early in this example. [Protected review timing](../src/cognitive/claim-review-timing.js)
+
+Full grouping shortens stage spans while delaying the first lock by 50 seconds. Keep the current execution order. A smaller scheduling experiment should prioritize completing earlier claims and verify that the budget reserves time for every open review before work begins on a later claim. The grouped order here is a timing simulation with recorded responses. Provider behavior and restart recovery under a reordered pipeline remain untested.
+
 ## Rechecked budget scenarios
 
 | Fixture and approved test scenario | Domain span, prior → corrected | Verification span, prior → corrected | Adjudication span, prior → corrected | Default decision |

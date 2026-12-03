@@ -1,4 +1,4 @@
-import { invariant } from "../contracts.js";
+import { DOMAINS, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { CLAIM_REVIEW_STEPS } from "./claim-review-timing.js";
 import { buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
@@ -48,6 +48,23 @@ function shortfalls(required, limits) {
 function raisedLimits(defaults, required) {
   const raise = (caps, need) => Object.fromEntries(metrics.map((key) => [key, Math.max(caps[key], need[key])]));
   return { run: raise(defaults.run, required.run), stages: Object.fromEntries(stages.map((stage) => [stage, raise(defaults.stages[stage], required.stages[stage])])) };
+}
+
+function reviewedDomainWork(plan) {
+  return {
+    version: "reviewed-domain-work-1.0.0",
+    mode: "ADAPTIVE",
+    domains: Object.keys(DOMAINS).map((domain) => ({
+      domain,
+      batches: plan.batches.filter((batch) => batch.domain === domain).map(({ id, status, reason, workItemIds, sourceUnitIds, routes }) => {
+        const primary = status === "PLANNED" ? routes[0].normal : null;
+        return { id, status, reason: reason ?? null, workItemIds, sourceUnitIds,
+          primaryAttempt: primary && { estimatedInputTokens: primary.estimatedInputTokens, reservedOutputTokens: primary.reservedOutputTokens },
+          maxRepairInputTokens: routes.length ? Math.max(...routes.map(({ repair }) => repair.estimatedInputTokens)) : null };
+      })
+    })),
+    omissions: plan.omissions.map(({ sourceUnitId, reason }) => ({ sourceUnitId, reason }))
+  };
 }
 
 export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxDomainClaimsPerBatch, domainConcurrency, maxExtraAttempts }) {
@@ -145,8 +162,8 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
     unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
     estimatedResponseDependentWork: true
   };
-  // The full plan hash already binds the work. Changes in scenarios are reflected in the preview hash.
-  return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan) };
+  // planHash already binds these work details. The projection preserves existing preview hashes for queued approvals.
+  return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan), domainWork: reviewedDomainWork(plan) };
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {

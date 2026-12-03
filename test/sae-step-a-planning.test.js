@@ -245,6 +245,14 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
   const batchKey = ({ domain, workItemIds, sourceUnitIds }) => JSON.stringify([domain, workItemIds, sourceUnitIds]);
   const batchesSent = client.requests.filter(({ domain }) => domain);
   assert.deepEqual(batchesSent.map(batchKey).sort(), planned.map(batchKey).sort());
+  const projected = preview.domainWork.domains.flatMap(({ domain, batches }) => batches
+    .filter(({ status }) => status === "PLANNED").map((batch) => ({ domain, ...batch })));
+  const projectedSizing = projected.map((batch) => JSON.stringify([batchKey(batch),
+    batch.primaryAttempt.estimatedInputTokens, batch.primaryAttempt.reservedOutputTokens, batch.maxRepairInputTokens]));
+  const sentSizing = batchesSent.map((batch) => JSON.stringify([batchKey(batch),
+    batch.routes[0].normal.estimatedInputTokens, batch.routes[0].normal.reservedOutputTokens,
+    Math.max(...batch.routes.map(({ repair }) => repair.estimatedInputTokens))]));
+  assert.deepEqual(sentSizing.sort(), projectedSizing.sort());
   for (const [label, objectId] of materialPairs) {
     const sent = batchesSent.some(({ workItemIds, sourceUnitIds }) => workItemIds.includes(objectId) && sourceUnitIds.some((id) => unitLabels.get(id) === label));
     assert.equal(sent, !reduced || !reducedLabels.has(label), `${label}/${objectId}`);

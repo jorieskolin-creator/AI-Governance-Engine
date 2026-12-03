@@ -1113,9 +1113,9 @@ export async function executeCognitiveRun(run, options = {}) {
     if (!adaptivePlan) {
       const rawPackets = rawPacketsForDomain(run, routing.routes, domain, domainStagePacket);
       if (!rawPackets.length) {
-        const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: "NO_EVIDENCE_FOUND", scope: "NO_RELEVANT_EVIDENCE_PACKET" }));
-        stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: domainStagePacket?.signalState ?? "NO_RELEVANT_PACKET", assessedObjectCount: assessmentResults.length });
-        return { domain, status: "COMPLETED", claims: [], assessmentResults };
+        const assessmentResults = workItems.map((item) => ({ objectId: item.objectId, status: "NOT_ATTEMPTED", scope: "NO_RELEVANT_EVIDENCE_PACKET" }));
+        stage(run, `DOMAIN_${domain}`, "COMPLETED", { claimCount: 0, coverage: domainStagePacket?.signalState ?? "NO_RELEVANT_PACKET", assessedObjectCount: 0 });
+        return { domain, status: "COMPLETED", assessmentSkipped: true, claims: [], assessmentResults };
       }
       fixedProfiles = profilesForPackets(policy, "DOMAIN_ASSESSMENT", run, rawPackets, { requireAll: false });
       fixedPackets = packetsForDomain(run, fixedProfiles[0].provider, routing.routes, domain, domainStagePacket);
@@ -1212,6 +1212,7 @@ export async function executeCognitiveRun(run, options = {}) {
   const consolidated = consolidateClaims(domainResults.flatMap((item) => item.claims)); claims = consolidated.claims;
   for (const claim of claims) claimRecords.set(claim.id, claim);
   const coverageMatrix = buildAssessmentCoverageMatrix(knowledge, run.dossier, claims, domainResults);
+  const assessedDomainCount = domainResults.filter(({ status, assessmentSkipped }) => status === "COMPLETED" && !assessmentSkipped).length;
   if (!coverageMatrix.complete) failedStages.push("ASSESSMENT_COVERAGE_INCOMPLETE");
   const domainStepStatus = domainResults.some((item) => item.status !== "COMPLETED") ? "PARTIAL" : "COMPLETED";
   const domainStepDetail = { claimCount: claims.length, coverageComplete: coverageMatrix.complete };
@@ -1318,7 +1319,7 @@ export async function executeCognitiveRun(run, options = {}) {
   const scanner = localScannerArtifacts(run, now);
   const buildProvisional = async () => {
     const lockedEvidence = [...evidenceFromLockedFindings(lockedFindings, sourceUnits, now), ...scanner.evidence];
-    const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount: domainResults.filter((item) => item.status === "COMPLETED").length, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
+    const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
     return assessVerifiedSolution({ runId: run.id, dossier: run.dossier, registeredSources: run.registeredSources, sourceIngestion: run.sourceIngestion, registryFindings: scanner.registryFindings, solutionModel, solutionProfile: run.solutionProfile, declaredDocumentation, declarationComparison, lockedEvidence, lockedFindings, cognitiveCoverage, cognitive: { solutionModel, claims: [...claimRecords.values()], verificationRecords, adjudicatedClaims, unresolvedClaims, lockedFindings, findingLockRecords, coverageMatrix } }, { knowledge, provisional: true });
   };
   let provisional = await buildProvisional(); let synthesis = deterministicNarrative(provisional, lockedFindings); let factCheck = { supported: false, itemResults: [], limitation: "Model synthesis was not completed." }; let factCheckIntegrity = { valid: false }; let synthesisProvider = null;
@@ -1392,7 +1393,7 @@ export async function executeCognitiveRun(run, options = {}) {
     await finishOrchestrationStep(run, "FINAL_FACT_CHECK", factCheckStepStatus, { supported: factCheck.supported, integrityValid: factCheckIntegrity.valid }, onCheckpoint);
   }
 
-  const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount: domainResults.filter((item) => item.status === "COMPLETED").length, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
+  const cognitiveCoverage = { required: true, complete: failedStages.length === 0 && coverageMatrix.complete, failedStages: unique(failedStages), domainCount: Object.keys(DOMAINS).length, assessedDomainCount, claimCount: claimRecords.size, verifiedClaimCount: lockedFindings.length, coverageMatrix };
   const publicationGate = evaluatePublicationGate({ coverageMatrix, findingLockRecords, unresolvedClaims, factCheckIntegrity, narrative: synthesis, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents, reanalysisTrace });
   const locallyRejectedClaimCount = new Set(verificationRecords
     .filter(({ attempt }) => attempt === "LOCAL_EVIDENCE_INTEGRITY" || attempt === "LOCAL_BATCH_EVIDENCE_INTEGRITY")
@@ -1407,9 +1408,9 @@ export async function executeCognitiveRun(run, options = {}) {
     solutionFactIntegrityIssueCount: branches.SOLUTION_FACT_VERIFICATION.completedChecks ? solutionModel.integrityIssues.length : null,
     narrativeFactCheckIntegrityValid: branches.FINAL_FACT_CHECK.completedChecks && !failedStages.includes("FINAL_FACT_CHECK") ? factCheckIntegrity.valid : null
   };
-  // The coverage matrix groups both completed searches and no-packet outcomes under NO_EVIDENCE_FOUND.
+  // Keep the search-scope projection available to report consumers.
   const itemSearchScopes = domainResults.flatMap(({ domain, assessmentResults = [] }) => assessmentResults
-    .filter(({ status }) => status === "NO_EVIDENCE_FOUND")
+    .filter(({ status, scope }) => status === "NO_EVIDENCE_FOUND" || scope === "NO_RELEVANT_EVIDENCE_PACKET")
     .map(({ objectId, scope }) => ({ domain, objectId, scope })));
   const reviewedPartial = partial ? {
     approval: partial.approval,

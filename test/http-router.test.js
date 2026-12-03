@@ -555,6 +555,14 @@ for (const maxCalls of [2, 3]) {
         assert.ok(cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
         assert.deepEqual(cognitive.claimLedger, []);
         assert.deepEqual(cognitive.lockedFindings, []);
+        assert.equal(cognitive.coverage.assessedDomainCount, 0);
+        assert.equal(coverageMatrix.complete, false);
+        assert.equal(coverageMatrix.counts.ASSESSED, 0);
+        assert.equal(coverageMatrix.counts.UNKNOWN, 270);
+        assert.ok(coverageMatrix.entries.every(({ status, evidenceStatus }) =>
+          status === "UNKNOWN" && evidenceStatus === "NO_RELEVANT_EVIDENCE_PACKET"));
+        assert.ok(hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+        assert.ok(result.body.publicationGate.limitations.includes("ASSESSMENT_COVERAGE_INCOMPLETE"));
         assert.equal(cognitive.coverage.verificationTelemetry.branches.FINAL_FACT_CHECK.skipReason, "NO_ELIGIBLE_NARRATIVE_ITEMS");
         assert.match(Object.fromEntries(assessmentStatusRows(result.body))["Evidence coverage"], /No eligible evidence was routed/);
         assert.equal(result.body.recommendation.formalApproval, false);

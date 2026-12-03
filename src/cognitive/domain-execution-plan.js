@@ -68,6 +68,7 @@ function batchRequest(domain, workItems, packets, knowledge, maxClaims) {
 }
 
 export function adaptiveDomainBatchRequest(run, batch, workItems, { knowledge, policy, maxDomainClaimsPerBatch }) {
+  invariant(batch.status === "PLANNED", "Adaptive domain requests require a planned batch");
   const packets = selectedPackets(run, batch.sourceUnitIds);
   const allowed = new Set(batch.routes.map(({ profileId }) => profileId));
   const candidates = policy.candidates(DOMAIN_STAGE, { allowedProviders: sorted(batch.routes.map(({ provider }) => provider)) });
@@ -195,6 +196,32 @@ export function buildOfflineDomainExecutionPlan(run, options) {
 // Approval can change budget caps without changing evidence, routes, or the execution schedule.
 export function domainExecutionWorkHash({ manifestHash, feasibility, ...work }) {
   return sha256({ ...work, domainConcurrency: feasibility.domainConcurrency });
+}
+
+export function buildOfflinePartialDomainProposal(run, { budget = new ModelBudget().view(), ...options }, { expectedWorkPlanHash, deferredBatchIds }) {
+  const fullPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
+  const fullWorkPlanHash = domainExecutionWorkHash(fullPlan);
+  invariant(expectedWorkPlanHash === fullWorkPlanHash, "The full assessment work plan changed before proposing deferrals");
+  invariant(Array.isArray(deferredBatchIds) && deferredBatchIds.length > 0, "Identify at least one batch to defer");
+  const requested = new Set(deferredBatchIds);
+  invariant(requested.size === deferredBatchIds.length, "Deferral batch IDs must be unique");
+  const deferrals = fullPlan.batches.filter(({ id, status }) => status === "PLANNED" && requested.has(id));
+  invariant(deferrals.length === requested.size, "Only existing planned batches can be proposed for deferral");
+
+  const batches = fullPlan.batches.map((batch) => requested.has(batch.id)
+    ? { ...batch, status: "PROPOSED_DEFERRAL", reason: "DEFERRED_BY_SCOPE" }
+    : batch);
+  const identity = { version: "partial-domain-proposal-1.0.0", fullWorkPlanHash, deferredBatchIds: deferrals.map(({ id }) => id) };
+  return {
+    ...identity,
+    proposalHash: sha256(identity),
+    authorizesExecution: false,
+    executionPacketManifestHash: fullPlan.executionPacketManifestHash,
+    acquisitionManifestHash: run.executionPacketManifest.acquisitionManifestHash,
+    batches,
+    fullPlanOmissions: fullPlan.omissions,
+    feasibility: evaluateDomainFeasibility(batches, budget, { domainConcurrency: fullPlan.feasibility.domainConcurrency })
+  };
 }
 
 // A summary can narrow the search, but the approved excerpt itself must state an

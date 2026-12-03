@@ -11,6 +11,7 @@ import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { describeAnalysisAdmissionRejection } from "../public/intake-controls.js";
+import { assessmentStatusRows } from "../public/report.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -493,6 +494,80 @@ async function assertHttpReviewShortfall(adaptive) {
 }
 
 test("HTTP fixed execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(false));
+
+for (const maxCalls of [2, 3]) {
+  test(`HTTP fixed routing keeps a neutral code summary unrouted with a ${maxCalls}-call cap`, async (t) => {
+    const port = await availablePort();
+    const baseUrl = new URL(`http://127.0.0.1:${port}`);
+    const headroom = { VERIFICATION: { calls: 1, tokens: 10000 }, ADJUDICATION: { calls: 1, tokens: 10000 } };
+    const forbidTransport = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
+    const child = spawn(process.execPath, ["--import", maxCalls === 2 ? forbidTransport : emptyAssessmentTransport, "src/server.js"], {
+      cwd: repositoryRoot, stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+        COGNITIVE_MAX_CALLS_PER_RUN: String(maxCalls), COGNITIVE_PROTECTED_REVIEW_HEADROOM: JSON.stringify(headroom),
+        COGNITIVE_QUEUE_POLL_MS: "10", OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+    const exited = once(child, "exit");
+    const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
+    try {
+      await waitUntilHealthy(baseUrl, child);
+      assert.equal((await request(baseUrl, "/api/config")).body.reviewedBudgets, false);
+      const preflight = await post("/api/v2/runs/preflight", {
+        sources: [{ path: "src/card.js", mimeType: "application/javascript", content: 'export const cardColor = () => "amber";' }]
+      });
+      assert.equal(preflight.status, 201);
+      assert.equal(preflight.body.acquisitionDiagnostics.counts.PARSED, 1);
+      const runPath = `/api/v2/runs/${preflight.body.runId}`;
+      const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+      const confirmed = await post(`${runPath}/confirm`, { dossier, resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true } });
+      assert.equal(confirmed.status, 200);
+      const execution = await post(`${runPath}/execute`, { expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash });
+      if (maxCalls === 2) {
+        assert.equal(execution.status, 409);
+        assert.equal(execution.body.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
+        const { minimumCalls, protectedHeadroomByStage, violations } = execution.body.feasibility;
+        assert.deepEqual(minimumCalls, { RUN: 3, SOLUTION_UNDERSTANDING: 1, DOMAIN_ASSESSMENT: 0, SYNTHESIS: 1, FACT_CHECK: 1 });
+        assert.deepEqual(protectedHeadroomByStage, headroom);
+        assert.deepEqual(violations, [{ stage: "RUN", metric: "CALLS", required: 3, limit: 2 }]);
+        assert.equal((await request(baseUrl, runPath)).body.queueAttempt, 0);
+        assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|cognitive_execution_(?:queued|started)/);
+        t.diagnostic(`Admission requires ${minimumCalls.RUN} calls with ${minimumCalls.DOMAIN_ASSESSMENT} domain calls.`);
+      } else {
+        assert.equal(execution.status, 202, JSON.stringify(execution.body));
+        assert.equal(execution.body.queueAttempt, 1);
+        let state;
+        for (let attempt = 0; attempt < 80; attempt++) {
+          state = (await request(baseUrl, runPath)).body;
+          if (["COMPLETED", "FAILED"].includes(state.status)) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(state.status, "COMPLETED", JSON.stringify({ stage: state.stage, code: state.failureCode, error: state.error }));
+        const result = await request(baseUrl, `${runPath}/result`);
+        assert.equal(result.status, 200);
+        const { cognitive, coverageMatrix, hardGates } = result.body;
+        assert.equal(cognitive.budget.maxCalls, maxCalls);
+        assert.equal(cognitive.budget.calls, 2);
+        assert.deepEqual(cognitive.modelExecutionTrace.map(({ schemaName, status }) => [schemaName, status]),
+          [["solution_model", "COMPLETED"], ["readiness_synthesis", "COMPLETED"]]);
+        assert.deepEqual(cognitive.transmissionManifest.map(({ stage }) => stage), ["SOLUTION_UNDERSTANDING", "CONTROLLED_SYNTHESIS"]);
+        assert.ok(cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
+        assert.deepEqual(cognitive.claimLedger, []);
+        assert.deepEqual(cognitive.lockedFindings, []);
+        assert.equal(cognitive.coverage.verificationTelemetry.branches.FINAL_FACT_CHECK.skipReason, "NO_ELIGIBLE_NARRATIVE_ITEMS");
+        assert.match(Object.fromEntries(assessmentStatusRows(result.body))["Evidence coverage"], /No eligible evidence was routed/);
+        assert.equal(result.body.recommendation.formalApproval, false);
+        t.diagnostic(JSON.stringify({ calls: cognitive.budget.calls, estimatedDomainCalls: 0,
+          coverageComplete: coverageMatrix.complete, coverageCounts: coverageMatrix.counts,
+          incompleteAssessmentGate: hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE") }));
+      }
+    } finally {
+      child.kill("SIGTERM");
+      await exited;
+    }
+  });
+}
 
 test("HTTP reviewed budgets reject stale approvals and enforce the approved scenario in the worker", async () => {
   const port = await availablePort();

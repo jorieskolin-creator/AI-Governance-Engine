@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { renderBudgetDomainWork } from "../public/budget-review-work.js";
+import { renderBudgetDomainWork, renderPartialBudgetReview } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -18,6 +18,7 @@ test("the browser assessment workflow starts and waits for the cognitive run", (
   assert.match(app, /\/api\/v2\/runs\/\$\{encodeURIComponent\(runId\)\}\/discover-recheck/);
   assert.match(app, /\/api\/v2\/runs\/\$\{encodeURIComponent\(runId\)\}\/confirm/);
   assert.match(app, /\/api\/v2\/runs\/\$\{encodeURIComponent\(runId\)\}\/execute/);
+  assert.match(app, /await postJson\(`\/api\/v2\/runs\/\$\{encodeURIComponent\(runId\)\}\/execute-partial`, selection\.partialApproval\)/);
   assert.match(app, /waitForRun\(runId\)/);
   assert.doesNotMatch(app, /fetch\("\/api\/assess"/);
 });
@@ -72,7 +73,13 @@ test("GenAI Intake proposals are optional and require an explicit safe-summary r
 });
 
 const node = (tagName, className, text = "") => ({ tagName, className, children: [], append(...children) { this.children.push(...children); },
+  set textContent(value) { text = value; this.children = []; },
   get textContent() { return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join("\n"); } });
+const interactiveNode = (...args) => Object.assign(node(...args), {
+  isConnected: true, setAttribute() {}, focus() {},
+  addEventListener(event, handler) { this[event] = handler; },
+  replaceChildren(...children) { this.children = children; }
+});
 
 test("budget review presents server batch dispositions, token estimates and omission reasons", () => {
   const work = { version: "reviewed-domain-work-1.0.0", mode: "ADAPTIVE", domains: [
@@ -103,6 +110,97 @@ test("budget review presents server batch dispositions, token estimates and omis
   assert.match(content, /Unrouted\n · No local evidence binding\nCTRL-B1\n0 evidence units/);
   assert.match(content, /3 omitted evidence units\nSelected only by blocked batches · 1 unit\nunit-3\nNo local domain binding · 2 units\nunit-4, unit-5/);
   assert.match(renderBudgetDomainWork(node, { ...work, omissions: [] }).textContent, /0 omitted evidence units/);
+});
+
+test("partial budget review selects only planned batches and discards a cleared request", async () => {
+  const preview = { workPlanHash: "full-plan", domainWork: { version: "reviewed-domain-work-1.0.0", domains: [{ domain: "B", batches: [
+    { id: "planned", status: "PLANNED", workItemIds: ["CTRL-B2"], sourceUnitIds: ["unit-1"] },
+    { id: "blocked", status: "BLOCKED", workItemIds: ["CTRL-B4"], sourceUnitIds: ["unit-2"] },
+    { id: "unrouted", status: "NO_ROUTED_EVIDENCE", workItemIds: ["CTRL-B1"], sourceUnitIds: [] }
+  ] }] } };
+  let resolve;
+  const promise = new Promise((complete) => { resolve = complete; });
+  const requests = [];
+  const selections = [];
+  const callbacks = { isCurrent: () => true, onSelectionChange: (selected) => selections.push(selected),
+    requestForecast: (ids) => { requests.push(ids); return promise; } };
+  assert.equal(renderPartialBudgetReview(interactiveNode, { ...preview, workPlanHash: undefined }, callbacks), null);
+  const section = renderPartialBudgetReview(interactiveNode, preview, callbacks);
+  const input = section.children.find(({ tagName }) => tagName === "fieldset").children[1].children[0];
+  const [estimate, clear] = section.children.find(({ className }) => className === "budget-partial-actions").children;
+  assert.match(section.textContent, /CTRL-B2/);
+  assert.doesNotMatch(section.textContent, /CTRL-B4|CTRL-B1/);
+  assert.equal(estimate.disabled, true);
+  input.checked = true;
+  input.change();
+  const pendingRequest = estimate.click();
+  assert.deepEqual(requests, [["planned"]]);
+  assert.equal(estimate.disabled, true);
+  clear.click();
+  resolve({ version: "partial-budget-forecast-1.0.0", authorizesExecution: false, fullWorkPlanHash: "full-plan", deferredBatchIds: ["planned"] });
+  await pendingRequest;
+  assert.deepEqual(selections, [true, false]);
+  assert.equal(input.checked, false);
+  assert.equal(estimate.disabled, true);
+  assert.doesNotMatch(section.textContent, /Estimating|forecast ready|partial forecast changed|Partial budget estimate/i);
+});
+
+test("partial execution approval binds the current deferrals and requires fresh confirmation for each scenario", async () => {
+  const preview = { snapshotHash: "snapshot", packetManifestHash: "packets", workPlanHash: "full-plan",
+    domainWork: { version: "reviewed-domain-work-1.0.0", domains: [{ domain: "B", batches: [
+      { id: "planned-a", status: "PLANNED", workItemIds: ["CTRL-B2"], sourceUnitIds: ["unit-a"] },
+      { id: "planned-b", status: "PLANNED", workItemIds: ["CTRL-B4"], sourceUnitIds: ["unit-b"] }
+    ] }] } };
+  const caps = { run: { calls: 10, tokens: 2000, elapsedMs: 20000 }, stages: {} };
+  const forecast = { version: "partial-budget-forecast-1.0.0", authorizesExecution: false, plannedBatchCount: 1, claimBound: 1,
+    snapshotHash: preview.snapshotHash, fullWorkPlanHash: preview.workPlanHash, packetManifestHash: preview.packetManifestHash,
+    forecastHash: "a".repeat(64), deferredBatchIds: ["planned-a"], holds: {}, batchesBlocked: [],
+    deferredBatches: [{ domain: "B", workItemIds: ["CTRL-B2"], sourceUnitIds: ["unit-a"] }], limits: { defaults: caps, maxima: caps },
+    scenarios: ["NONE", "HALF", "MAXIMUM"].map((id) => ({ id, required: caps, defaultShortfalls: [],
+      status: id === "MAXIMUM" ? "BLOCKED" : "FITS_DEFAULT", candidateLimits: id === "MAXIMUM" ? null : caps })) };
+  const approvals = [];
+  let current = true;
+  const section = renderPartialBudgetReview(interactiveNode, preview, { requestForecast: async () => forecast,
+    onSelectionChange() {}, isCurrent: () => current, onApprove: (approval) => approvals.push(approval) });
+  const [, first, second] = section.children.find(({ tagName }) => tagName === "fieldset").children;
+  first.children[0].checked = true;
+  first.children[0].change();
+  await section.children.find(({ className }) => className === "budget-partial-actions").children[0].click();
+  const form = section.children.at(-1).children[0];
+  const scenario = form.children.find(({ tagName }) => tagName === "select");
+  const [confirm] = form.children.find(({ className }) => className === "budget-partial-confirmation").children;
+  const start = form.children.at(-1);
+  assert.equal(scenario.value, "");
+  assert.equal(start.disabled, true);
+  scenario.value = "NONE";
+  scenario.onchange();
+  confirm.checked = true;
+  confirm.change();
+  assert.equal(start.disabled, false);
+  scenario.value = "MAXIMUM";
+  scenario.onchange();
+  assert.equal(confirm.disabled, true);
+  assert.equal(confirm.checked, false);
+  start.click();
+  scenario.value = "HALF";
+  scenario.onchange();
+  assert.equal(start.disabled, true);
+  start.click();
+  assert.deepEqual(approvals, []);
+  confirm.checked = true;
+  confirm.change();
+  current = false;
+  start.click();
+  current = true;
+  assert.deepEqual(approvals, []);
+  start.click();
+  assert.deepEqual(approvals, [{ confirmed: true, snapshotHash: forecast.snapshotHash, fullWorkPlanHash: forecast.fullWorkPlanHash,
+    forecastHash: forecast.forecastHash, scenarioId: "HALF", deferredBatchIds: forecast.deferredBatchIds }]);
+  second.children[0].checked = true;
+  second.children[0].change();
+  assert.equal(section.children.at(-1).children.length, 0);
+  start.click();
+  assert.equal(approvals.length, 1);
 });
 
 test("Intake shows a scoped project-root review action when a root README competes with a nested project", async () => {

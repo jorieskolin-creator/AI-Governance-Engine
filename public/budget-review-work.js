@@ -128,7 +128,7 @@ export function renderBudgetDomainWork(el, work) {
   return section;
 }
 
-function renderPartialForecast(el, forecast) {
+function renderPartialForecast(el, forecast, onApprove) {
   const result = el("div", "budget-partial-forecast");
   result.append(el("h3", "", "Partial budget estimate"));
   result.append(el("p", "field-hint", `${count(forecast.plannedBatchCount, "retained batch")} · Up to ${count(forecast.claimBound, "claim check")}`));
@@ -145,25 +145,53 @@ function renderPartialForecast(el, forecast) {
   }
   const options = el("select");
   options.id = "partial-budget-scenario";
+  const placeholder = el("option", "", "Select a scenario");
+  placeholder.value = "";
+  options.append(placeholder);
   for (const { id } of forecast.scenarios) {
     const option = el("option", "", budgetScenarioNames[id]);
     option.value = id;
     options.append(option);
   }
+  options.value = "";
   const label = el("label", "", "Partial budget scenario");
   label.htmlFor = options.id;
   const details = el("div");
+  const confirmation = el("input");
+  confirmation.type = "checkbox";
+  const confirmationLabel = el("label", "budget-partial-confirmation");
+  confirmationLabel.append(confirmation, el("span", "", "I approve these deferrals and the selected budget."));
+  const start = el("button", "primary-button", "Start partial assessment");
+  start.type = "button";
+  const selectedScenario = () => forecast.scenarios.find(({ id }) => id === options.value);
+  let confirmedScenarioId;
   function showScenario() {
-    const scenario = forecast.scenarios.find(({ id }) => id === options.value);
-    details.replaceChildren(...renderBudgetScenarioDetails(el, scenario, forecast.limits, scenario.candidateLimits, "candidate"));
+    const scenario = selectedScenario();
+    details.replaceChildren(...(scenario ? renderBudgetScenarioDetails(el, scenario, forecast.limits, scenario.candidateLimits, "candidate") : []));
+    confirmedScenarioId = undefined;
+    confirmation.checked = false;
+    confirmation.disabled = !scenario?.candidateLimits;
+    start.disabled = true;
   }
   options.onchange = showScenario;
+  confirmation.addEventListener("change", () => {
+    confirmedScenarioId = confirmation.checked && !confirmation.disabled ? options.value : undefined;
+    start.disabled = !confirmedScenarioId;
+  });
+  start.addEventListener("click", () => {
+    const scenario = selectedScenario();
+    if (!scenario?.candidateLimits || !confirmation.checked || confirmedScenarioId !== scenario.id) return;
+    const { snapshotHash, fullWorkPlanHash, forecastHash, deferredBatchIds } = forecast;
+    onApprove({ confirmed: true, snapshotHash, fullWorkPlanHash, forecastHash, scenarioId: scenario.id, deferredBatchIds });
+  });
   showScenario();
-  result.append(label, options, details);
+  result.append(label, options, details,
+    el("p", "field-hint", "Deferred criteria remain unassessed. Deferring a mandatory criterion prevents a favorable readiness recommendation."),
+    confirmationLabel, start);
   return result;
 }
 
-export function renderPartialBudgetReview(el, preview, { requestForecast, isCurrent, onSelectionChange }) {
+export function renderPartialBudgetReview(el, preview, { requestForecast, isCurrent, onSelectionChange, onApprove }) {
   if (!preview.workPlanHash || preview.domainWork?.version !== "reviewed-domain-work-1.0.0") return null;
   const planned = preview.domainWork.domains.flatMap(({ domain, batches }) => batches
     .filter(({ status }) => status === "PLANNED").map((batch) => ({ domain, ...batch })));
@@ -223,11 +251,16 @@ export function renderPartialBudgetReview(el, preview, { requestForecast, isCurr
       if (forecast.version !== "partial-budget-forecast-1.0.0" || forecast.authorizesExecution !== false
         || forecast.snapshotHash !== preview.snapshotHash || forecast.fullWorkPlanHash !== preview.workPlanHash
         || forecast.packetManifestHash !== preview.packetManifestHash
+        || !/^[a-f0-9]{64}$/.test(forecast.forecastHash)
         || JSON.stringify(forecast.deferredBatchIds) !== JSON.stringify(deferredBatchIds)) {
         throw new Error("The partial forecast changed. Reopen budget review and try again.");
       }
-      result.append(renderPartialForecast(el, forecast));
-      status.textContent = "Partial forecast ready. Clear deferrals to return to full-scope approval.";
+      result.append(renderPartialForecast(el, forecast, (approval) => {
+        if (awaiting()) onApprove(approval);
+      }));
+      status.textContent = forecast.scenarios.some(({ candidateLimits }) => candidateLimits)
+        ? "Review the deferrals and select a partial budget scenario."
+        : "No budget scenario is available for this scope.";
     } catch (error) {
       if (awaiting()) status.textContent = error.message;
     } finally {

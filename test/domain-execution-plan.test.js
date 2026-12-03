@@ -14,7 +14,7 @@ import { confirmPreflightDossier, createPreflight } from "../src/cognitive/prefl
 import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
 import { ModelBudget, renderProviderAttempt } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
-import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "../src/cognitive/budget-review.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, modelBudgetForReview } from "../src/cognitive/budget-review.js";
 import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
@@ -380,6 +380,11 @@ test("an oversized material evidence group is blocked, not trimmed to fit", asyn
   assert.deepEqual(retainedBlock.batches.find(({ id }) => id === batch.id), batch);
   assert.ok(retainedBlock.feasibility.issues.includes("DOMAIN_REQUEST_TOO_LARGE"));
   assert.throws(() => buildOfflinePartialDomainProposal(run, options, { expectedWorkPlanHash, deferredBatchIds: [batch.id] }), /existing planned batches/);
+  const forecast = buildOfflinePartialBudgetForecast(run, { ...options, limits: budgetReviewLimits(budget), maxExtraAttempts: 0 }, {
+    expectedWorkPlanHash, deferredBatchIds: retainedBlock.deferredBatchIds
+  });
+  assert.ok(forecast.batchesBlocked.some(({ domain, reason }) => domain === "B" && reason === "DOMAIN_REQUEST_TOO_LARGE"));
+  assert.ok(forecast.scenarios.every(({ status, candidateLimits }) => status === "BLOCKED" && candidateLimits === null));
 });
 
 test("lack of three authorized independent providers blocks batches without hiding evidence", async () => {
@@ -910,6 +915,69 @@ test("reviewed scenarios price the costliest attempts, offer bounded caps, and b
     domainConcurrency: 1, expectedWorkPlanHash: workPlanHash, transport: () => { transportCalls++; }
   }), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
   assert.equal(transportCalls, 0);
+});
+
+test("offline partial budget forecasts price retained batches and their independent review", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline forecast cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const budget = new ModelBudget().view();
+  const options = { ...fixture, budget, limits: budgetReviewLimits(budget), maxDomainClaimsPerBatch: 2, maxExtraAttempts: 4 };
+  const full = buildBudgetReview(run, options);
+  const planned = full.domainWork.domains.flatMap(({ batches }) => batches.filter(({ status }) => status === "PLANNED"));
+  const retention = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  const second = planned.find(({ id }) => id !== retention.id);
+  const selection = { expectedWorkPlanHash: full.workPlanHash, deferredBatchIds: planned.filter(({ id }) => ![retention.id, second.id].includes(id)).map(({ id }) => id) };
+  const proposal = buildOfflinePartialDomainProposal(run, options, selection);
+  const forecast = buildOfflinePartialBudgetForecast(run, options, selection);
+  assert.equal(forecast.proposalHash, proposal.proposalHash);
+  assert.equal(forecast.fullWorkPlanHash, full.workPlanHash);
+  assert.equal(forecast.packetManifestHash, full.packetManifestHash);
+  assert.deepEqual(forecast.deferredBatchIds, proposal.deferredBatchIds);
+  assert.equal(forecast.plannedBatchCount, 2);
+  assert.equal(forecast.claimBound, 4);
+  assert.equal(forecast.unboundItemCount, full.unboundItemCount);
+  assert.equal(forecast.authorizesExecution, false);
+
+  const [none, half, max] = forecast.scenarios;
+  assert.deepEqual(forecast.scenarios.map(({ extraAttempts }) => extraAttempts), [0, 2, 4]);
+  assert.equal(full.scenarios[0].status, "BLOCKED");
+  assert.equal(none.status, "FITS_DEFAULT");
+  assert.deepEqual(none.candidateLimits, full.limits.defaults);
+  assert.equal(half.required.run.calls - none.required.run.calls, 2);
+  assert.equal(max.required.run.calls - none.required.run.calls, 4);
+  const { stages } = none.required;
+  assert.deepEqual(stages.SOLUTION_UNDERSTANDING, full.scenarios[0].required.stages.SOLUTION_UNDERSTANDING);
+  const verifyInput = Math.max(3_500, retention.primaryAttempt.estimatedInputTokens, second.primaryAttempt.estimatedInputTokens);
+  const outputFor = (role) => Math.max(...fixture.policy.profiles.filter((profile) => profile.role === role).map(({ maxOutputTokens }) => maxOutputTokens));
+  const verificationHold = 4 * (verifyInput + outputFor("VERIFICATION"));
+  const adjudicationHold = 4 * (verifyInput + 2_000 + outputFor("ADJUDICATION"));
+  assert.deepEqual(forecast.holds, { VERIFICATION: { calls: 4, tokens: verificationHold }, ADJUDICATION: { calls: 4, tokens: adjudicationHold } });
+  assert.equal(stages.VERIFICATION.calls, 9); // Opening fact check, then verification and recheck for each claim.
+  assert.equal(stages.ADJUDICATION.tokens, adjudicationHold);
+  assert.equal(stages.DOMAIN_ASSESSMENT.calls, 6);
+  assert.equal(stages.DOMAIN_ASSESSMENT.tokens, proposal.feasibility.primaryTokens + 4 * (verifyInput + 1_000 + outputFor("DOMAIN_ASSESSMENT")));
+  assert.equal(none.required.run.elapsedMs, 165_000 + proposal.feasibility.targetDomainMs + 4 * 70_000);
+
+  const { forecastHash, ...payload } = forecast;
+  assert.equal(sha256(payload), forecastHash);
+  assert.deepEqual(buildOfflinePartialBudgetForecast(run, options, { ...selection, deferredBatchIds: [...selection.deferredBatchIds].reverse() }), forecast);
+  const changedScope = buildOfflinePartialBudgetForecast(run, options, { ...selection, deferredBatchIds: [...selection.deferredBatchIds, second.id] });
+  assert.notEqual(changedScope.forecastHash, forecastHash);
+  const tighter = new ModelBudget({ maxCalls: 21 }).view();
+  const raised = budgetReviewLimits(tighter, { run: { calls: none.required.run.calls } });
+  const limited = buildOfflinePartialBudgetForecast(run, { ...options, budget: tighter, limits: raised }, selection);
+  assert.equal(limited.proposalHash, forecast.proposalHash);
+  assert.notEqual(limited.forecastHash, forecastHash);
+  assert.equal(limited.scenarios[0].status, "HIGHER_BUDGET_REQUIRED");
+  assert.equal(limited.scenarios[0].candidateLimits.run.calls, none.required.run.calls);
+  assert.deepEqual(limited.scenarios[0].defaultShortfalls, [{ scope: "RUN", metric: "calls", required: none.required.run.calls, limit: 21 }]);
+  assert.equal(limited.scenarios[1].candidateLimits, null);
+  assert.throws(() => buildOfflinePartialBudgetForecast(run, options, { ...selection, expectedWorkPlanHash: "stale" }), /work plan changed/);
+  assert.throws(() => approvedBudgetScenario(forecast, forecastHash, "NONE"), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  assert.throws(() => approvedBudgetScenario(forecast, undefined, "NONE"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  assert.doesNotMatch(JSON.stringify(forecast), /SOURCE_PACKET|INSERT INTO|session-store\.js|bodyHash/);
+  assert.equal(fetch.mock.callCount(), 0);
+  t.diagnostic(`Zero-extra budget, full to partial: ${full.scenarios[0].required.run.calls} to ${none.required.run.calls} calls, ${full.scenarios[0].required.run.tokens} to ${none.required.run.tokens} reserved tokens, ${full.scenarios[0].required.run.elapsedMs / 1_000}s to ${none.required.run.elapsedMs / 1_000}s modeled elapsed`);
 });
 
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {

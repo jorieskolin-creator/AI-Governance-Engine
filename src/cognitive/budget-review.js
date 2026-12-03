@@ -1,7 +1,7 @@
 import { DOMAINS, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { CLAIM_REVIEW_STEPS } from "./claim-review-timing.js";
-import { buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
+import { buildOfflineDomainExecutionPlan, buildOfflinePartialDomainProposal, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { measureReviewedOpening } from "./pipeline.js";
 import { ModelBudget } from "./provider-client.js";
 
@@ -67,9 +67,8 @@ function reviewedDomainWork(plan) {
   };
 }
 
-export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxDomainClaimsPerBatch, domainConcurrency, maxExtraAttempts }) {
+function forecastPlanBudget(run, plan, { policy, knowledge, limits, maxDomainClaimsPerBatch, maxExtraAttempts }) {
   invariant(Number.isSafeInteger(maxExtraAttempts) && maxExtraAttempts >= 0, "Invalid reviewed additional-attempt allowance");
-  const plan = buildOfflineDomainExecutionPlan(run, { policy, knowledge, budget, maxDomainClaimsPerBatch, domainConcurrency });
   const planned = plan.batches.filter(({ status }) => status === "PLANNED");
   const batchesBlocked = plan.batches.filter(({ status }) => status === "BLOCKED").map(({ domain, reason, workItemIds }) => ({ domain, reason, itemCount: workItemIds.length }));
   const claimBound = planned.length * maxDomainClaimsPerBatch;
@@ -154,16 +153,36 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
       status: batchesBlocked.length || maximumShortfalls.length ? "BLOCKED" : defaultShortfalls.length ? "HIGHER_BUDGET_REQUIRED" : "FITS_DEFAULT",
       offeredLimits: batchesBlocked.length || maximumShortfalls.length ? null : raisedLimits(limits.defaults, required) };
   });
-  const preview = {
-    version: "budget-review-1.0.0", runId: run.id, snapshotHash: run.approvedIntake.snapshotHash,
+  return {
+    runId: run.id, snapshotHash: run.approvedIntake.snapshotHash,
     packetManifestHash: run.executionPacketManifest.manifestHash, comparisonHash: sha256(run.declarationComparison ?? null),
-    planHash: plan.manifestHash, routeHash: sha256(policy.profiles), knowledgeHash: knowledge.manifestHash,
+    routeHash: sha256(policy.profiles), knowledgeHash: knowledge.manifestHash,
     limits, scenarios, holds, batchesBlocked, claimBound, plannedBatchCount: planned.length,
     unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
     estimatedResponseDependentWork: true
   };
+}
+
+export function buildBudgetReview(run, options) {
+  const plan = buildOfflineDomainExecutionPlan(run, options);
+  const preview = { version: "budget-review-1.0.0", ...forecastPlanBudget(run, plan, options), planHash: plan.manifestHash };
   // planHash already binds these work details. The projection preserves existing preview hashes for queued approvals.
   return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan), domainWork: reviewedDomainWork(plan) };
+}
+
+export function buildOfflinePartialBudgetForecast(run, options, selection) {
+  const proposal = buildOfflinePartialDomainProposal(run, options, selection);
+  const { scenarios, ...estimates } = forecastPlanBudget(run, proposal, options);
+  const forecast = {
+    version: "partial-budget-forecast-1.0.0",
+    authorizesExecution: false,
+    proposalHash: proposal.proposalHash,
+    fullWorkPlanHash: proposal.fullWorkPlanHash,
+    deferredBatchIds: proposal.deferredBatchIds,
+    ...estimates,
+    scenarios: scenarios.map(({ offeredLimits, ...scenario }) => ({ ...scenario, candidateLimits: offeredLimits }))
+  };
+  return { ...forecast, forecastHash: sha256(forecast) };
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {

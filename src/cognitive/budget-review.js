@@ -179,6 +179,8 @@ export function buildOfflinePartialBudgetForecast(run, options, selection) {
     proposalHash: proposal.proposalHash,
     fullWorkPlanHash: proposal.fullWorkPlanHash,
     deferredBatchIds: proposal.deferredBatchIds,
+    deferredBatches: proposal.batches.filter(({ status }) => status === "PROPOSED_DEFERRAL")
+      .map(({ id, domain, status, reason, workItemIds, sourceUnitIds }) => ({ id, domain, status, reason, workItemIds, sourceUnitIds })),
     ...estimates,
     scenarios: scenarios.map(({ offeredLimits, ...scenario }) => ({ ...scenario, candidateLimits: offeredLimits }))
   };

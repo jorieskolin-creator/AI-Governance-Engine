@@ -198,15 +198,21 @@ export function domainExecutionWorkHash({ manifestHash, feasibility, ...work }) 
   return sha256({ ...work, domainConcurrency: feasibility.domainConcurrency });
 }
 
+function invalidDeferralSelection(message) {
+  return Object.assign(new Error(message), { statusCode: 422, failureCode: "PARTIAL_SCOPE_SELECTION_INVALID" });
+}
+
 export function buildOfflinePartialDomainProposal(run, { budget = new ModelBudget().view(), ...options }, { expectedWorkPlanHash, deferredBatchIds }) {
+  if (!Array.isArray(deferredBatchIds) || !deferredBatchIds.length) throw invalidDeferralSelection("Identify at least one batch to defer");
+  const requested = new Set(deferredBatchIds);
+  if (requested.size !== deferredBatchIds.length) throw invalidDeferralSelection("Deferral batch IDs must be unique");
   const fullPlan = buildOfflineDomainExecutionPlan(run, { ...options, budget });
   const fullWorkPlanHash = domainExecutionWorkHash(fullPlan);
-  invariant(expectedWorkPlanHash === fullWorkPlanHash, "The full assessment work plan changed before proposing deferrals");
-  invariant(Array.isArray(deferredBatchIds) && deferredBatchIds.length > 0, "Identify at least one batch to defer");
-  const requested = new Set(deferredBatchIds);
-  invariant(requested.size === deferredBatchIds.length, "Deferral batch IDs must be unique");
+  if (expectedWorkPlanHash !== fullWorkPlanHash) {
+    throw Object.assign(new Error("The full assessment work plan changed before proposing deferrals"), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+  }
   const deferrals = fullPlan.batches.filter(({ id, status }) => status === "PLANNED" && requested.has(id));
-  invariant(deferrals.length === requested.size, "Only existing planned batches can be proposed for deferral");
+  if (deferrals.length !== requested.size) throw invalidDeferralSelection("Only existing planned batches can be proposed for deferral");
 
   const batches = fullPlan.batches.map((batch) => requested.has(batch.id)
     ? { ...batch, status: "PROPOSED_DEFERRAL", reason: "DEFERRED_BY_SCOPE" }

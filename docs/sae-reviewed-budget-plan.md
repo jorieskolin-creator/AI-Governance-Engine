@@ -35,6 +35,10 @@ The offline partial-budget forecast uses the same scheduler and default and maxi
 
 `forecastHash` binds the exact proposal, intake, eligible routes, Knowledge Base and forecast. `candidateLimits` describes the budget that fits a scenario. Partial forecasts carry `authorizesExecution: false` and use a separate identity from the full-scope approval preview. The later approval flow must bind the operator's selection to the exact forecast before queueing.
 
+With reviewed budgets enabled, `POST /api/v2/runs/{runId}/partial-budget-review` accepts `expectedSnapshotHash` and `expectedWorkPlanHash` from the full review and an explicit `deferredBatchIds` list. The response includes the forecast and `deferredBatches` with each batch's criterion and opaque evidence IDs. It uses the same access and confirmed Intake checks as the full review. A stale snapshot or full work plan returns `409`. Invalid deferral selections return `422` with `PARTIAL_SCOPE_SELECTION_INVALID`.
+
+Partial review is read-only and prospective. It makes no provider calls and creates no queue or approval state. The execute endpoint rejects partial review fields and forecast hashes as approval inputs. Full-scope review and execution continue to use their existing preview hash and recovery scenario.
+
 In the offline Landing fixture, retaining two batches and a bound of four claims reduced the zero-extra estimate from 103 to 22 calls, from 2,074,403 to 460,977 reserved tokens and from 1,930 to 490 seconds. These are modeled costs for one explicit selection.
 
 The coverage fixture records proposed deferrals as `NOT_ATTEMPTED` with `DEFERRED_BY_SCOPE` to test the outcome of an approved deferral. Mandatory items retain `UNKNOWN` coverage. The existing incomplete-assessment gate requires human review for earlier stages and blocks a deployment recommendation.

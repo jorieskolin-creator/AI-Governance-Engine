@@ -9,7 +9,7 @@ import { validateExecutionApproval } from "./cognitive/contracts.js";
 import { confirmPreflightDossier, createPreflight, publicDiscoveryView, publicPreflightView, validateExecutionPacketManifest } from "./cognitive/preflight.js";
 import { assertCognitiveFeasibility, checkCognitiveAdmission, executeCognitiveRun } from "./cognitive/pipeline.js";
 import { ModelBudget } from "./cognitive/provider-client.js";
-import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "./cognitive/budget-review.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, modelBudgetForReview } from "./cognitive/budget-review.js";
 import { acquisitionAssistancePolicy, MODEL_POLICY_VIEW_VERSION, modelPolicy, modelPolicyReadiness, publicModelPolicy, publicModelRoleSlots, requiredGovernanceProviders } from "./cognitive/model-policy.js";
 import { createRunStore } from "./cognitive/run-persistence.js";
 import { recheckDiscovery } from "./cognitive/discovery-recheck.js";
@@ -213,9 +213,13 @@ function configuredBudgetReview() {
   return { maxExtraAttempts, limits: budgetReviewLimits(newExecutionBudget().view(), overrides) };
 }
 
-function buildRunBudgetReview(run, policy) {
+function currentBudgetReviewOptions(policy) {
   if (!reviewedBudgetOptions) throw Object.assign(new Error("Reviewed budgets are unavailable in this configuration."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
-  return buildBudgetReview(run, { ...reviewedBudgetOptions, ...domainExecutionOptions, knowledge, policy, budget: newExecutionBudget().view() });
+  return { ...reviewedBudgetOptions, ...domainExecutionOptions, knowledge, policy, budget: newExecutionBudget().view() };
+}
+
+function buildRunBudgetReview(run, policy) {
+  return buildBudgetReview(run, currentBudgetReviewOptions(policy));
 }
 
 function verifiedExecutionIntake(run, expectedSnapshotHash) {
@@ -796,7 +800,7 @@ const server = http.createServer(async (request, response) => {
         }
       } finally { await runStore.releaseLease(run.id); }
     }
-    const budgetReviewMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/budget-review$/);
+    const budgetReviewMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/(budget-review|partial-budget-review)$/);
     if (request.method === "POST" && budgetReviewMatch) {
       if (!reviewedBudgetOptions) return sendJson(response, 404, { error: "Reviewed budgets are unavailable in this configuration." });
       const input = await readJson(request);
@@ -806,7 +810,12 @@ const server = http.createServer(async (request, response) => {
       return await withIntakeMutation(run, () => {
         verifiedExecutionIntake(run, input.expectedSnapshotHash);
         const policy = modelPolicy();
-        return sendJson(response, 200, buildRunBudgetReview(prospectiveExecution(run, policy), policy));
+        const execution = prospectiveExecution(run, policy);
+        if (budgetReviewMatch[2] === "partial-budget-review") {
+          const { expectedWorkPlanHash, deferredBatchIds } = input;
+          return sendJson(response, 200, buildOfflinePartialBudgetForecast(execution, currentBudgetReviewOptions(policy), { expectedWorkPlanHash, deferredBatchIds }));
+        }
+        return sendJson(response, 200, buildRunBudgetReview(execution, policy));
       });
     }
     const executeMatch = url.pathname.match(/^\/api\/v2\/runs\/([^/]+)\/execute$/);
@@ -815,6 +824,9 @@ const server = http.createServer(async (request, response) => {
       const run = await runStore.get(executeMatch[1]);
       if (!run) return sendJson(response, 404, { error: "Run not found or expired" });
       if (run.sourceIngestion?.repositoryScope && input?.expectedSnapshotHash === undefined) return sendJson(response, 409, { error: "The reviewed source selection requires its expected approved Intake snapshot hash" });
+      if (input?.deferredBatchIds !== undefined || input?.forecastHash !== undefined || input?.proposalHash !== undefined) {
+        throw Object.assign(new Error("Partial scope is available for review only. Review the full assessment budget to start analysis."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+      }
       await withIntakeMutation(run, () => enqueueCognitiveRun(run, request, input ?? {}));
       logOperational("INFO", "cognitive_execution_queued", { requestId, runId: run.id, runStatus: run.status, runStage: run.stage });
       dispatchQueuedRunsSafely();

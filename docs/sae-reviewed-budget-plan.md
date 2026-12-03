@@ -27,9 +27,9 @@ Require the reviewed preview hash and selected budget on queue admission. Bind t
 
 A corrected stage span changes the reviewed preview hash. Any affected approval must be reviewed again against the new forecast before dispatch.
 
-Reviewed execution protects the modeled 15 seconds per pending primary claim check. Earlier attempts, including repairs and fallbacks, use the cutoff that leaves that time under the run clock and any active verification-stage clock. Opening solution-fact verification can start the stage clock. Each primary claim check releases its own window, and the worker uses the actual claim count at this point. It releases unused capacity before synthesis. A cutoff can appear as `PROTECTED_REVIEW_TIME` in the attempt trace. The approved hard caps still govern late responses.
+Reviewed execution protects the modeled time for pending claim reviews. The forecast and worker share the durations for primary verification, rescan, recheck and adjudication. Earlier attempts, including repairs and fallbacks, use the cutoff that leaves time for that sequence under the run clock and the domain, verification and adjudication stage clocks once they start. Opening solution-fact verification can start the verification clock. Time spent in other stages still counts against a started clock.
 
-The time reserve covers primary claim checks. Dispute rechecks and adjudication remain subject to hard deadlines, and discretionary recovery shares any spare time before the next protected check. Local delays can also consume wall-clock time. Test the elapsed spans for interleaved dispute paths separately before treating those paths as protected.
+The worker uses the actual claim count once review starts. It releases the current step's allocation as that step begins, drops skipped steps when moving to the next claim, and clears unused capacity before synthesis. Extra attempts use the available time before the protected cutoff. The cutoff can appear as `PROTECTED_REVIEW_TIME` in the attempt trace. If a delay leaves insufficient time to preserve the remaining review, SAE records a failed check without sending that request. The approved hard deadlines still govern responses. [Deadline replay](sae-review-deadline-replay.md)
 
 ## 4. Validate before rollout
 

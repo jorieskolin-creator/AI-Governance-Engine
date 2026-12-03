@@ -19,4 +19,8 @@ Both cases enter claim review with the approved holds of 11 verification calls a
 
 Calls and tokens remain protected for independent review, while both elapsed clocks keep running. A completed domain plan and sufficient call and token headroom can therefore coexist with an unusably short review window. Simulation demonstrates the behavior and fail-closed result. It supplies no live latency or estimate of how often the condition occurs.
 
-The next change can address elapsed-time protection in the reviewed execution path. It should account for the whole-run clock and the verification clock that can start during opening verification. Test that earlier provider work and discretionary recovery leave the required review window available, that unused time can be released at the appropriate checkpoint, and that hard deadlines still stop late responses.
+## Regression after dispute time protection
+
+The historical measurements above predate the dispute reserve. The current Landing test repeats both five-second cases and stops before claim verification transport with `COGNITIVE_PROTECTED_HEADROOM`. The stage-limited case uses the corrected 1,185-second verification cap and has 159 seconds left on the run clock. Both cases retain the earlier evidence, leave the claim unresolved, and withhold publication.
+
+Injected-clock tests exercise cutoffs for the run, domain and verification clocks, and an adjudication clock that continues across intervening work. They verify that repair and discretionary recovery leave time for the remaining dispute steps and later primary checks, that skipped steps release time before synthesis, and that the final adjudication respects its hard stage deadline. [Reviewed budget rules](sae-reviewed-budget-plan.md#3-enforce-the-approved-limits)

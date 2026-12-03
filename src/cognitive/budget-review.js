@@ -1,8 +1,9 @@
 import { invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
+import { CLAIM_REVIEW_STEPS } from "./claim-review-timing.js";
 import { buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { measureReviewedOpening } from "./pipeline.js";
-import { CLAIM_VERIFICATION_ESTIMATE_MS, ModelBudget } from "./provider-client.js";
+import { ModelBudget } from "./provider-client.js";
 
 const metrics = ["calls", "tokens", "elapsedMs"];
 const stages = ["SOLUTION_UNDERSTANDING", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION", "SYNTHESIS", "FACT_CHECK"];
@@ -102,10 +103,11 @@ export function buildBudgetReview(run, { policy, knowledge, budget, limits, maxD
   }
   const largestBatch = Math.max(0, ...planned.map(({ routes }) => routes[0].normal.estimatedInputTokens));
   const verifyInput = Math.max(3_500, largestBatch);
-  const verification = estimated("VERIFICATION", claimBound, verifyInput, CLAIM_VERIFICATION_ESTIMATE_MS);
-  const rescan = estimated("DOMAIN_ASSESSMENT", claimBound, verifyInput + 1_000, 20_000);
-  const recheck = estimated("VERIFICATION", claimBound, verifyInput, 15_000);
-  const adjudication = estimated("ADJUDICATION", claimBound, verifyInput + 2_000, 20_000);
+  const { PRIMARY, RESCAN, RECHECK, ADJUDICATION } = CLAIM_REVIEW_STEPS;
+  const verification = estimated(PRIMARY.stage, claimBound, verifyInput, PRIMARY.elapsedMs);
+  const rescan = estimated(RESCAN.stage, claimBound, verifyInput + 1_000, RESCAN.elapsedMs);
+  const recheck = estimated(RECHECK.stage, claimBound, verifyInput, RECHECK.elapsedMs);
+  const adjudication = estimated(ADJUDICATION.stage, claimBound, verifyInput + 2_000, ADJUDICATION.elapsedMs);
   schedule(claimBound, verification, rescan, recheck, adjudication);
   schedule(1, estimated("SYNTHESIS", 1, 13_500 + claimBound * 800, 45_000),
     estimated("FACT_CHECK", 1, 24_000 + claimBound * 1_000, 45_000));
@@ -159,6 +161,6 @@ export function modelBudgetForReview(preview, scenario) {
   const byStage = (metric) => Object.fromEntries(Object.entries(stages).map(([stage, cap]) => [stage, cap[metric]]));
   return new ModelBudget({ maxCalls: run.calls, maxTokens: run.tokens, maxMs: run.elapsedMs,
     maxCallsByStage: byStage("calls"), maxTokensByStage: byStage("tokens"), maxMsByStage: byStage("elapsedMs"),
-    protectedHeadroomByStage: preview.holds, protectedVerificationClaims: preview.holds.VERIFICATION.calls,
+    protectedHeadroomByStage: preview.holds, protectedReviewClaims: preview.holds.VERIFICATION.calls,
     maxAdditionalAttempts: scenario.extraAttempts, reviewedAttemptPolicy: true });
 }

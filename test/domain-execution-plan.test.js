@@ -400,7 +400,6 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
   const sent = []; const measuredOperations = {};
   const attempts = [];
   const reviewTimeLeftMs = 5_000;
-  const slowVerificationMs = 10_000;
   let peakDomainInFlight = 0;
   let afterExtraction;
   let afterReview;
@@ -423,7 +422,7 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
     const { profile, prompt, schemaName, schema, routeAttempt, retry } = request;
     const { stage } = run.transmissionManifest.at(-1);
     const snapshot = budget.view();
-    const latencyMs = verificationDeadline && schemaName === "claim_verification" ? slowVerificationMs : 1000;
+    const latencyMs = 1000;
     attempts.push({ role: profile.role, schemaName, startMs: time, finishMs: time + latencyMs, inFlightTokens: snapshot.inFlightTokens,
       stageInFlightTokens: snapshot.inFlightTokensByStage[profile.role] });
     time += latencyMs;
@@ -486,14 +485,14 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
     const branches = cognitive.coverage.verificationTelemetry.branches;
     assert.equal(branches.SOLUTION_FACT_VERIFICATION.status, runLimited ? "SKIPPED" : "COMPLETED");
     assert.equal(cognitive.solutionModel.verifiedFacts.filter(({ status }) => status === "VERIFIED").length, runLimited ? 0 : 1);
-    assert.equal(afterReview.VERIFICATION.calls, hold.VERIFICATION.calls - 1);
+    assert.deepEqual(afterReview.VERIFICATION, hold.VERIFICATION);
     assert.deepEqual(afterReview.ADJUDICATION, hold.ADJUDICATION);
     assert.equal(cognitive.claimLedger.length, 1);
     const [claim] = cognitive.claimLedger;
     assert.ok(cognitive.coverage.failedStages.includes(`CROSS_PROVIDER_VERIFICATION:${claim.id}`));
     const verification = cognitive.verificationRecords.find(({ attempt }) => attempt === "PRIMARY");
     assert.equal(verification.status, "NOT_VERIFIABLE");
-    assert.match(verification.rationale, /COGNITIVE_BUDGET_EXHAUSTED/);
+    assert.match(verification.rationale, /COGNITIVE_PROTECTED_HEADROOM/);
     assert.ok(cognitive.unresolvedClaims.some(({ claimId }) => claimId === claim.id));
     assert.equal(cognitive.lockedFindings.length, 0);
     assert.ok(cognitive.narrative.items.every(({ supportStatus }) => supportStatus !== "FACT_CHECKED"));
@@ -502,26 +501,16 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
     assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 2);
     assert.equal(cognitive.budget.inFlightTokens, 0);
     const reviewAttempts = cognitive.modelExecutionTrace.filter(({ schemaName }) => schemaName === "claim_verification");
-    assert.equal(reviewAttempts.length, 1);
-    const [attempt] = reviewAttempts;
-    assert.equal(attempt.status, "FAILED");
-    assert.equal(attempt.failureCode, "COGNITIVE_BUDGET_EXHAUSTED");
-    assert.equal(attempt.parameters.timeoutSource, verificationDeadline);
-    assert.equal(attempt.parameters.timeoutMs, reviewTimeLeftMs);
-    assert.equal(attempt.latencyMs, slowVerificationMs);
-    assert.equal(attempt.usage.totalTokens, 100);
-    assert.equal(attempt.routeAttempt, 0);
-    assert.equal(attempt.retry, 0);
+    assert.equal(reviewAttempts.length, 0);
     assert.deepEqual(branches.EVIDENCE_VERIFICATION, { status: "FAILED", skipReason: null, completedChecks: 0, failedChecks: 1,
-      failedBeforeTransport: 0, providerAttempts: 1, failedProviderAttempts: 1, attemptsWithUsage: 1, attemptsWithTotalTokens: 1, usageAvailability: "AVAILABLE" });
+      failedBeforeTransport: 1, providerAttempts: 0, failedProviderAttempts: 0, attemptsWithUsage: 0, attemptsWithTotalTokens: 0, usageAvailability: "NOT_ATTEMPTED" });
     assert.ok(!attempts.some(({ schemaName }) => ["targeted_rescan", "claim_adjudication", "narrative_fact_check"].includes(schemaName)));
-    assert.equal(attempts.some(({ schemaName }) => schemaName === "readiness_synthesis"), !runLimited);
-    assert.equal(reviewWindowMs, runLimited ? reviewTimeLeftMs : limits.maxMs - attempts.find(({ schemaName }) => schemaName === "claim_verification").startMs);
+    assert.ok(attempts.some(({ schemaName }) => schemaName === "readiness_synthesis"));
     t.diagnostic(JSON.stringify({ fixture: "Landing", constraint: verificationDeadline, approvedRunMs: limits.maxMs,
-      approvedVerificationStageMs: limits.maxMsByStage.VERIFICATION, reviewWindowMs, effectiveVerificationMs: attempt.parameters.timeoutMs,
-      simulatedLatencyMs: attempt.latencyMs, protectedCalls: { verification: hold.VERIFICATION.calls, adjudication: hold.ADJUDICATION.calls },
+      approvedVerificationStageMs: limits.maxMsByStage.VERIFICATION, reviewWindowMs, constrainedClockTimeLeftMs: reviewTimeLeftMs,
+      protectedCalls: { verification: hold.VERIFICATION.calls, adjudication: hold.ADJUDICATION.calls },
       recoveryAttemptsRemaining: scenario.extraAttempts - cognitive.budget.executionAllowances.additionalAttempts,
-      failureCode: attempt.failureCode, claimStatus: verification.status, readiness: result.recommendation.outcome,
+      failureCode: "COGNITIVE_PROTECTED_HEADROOM", claimStatus: verification.status, readiness: result.recommendation.outcome,
       publication: cognitive.publicationGate.status }));
     return;
   }
@@ -616,7 +605,7 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
 test("Landing-style whole-run replay reconciles planned batches with independent review and publication", (t) => replayLandingWholeRun(t));
 test("Landing-style reviewed budget replays independent review and publication with a bounded repair and fallback", (t) => replayLandingWholeRun(t, { reviewed: true }));
 for (const verificationDeadline of ["RUN_BUDGET", "STAGE_BUDGET"]) {
-  test(`Landing-style reviewed verification rejects a response beyond the ${verificationDeadline} deadline`,
+  test(`Landing-style reviewed verification fails before transport when the ${verificationDeadline} clock loses its protected window`,
     (t) => replayLandingWholeRun(t, { reviewed: true, verificationDeadline }));
 }
 

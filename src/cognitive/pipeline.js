@@ -1208,8 +1208,8 @@ export async function executeCognitiveRun(run, options = {}) {
   stage(run, "EVIDENCE_VERIFICATION", "RUNNING");
   await beginOrchestrationStep(run, "EVIDENCE_VERIFICATION", onCheckpoint);
   for (const [index, originalClaim] of claims.entries()) {
-    // Review runs serially. Release the current claim's time and keep the later primary checks protected.
-    budget.beginClaimVerification(claims.length - index);
+    const pendingClaims = claims.length - index;
+    budget.beginClaimReviewStep(pendingClaims, "PRIMARY");
     let claim = originalClaim; const history = [];
     const citedPackets = () => selectPacketUnits(run.packets, claim.sourceUnitIds);
     const citedUnits = () => allUnits(citedPackets());
@@ -1237,6 +1237,7 @@ export async function executeCognitiveRun(run, options = {}) {
           catch { extractorProfiles = []; verificationTelemetry.unavailable("TARGETED_RESCAN"); }
           if (extractorProfiles.length) {
             try {
+              budget.beginClaimReviewStep(pendingClaims, "RESCAN");
               const rescanned = await verificationTelemetry.check("TARGETED_RESCAN", () => generateWithEvidence(client, run, "TARGETED_RESCAN", claimPackets, {
                 profile: extractorProfiles[0], fallbackProfiles: extractorProfiles.slice(1), prompt: rescanPrompt(claim, verification, citedUnits()),
                 schemaName: "targeted_rescan", schema: DOMAIN_CLAIMS_SCHEMA, packetHash: packetHash(claimPackets),
@@ -1250,6 +1251,7 @@ export async function executeCognitiveRun(run, options = {}) {
                 } catch { claim = originalClaim; }
               }
               const recheckPackets = citedPackets();
+              budget.beginClaimReviewStep(pendingClaims, "RECHECK");
               const rechecked = await verificationTelemetry.check("EVIDENCE_VERIFICATION_RECHECK", () => {
                 const [profile, ...fallbackProfiles] = profilesForPackets(policy, "VERIFICATION", run, recheckPackets, { preferredProfileIds: [verifierProfile.id], excludeProviders: [claim.extractor.provider] });
                 return generateWithEvidence(client, run, "EVIDENCE_VERIFICATION_RECHECK", recheckPackets, {
@@ -1261,6 +1263,7 @@ export async function executeCognitiveRun(run, options = {}) {
               verification = verificationRecord(claim, verifierProfile, rechecked.value, "TARGETED_RESCAN"); history.push(verification);
               if (!["SUPPORTED", "UNSUPPORTED"].includes(verification.status)) {
                 try {
+                  budget.beginClaimReviewStep(pendingClaims, "ADJUDICATION");
                   const adjudicated = await verificationTelemetry.check("ADJUDICATION", () => {
                     const [profile, ...fallbackProfiles] = profilesForPackets(policy, "ADJUDICATION", run, recheckPackets, { excludeProviders: [claim.extractor.provider, verifierProfile.provider] });
                     return generateWithEvidence(client, run, "ADJUDICATION", recheckPackets, {

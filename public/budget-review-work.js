@@ -62,12 +62,20 @@ export function renderBudgetScenarioDetails(el, scenario, limits, candidate = sc
   }
   table.append(head, body);
   wrap.append(table);
+  const notices = [];
+  if (scenario.defaultShortfalls.length && scenario.defaultShortfalls.every(({ scope }) => scope !== "RUN")) {
+    notices.push(el("p", "", "Whole-run estimates fit default caps. The stages below exceed their default caps."));
+  }
   const shortfalls = el("ul", "compact-list");
   for (const { scope, metric, required, limit } of scenario.defaultShortfalls) {
     const name = { calls: "calls", tokens: "reserved tokens", elapsedMs: "estimated time" }[metric];
     shortfalls.append(el("li", "", `${budgetScopeLabel(scope)} needs ${displayBudgetValue(metric, required)} ${name} · default cap ${displayBudgetValue(metric, limit)}`));
   }
-  return [el("p", "field-hint", "Each cell shows estimated need / default cap."), wrap, shortfalls];
+  if (scenario.defaultShortfalls.length) notices.push(shortfalls);
+  if (scenario.defaultShortfalls.some(({ scope, metric }) => scope !== "RUN" && metric === "elapsedMs")) {
+    notices.push(el("p", "field-hint", "Stage time includes work by other stages between its first and last calls."));
+  }
+  return [...notices, el("p", "field-hint", "Each cell shows estimated need / default cap."), wrap];
 }
 
 export function renderBudgetDomainWork(el, work) {

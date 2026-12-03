@@ -85,6 +85,7 @@ function criterionCoverage(pkg) {
   const searchScopes = itemSearchScopes(pkg.cognitive);
   const deferred = mandatory.filter(isScopeDeferral).length;
   if (!deferred && machine.length && machine.every(({ domain, objectId, evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"
+    || evidenceStatus === "NO_RELEVANT_EVIDENCE_PACKET"
     || searchScopes.get(itemSearchKey(domain, objectId)) === "NO_RELEVANT_EVIDENCE_PACKET")) {
     return "No eligible evidence was routed for domain assessment. This does not establish absence or a pass.";
   }
@@ -133,7 +134,7 @@ export function criterionOutcomeRows(pkg) {
     } else if (isScopeDeferral(entry)) outcome = "Deferred by approved assessment scope";
     else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
     else if (evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING") outcome = "No local evidence binding for this item";
-    else if (scope === "NO_RELEVANT_EVIDENCE_PACKET") outcome = "No eligible evidence routed";
+    else if (evidenceStatus === "NO_RELEVANT_EVIDENCE_PACKET" || scope === "NO_RELEVANT_EVIDENCE_PACKET") outcome = "No eligible evidence routed";
     else if (status === "ASSESSED" && evidenceStatus === "CLAIM_PROPOSED") {
       if (locked.has(criterionKey(domain, kind, objectId))) outcome = "Independently verified work recorded";
       else outcome = Array.isArray(cognitive.lockedFindings) ? "Provisional claim — no locked finding" : "Claim proposed — lock outcome not recorded";

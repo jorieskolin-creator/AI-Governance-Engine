@@ -73,7 +73,7 @@ Fixed mode checks admission against the local domain routes. It does not expose 
 
 The fixture uses a neutral JavaScript file with a safe code summary. With one call held for verification and one for adjudication, fixed admission reports a minimum of three calls, including a possible final fact check, and zero domain calls. A two-call cap rejects the run before queueing or transport. A three-call cap admits it. The injected worker sends only solution understanding and synthesis. It skips the final fact check because the synthesis yields no eligible narrative. No semantic routing or domain requests reach transport.
 
-The replay exposed a coverage discrepancy. The report says no eligible evidence was routed and shows no locked findings. The fixed path currently records `NO_EVIDENCE_FOUND` for criteria without a routed packet. The coverage matrix therefore counts 270 criteria as `ASSESSED`, declares coverage complete and omits `COGNITIVE_ASSESSMENT_INCOMPLETE`. Correct the fixed no-packet outcome separately from budget admission. Preserve the distinction between an unrouted criterion and a bounded search that completed without finding support, and check canonical JSON and historical report rendering together.
+The original replay counted 270 unrouted criteria as assessed and omitted the incomplete-assessment gate. The fixed path now records them as unknown with `NO_RELEVANT_EVIDENCE_PACKET` in the canonical matrix. Incomplete mandatory coverage activates `COGNITIVE_ASSESSMENT_INCOMPLETE` and the publication limitation. A completed bounded search without support still records `NO_EVIDENCE_FOUND`. Older reports can still use their recorded item search scopes.
 
 ## Configuration and estimation assumptions
 

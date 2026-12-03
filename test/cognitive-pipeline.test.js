@@ -706,13 +706,25 @@ test("a returned result with no routed domain evidence does not imply that any c
   assert.equal(result.cognitive.lockedFindings.length, 0);
   const rows = Object.fromEntries(assessmentStatusRows(result));
   assert.match(rows["Evidence coverage"], /No eligible evidence was routed.*does not establish absence or a pass/);
-  const machine = result.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "NO_EVIDENCE_FOUND");
+  const machine = result.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "NO_RELEVANT_EVIDENCE_PACKET");
+  assert.ok(machine.every(({ status }) => status === "UNKNOWN"));
   const noRouted = criterionOutcomeRows(result).filter(({ outcome }) => outcome === "No eligible evidence routed");
   assert.ok(machine.length);
   assert.deepEqual(noRouted.map(({ objectId }) => objectId), machine.map(({ objectId }) => objectId));
   assert.equal(result.cognitive.coverage.itemSearchScopes.length, machine.length);
   assert.ok(result.cognitive.coverage.itemSearchScopes.every(({ scope }) => scope === "NO_RELEVANT_EVIDENCE_PACKET"));
+  const canonicalOnly = structuredClone(result);
+  delete canonicalOnly.cognitive.coverage.itemSearchScopes;
+  assert.deepEqual(criterionOutcomeRows(canonicalOnly), criterionOutcomeRows(result));
+  assert.equal(Object.fromEntries(assessmentStatusRows(canonicalOnly))["Evidence coverage"], rows["Evidence coverage"]);
   const historical = structuredClone(result);
+  for (const entry of historical.coverageMatrix.entries) {
+    if (entry.evidenceStatus !== "NO_RELEVANT_EVIDENCE_PACKET") continue;
+    entry.status = "ASSESSED";
+    entry.evidenceStatus = "NO_EVIDENCE_FOUND";
+  }
+  assert.deepEqual(criterionOutcomeRows(historical), criterionOutcomeRows(result));
+  assert.equal(Object.fromEntries(assessmentStatusRows(historical))["Evidence coverage"], rows["Evidence coverage"]);
   delete historical.cognitive.coverage.itemSearchScopes;
   assert.doesNotMatch(Object.fromEntries(assessmentStatusRows(historical))["Evidence coverage"], /No eligible evidence was routed/);
   assert.ok(criterionOutcomeRows(historical).some(({ outcome }) => outcome === "No supported result recorded — search not established"));

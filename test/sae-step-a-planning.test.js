@@ -407,7 +407,7 @@ async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, 
     const absent = expected.filter((id) => !listed.includes(id));
     for (const id of listed) assert.equal(coverageById.get(id)?.evidenceStatus, "NO_EVIDENCE_FOUND", id);
     for (const id of absent) assert.equal(coverageById.get(id)?.evidenceStatus,
-      plan ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NO_EVIDENCE_FOUND", id);
+      plan ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NO_RELEVANT_EVIDENCE_PACKET", id);
     if (plan) assert.deepEqual(sorted(absent), sorted(plan.batches.filter((batch) => batch.domain === domain && batch.status === "NO_ROUTED_EVIDENCE").flatMap(({ workItemIds }) => workItemIds)));
     const inputSizes = batches.map(({ routes }) => Math.max(...routes.map(({ repair }) => repair.estimatedInputTokens)));
     const labels = byLabel(batches.flatMap(({ sourceUnitIds }) => sourceUnitIds));

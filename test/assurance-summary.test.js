@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { assessSolution } from "../src/engine.js";
 import { buildTransitionBoundary } from "../src/core/assurance-summary.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
-import { criterionOutcomeRows, criterionOutcomesMarkup, standaloneReportHtml, REPORT_VERSION } from "../public/report.js";
+import { assessmentStatusRows, criterionOutcomeRows, criterionOutcomesMarkup, renderAssuranceSummary, standaloneReportHtml, REPORT_VERSION } from "../public/report.js";
 
 function request(overrides = {}) {
   const value = structuredClone(SAMPLE_REQUEST);
@@ -67,6 +67,39 @@ test("criterion outcomes stay conservative when exact locks or execution evidenc
   assert.doesNotMatch(html, /Fixture-only finding prose|<sample criterion>|EXAMPLE-QUESTION/);
   assert.equal(criterionOutcomeRows({ ...pkg, cognitive: {} })[1].outcome, "Claim proposed — lock outcome not recorded");
   assert.equal(criterionOutcomesMarkup({ ...pkg, cognitive: null }), "");
+});
+
+test("the Workspace and reports distinguish approved deferrals from stopped or unrouted work", async () => {
+  const pkg = await assessSolution(request());
+  const outcomes = [
+    ["Deferred criterion", "UNKNOWN", "DEFERRED_BY_SCOPE", "Deferred by approved assessment scope"],
+    ["Unrouted criterion", "UNKNOWN", "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING", "No local evidence binding for this item"],
+    ["Failed criterion", "FAILED", "COGNITIVE_BUDGET_EXHAUSTED", "Stopped by a budget limit"],
+    ["Later criterion", "UNKNOWN", "NOT_ATTEMPTED_AFTER_BATCH_FAILURE", "Not attempted after an earlier batch stopped"],
+    ["Unrecorded criterion", "UNKNOWN", null, "Unknown — outcome not established"]
+  ];
+  pkg.coverageMatrix = { entries: outcomes.map(([title, status, evidenceStatus], index) => ({
+    objectId: `criterion-${index}`, domain: "A", kind: "CONTROL", mandatory: true, title, status, evidenceStatus
+  })) };
+  pkg.cognitive = { coverageMatrix: pkg.coverageMatrix, coverage: { complete: false } };
+
+  // The earlier result shape already recorded deferrals at criterion level.
+  const legacyRows = criterionOutcomeRows(pkg);
+  assert.deepEqual(legacyRows.map(({ outcome }) => outcome), outcomes.map((row) => row[3]));
+  // An approval record alone does not establish a criterion outcome.
+  pkg.cognitive.budget = { reviewedPartial: { deferredBatches: [{ workItemIds: ["criterion-0", "criterion-4"] }] } };
+  assert.deepEqual(criterionOutcomeRows(pkg), legacyRows);
+  const status = Object.fromEntries(assessmentStatusRows(pkg));
+  assert.match(status["Evidence coverage"], /5 mandatory item\(s\): 4 unknown \(1 deferred by approved scope\), 1 failed/);
+  assert.equal(status["Readiness recommendation"], Object.fromEntries(assessmentStatusRows({ ...pkg, cognitive: null }))["Readiness recommendation"]);
+
+  const workspaceMarkup = criterionOutcomesMarkup(pkg);
+  const browserReport = { replaceChildren() {} };
+  renderAssuranceSummary(browserReport, pkg);
+  for (const html of [browserReport.innerHTML, standaloneReportHtml(pkg)]) {
+    assert.ok(html.includes(workspaceMarkup));
+    assert.ok(html.includes(status["Evidence coverage"]));
+  }
 });
 
 test("deployment targets use the production boundary label", async () => {

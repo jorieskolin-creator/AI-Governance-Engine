@@ -1,7 +1,7 @@
 import { sanitizeRestrictedText, sanitizeRestrictedValue } from "./content-policy.js";
 import { projectSourceOmissions, SOURCE_OMISSION_DIAGNOSTICS_UNKNOWN } from "./source-omissions.js";
 
-export const REPORT_VERSION = "assurance-report-1.8.0";
+export const REPORT_VERSION = "assurance-report-1.9.0";
 
 const array = (value) => Array.isArray(value) ? value : [];
 const label = (value) => String(value ?? "").replaceAll("_", " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -83,14 +83,16 @@ function criterionCoverage(pkg) {
   const mandatory = matrix.entries.filter(({ mandatory }) => mandatory);
   const machine = mandatory.filter(({ status }) => status !== "HUMAN_INTERPRETATION_REQUIRED");
   const searchScopes = itemSearchScopes(pkg.cognitive);
-  if (machine.length && machine.every(({ domain, objectId, evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"
+  const deferred = mandatory.filter(isScopeDeferral).length;
+  if (!deferred && machine.length && machine.every(({ domain, objectId, evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"
     || searchScopes.get(itemSearchKey(domain, objectId)) === "NO_RELEVANT_EVIDENCE_PACKET")) {
     return "No eligible evidence was routed for domain assessment. This does not establish absence or a pass.";
   }
   const unknown = mandatory.filter(({ status }) => status === "UNKNOWN").length;
   const failed = mandatory.filter(({ status }) => status === "FAILED").length;
   const humanReview = mandatory.length - machine.length;
-  return `${mandatory.length} mandatory item(s): ${unknown} unknown, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
+  const deferrals = deferred ? ` (${deferred} deferred by approved scope)` : "";
+  return `${mandatory.length} mandatory item(s): ${unknown} unknown${deferrals}, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
 }
 
 const criterionMappings = {
@@ -100,6 +102,7 @@ const criterionMappings = {
 const criterionKey = (domain, kind, id) => `${domain}:${kind}:${id}`;
 const itemSearchKey = (domain, objectId) => `${domain}:${objectId}`;
 const budgetStops = new Set(["COGNITIVE_BUDGET_EXHAUSTED", "COGNITIVE_PROTECTED_HEADROOM", "COGNITIVE_RETRY_ALLOWANCE_EXHAUSTED"]);
+const isScopeDeferral = ({ status, evidenceStatus }) => status === "UNKNOWN" && evidenceStatus === "DEFERRED_BY_SCOPE";
 
 function itemSearchScopes(cognitive) {
   return new Map(array(cognitive.coverage?.itemSearchScopes).map(({ domain, objectId, scope }) => [itemSearchKey(domain, objectId), scope]));
@@ -118,7 +121,8 @@ export function criterionOutcomeRows(pkg) {
       }
     }
   }
-  return array(matrix?.entries).map(({ objectId, title, kind, domain, status, evidenceStatus }) => {
+  return array(matrix?.entries).map((entry) => {
+    const { objectId, title, kind, domain, status, evidenceStatus } = entry;
     const scope = searchScopes.get(itemSearchKey(domain, objectId));
     let outcome = "Unknown — outcome not established";
     if (status === "NOT_APPLICABLE") outcome = "Not applicable to the lifecycle scope";
@@ -126,7 +130,8 @@ export function criterionOutcomeRows(pkg) {
     else if (status === "FAILED") {
       outcome = budgetStops.has(evidenceStatus) ? "Stopped by a budget limit"
         : evidenceStatus ? "Assessment failed" : "Domain assessment failed — item outcome unavailable";
-    } else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
+    } else if (isScopeDeferral(entry)) outcome = "Deferred by approved assessment scope";
+    else if (evidenceStatus === "NOT_ATTEMPTED_AFTER_BATCH_FAILURE") outcome = "Not attempted after an earlier batch stopped";
     else if (evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING") outcome = "No local evidence binding for this item";
     else if (scope === "NO_RELEVANT_EVIDENCE_PACKET") outcome = "No eligible evidence routed";
     else if (status === "ASSESSED" && evidenceStatus === "CLAIM_PROPOSED") {

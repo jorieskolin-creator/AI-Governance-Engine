@@ -72,7 +72,7 @@ B2 locks at `IMPLEMENTED` after independent verification of the expiry-cleanup i
 
 The earlier empty-response replay completed 20 injected calls and reserved 561,610 tokens. This two-claim transcript measures one response-dependent path. Maximum claim volume and live provider usage and latency remain open.
 
-This fixture covers deterministic acquisition at the stated volume with text-native PDFs. Mixed-input OCR, near-deadline independent review and live provider latency remain open measurements.
+This fixture covers deterministic acquisition at the stated volume with text-native PDFs. The separate OCR fixture below covers page provenance and derivatives. Near-deadline independent review and live provider latency remain open measurements.
 
 ## HTTP Intake body boundary
 
@@ -84,3 +84,9 @@ A separate local HTTP fixture sends a folder JavaScript file and two text-native
 | 26,214,401 bytes, one above 25 MiB | 19,661,414 bytes | 6,552,329 bytes | 658 bytes | HTTP 413, no Intake run created |
 
 The accepted run awaits Intake confirmation. The rejected request leaves that run intact. Both requests are offline, with provider transport disabled. The measurement covers the Engine's HTTP handler and current limits.
+
+## Mixed native-text and scanned PDF
+
+The local Linden fixture pairs a two-page governance PDF with a repository JavaScript file. Both files extract successfully with zero technical source losses. Intake obtains the solution name from native text on page 1. Only page 2 uses OCR. The page qualifies on the first attempt and supplies the accountable-owner candidate with a `LOCAL_OCR` reference. Local provenance records page 2, the OCR engine and version, confidence and coordinate-only bounding boxes. Local DLP redacts the synthetic email from the scan.
+
+After Intake confirmation, the PDF summary carries a monitoring signal. The adaptive work plan selects a screened page 2 excerpt for F5 at `DECLARED` and an implementation derivative for B2 at `IMPLEMENTED`. The rendered F5 request includes the page locator and the bounded obligation. The test checks that the original PDF and image bytes, the original email, an unrelated native-text marker, a raw code marker and the OCR boxes stay out of the packet previews, confirmed packets, rendered request and durable checkpoint. Queue preparation clears the local evidence units. The fixture makes zero network calls. [OCR fixture and assertions](../test/ocr-evidence.test.js)

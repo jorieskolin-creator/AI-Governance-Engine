@@ -14,7 +14,7 @@ import { confirmPreflightDossier, createPreflight } from "../src/cognitive/prefl
 import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
 import { ModelBudget, renderProviderAttempt } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
-import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, modelBudgetForReview } from "../src/cognitive/budget-review.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, createPartialBudgetApproval, modelBudgetForReview, revalidatePartialBudgetApproval } from "../src/cognitive/budget-review.js";
 import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
@@ -978,6 +978,63 @@ test("offline partial budget forecasts price retained batches and their independ
   assert.doesNotMatch(JSON.stringify(forecast), /SOURCE_PACKET|INSERT INTO|session-store\.js|bodyHash/);
   assert.equal(fetch.mock.callCount(), 0);
   t.diagnostic(`Zero-extra budget, full to partial: ${full.scenarios[0].required.run.calls} to ${none.required.run.calls} calls, ${full.scenarios[0].required.run.tokens} to ${none.required.run.tokens} reserved tokens, ${full.scenarios[0].required.run.elapsedMs / 1_000}s to ${none.required.run.elapsedMs / 1_000}s modeled elapsed`);
+});
+
+test("explicit partial approval binds the reviewed scope and scenario across checkpoint recovery", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline approval cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const defaultBudget = new ModelBudget({ maxCalls: 9 }).view();
+  const options = { ...fixture, budget: defaultBudget, limits: budgetReviewLimits(defaultBudget, { run: { calls: 11 } }),
+    maxDomainClaimsPerBatch: 1, maxExtraAttempts: 4 };
+  const full = buildOfflineDomainExecutionPlan(run, options);
+  const planned = full.batches.filter(({ status }) => status === "PLANNED");
+  const expectedWorkPlanHash = domainExecutionWorkHash(full);
+  const deferredBatchIds = planned.slice(1).map(({ id }) => id);
+  const forecast = buildOfflinePartialBudgetForecast(run, options, { expectedWorkPlanHash, deferredBatchIds });
+  const { snapshotHash, fullWorkPlanHash, forecastHash } = forecast;
+  const input = { confirmed: true, snapshotHash, fullWorkPlanHash, forecastHash, deferredBatchIds, scenarioId: "HALF" };
+  const [none, half, max] = forecast.scenarios;
+  assert.equal(half.status, "HIGHER_BUDGET_REQUIRED");
+  assert.equal(max.status, "BLOCKED");
+  const mismatch = { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" };
+  for (const change of [{ snapshotHash: "old-snapshot" }, { fullWorkPlanHash: "old-full-plan" }, { forecastHash: "old-forecast" },
+    { deferredBatchIds: deferredBatchIds.slice(1) }]) {
+    assert.throws(() => createPartialBudgetApproval(run, options, { ...input, ...change }), mismatch);
+  }
+  assert.throws(() => createPartialBudgetApproval(run, options, { ...input, confirmed: false }), { failureCode: "PARTIAL_SCOPE_APPROVAL_REQUIRED" });
+  assert.throws(() => createPartialBudgetApproval(run, options, { ...input, scenarioId: "MAXIMUM" }), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  assert.throws(() => createPartialBudgetApproval(run, options, { ...input, scenarioId: "UNKNOWN" }), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+
+  const approval = createPartialBudgetApproval(run, options, { ...input, deferredBatchIds: [...deferredBatchIds].reverse(), limits: none.candidateLimits });
+  const { approvalHash, ...binding } = approval;
+  assert.equal(approvalHash, sha256(binding));
+  assert.equal(approval.runId, run.id);
+  assert.equal(approval.packetManifestHash, forecast.packetManifestHash);
+  assert.equal(approval.proposalHash, forecast.proposalHash);
+  assert.deepEqual(approval.deferredBatchIds, deferredBatchIds);
+  assert.deepEqual(approval.limits, half.candidateLimits);
+  assert.equal(approval.extraAttempts, 2);
+  assert.equal(run.approvedBudget, undefined);
+  assert.equal(run.approvedPartialBudget, undefined);
+
+  const checkpoint = structuredClone({ ...run, approvedPartialBudget: approval, status: "QUEUED" });
+  releaseLocalEvidenceForCognitiveExecution(checkpoint);
+  const recovered = deserializeDurableRun(JSON.parse(JSON.stringify(serializeDurableRun(checkpoint))));
+  const verified = revalidatePartialBudgetApproval(recovered, options, recovered.approvedPartialBudget);
+  assert.equal(verified.proposal.proposalHash, approval.proposalHash);
+  assert.deepEqual(verified.proposal.batches.filter(({ status }) => status === "PLANNED"), [planned[0]]);
+  assert.deepEqual(verified.budget.remainingProtectedHeadroom(), forecast.holds);
+  assert.equal(verified.budget.protectedReviewTime.runMs, forecast.claimBound * 70_000);
+  assert.equal(verified.budget.maxCalls, half.candidateLimits.run.calls);
+  assert.equal(verified.budget.maxAdditionalAttempts, 2);
+  for (const change of [{ runId: "different-run" }, { packetManifestHash: "old-packets" }, { extraAttempts: 4 },
+    { scope: "full" }, { scenarioId: "NONE", limits: none.candidateLimits, extraAttempts: none.extraAttempts }]) {
+    assert.throws(() => revalidatePartialBudgetApproval(recovered, options, { ...approval, ...change }), mismatch);
+  }
+  assert.throws(() => revalidatePartialBudgetApproval(recovered, { ...options, domainConcurrency: 2 }, approval), mismatch);
+  assert.throws(() => revalidatePartialBudgetApproval(recovered, { ...options, maxExtraAttempts: 5 }, approval), mismatch);
+  assert.throws(() => revalidatePartialBudgetApproval(recovered, options, forecast), mismatch);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {

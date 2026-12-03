@@ -1037,6 +1037,69 @@ test("explicit partial approval binds the reviewed scope and scenario across che
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test("worker executes only approved retained batches and records deferred mandatory work", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline worker cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const defaultBudget = new ModelBudget({ maxCalls: 9 }).view();
+  const partialBudgetReviewOptions = { budget: defaultBudget, limits: budgetReviewLimits(defaultBudget), maxExtraAttempts: 4 };
+  const execution = { ...fixture, maxDomainClaimsPerBatch: 1, adaptiveDomainBatching: true };
+  const review = { ...execution, ...partialBudgetReviewOptions };
+  const full = buildOfflineDomainExecutionPlan(run, review);
+  const planned = full.batches.filter(({ status }) => status === "PLANNED");
+  const retained = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  const deferred = planned.filter(({ id }) => id !== retained.id);
+  assert.ok(deferred.length);
+  const forecast = buildOfflinePartialBudgetForecast(run, review, { expectedWorkPlanHash: domainExecutionWorkHash(full), deferredBatchIds: deferred.map(({ id }) => id) });
+  const approval = createPartialBudgetApproval(run, review, { ...forecast, confirmed: true, scenarioId: "NONE" });
+  const evidenceSnapshot = structuredClone(run.packets);
+  const linked = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) =>
+    sourceUnitsByPath(run).get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE"));
+  const sourceUnitIds = linked.map(({ id }) => id);
+  const evidenceQuotes = linked.map(({ id, content }) => ({ sourceUnitId: id, quote: content }));
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const recovered = deserializeDurableRun(JSON.parse(JSON.stringify(serializeDurableRun({ ...run, approvedPartialBudget: approval, status: "QUEUED" }))));
+  let transportCalls = 0;
+  const rejectedOptions = { ...execution, transport: () => { transportCalls++; }, onCheckpoint: () => assert.fail("Checkpoint before scope validation") };
+  const mismatch = { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" };
+  await assert.rejects(executeCognitiveRun(recovered, rejectedOptions), mismatch);
+  await assert.rejects(executeCognitiveRun(recovered, { ...rejectedOptions, adaptiveDomainBatching: false, partialBudgetReviewOptions }), mismatch);
+  await assert.rejects(executeCognitiveRun(recovered, { ...rejectedOptions, partialBudgetReviewOptions, domainConcurrency: 2 }), mismatch);
+  assert.equal(transportCalls, 0);
+
+  const domainCalls = [];
+  const result = await executeCognitiveRun(recovered, { ...execution, partialBudgetReviewOptions, transport: async ({ profile, prompt, schemaName }) => {
+    let value;
+    if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+    else if (/^domain_[a-f]_claims$/.test(schemaName)) {
+      domainCalls.push({ workItemIds: jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId),
+        sourceUnitIds: [...prompt.matchAll(/^SOURCE_UNIT (\S+)/gm)].map(([, id]) => id).sort() });
+      value = { claims: [{ claimType: "CONTROL_SUPPORT", controlIds: ["CTRL-B2"], statement: "The fixtures record session expiry and a separate transcript sink.",
+        sourceUnitIds, evidenceQuotes, assessmentObjectIds: [], antiPatternIds: [], requirementIds: [], findingDefinitionIds: [], domains: ["B"],
+        severity: "MEDIUM", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static implementation only."] }] };
+    } else if (schemaName === "claim_verification") value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET"));
+    else if (schemaName === "readiness_synthesis") value = { items: [] };
+    else assert.fail(`Unexpected fixture request: ${schemaName}`);
+    return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+  } });
+  assert.deepEqual(domainCalls, [{ workItemIds: retained.workItemIds, sourceUnitIds: retained.sourceUnitIds }]);
+  assert.deepEqual(recovered.packets, evidenceSnapshot);
+  assert.equal(result.cognitive.budget.maxCalls, approval.limits.run.calls);
+  assert.equal(result.cognitive.budget.executionAllowances.maxAdditionalAttempts, 0);
+  assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-B2")));
+  const deferredIds = new Set(deferred.flatMap(({ workItemIds }) => workItemIds));
+  const coverage = result.coverageMatrix.entries.filter(({ objectId }) => deferredIds.has(objectId));
+  assert.equal(coverage.length, deferredIds.size);
+  assert.ok(coverage.every(({ status, evidenceStatus, mandatory }) => status === "UNKNOWN" && evidenceStatus === "DEFERRED_BY_SCOPE" && mandatory));
+  assert.equal(result.coverageMatrix.complete, false);
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.ok(["HUMAN_REVIEW_REQUIRED", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
+  for (const { id, workItemIds } of deferred) {
+    const checkpoint = recovered.domainBatchProgress.find(({ batchId }) => batchId === id);
+    assert.deepEqual(checkpoint.assessmentResults, workItemIds.map((objectId) => ({ objectId, status: "NOT_ATTEMPTED", scope: "DEFERRED_BY_SCOPE" })));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline scenario cannot fetch"); });
   const { run, ...options } = await landingFixture();

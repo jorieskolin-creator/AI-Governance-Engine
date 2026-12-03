@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
+import { evaluateHardGates } from "../src/core/hard-gates.js";
 import { sha256 } from "../src/core/hash.js";
+import { calculateReadiness } from "../src/core/readiness.js";
 import { createGovernanceClaim, validateExecutionApproval } from "../src/cognitive/contracts.js";
-import { auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainExecutionWorkHash, domainScheduleMs, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
-import { assessmentWorkItems } from "../src/cognitive/integrity.js";
+import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, buildOfflinePartialDomainProposal, compareOfflineBroadHintReview, domainExecutionWorkHash, domainScheduleMs, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
+import { assessmentWorkItems, buildAssessmentCoverageMatrix } from "../src/cognitive/integrity.js";
 import { modelPolicy } from "../src/cognitive/model-policy.js";
 import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orchestration.js";
 import { checkCognitiveAdmission, executeCognitiveRun, measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
@@ -85,6 +87,68 @@ test("Landing-style offline plan accounts for every work item and preserves link
     return performance.now() - start;
   }).sort((a, b) => a - b);
   t.diagnostic(`Offline planning n=${samples.length} median=${((samples[9] + samples[10]) / 2).toFixed(1)}ms p95=${samples[18].toFixed(1)}ms; ${plan.feasibility.requiredPrimaryCalls} primary domain calls; ${plan.feasibility.primaryTokens} estimated reserved tokens; p95 ${plan.feasibility.p95InputTokens} max ${plan.feasibility.maxInputTokens} estimated input tokens`);
+});
+
+test("offline partial proposal binds exact batches while retaining the approved evidence inventory", async () => {
+  const { run, ...fixture } = await landingFixture();
+  const options = { ...fixture, maxDomainClaimsPerBatch: 1 };
+  const snapshot = structuredClone({ packets: run.packets, sourceIngestion: run.sourceIngestion, approvedIntake: run.approvedIntake });
+  const full = buildOfflineDomainExecutionPlan(run, options);
+  const expectedWorkPlanHash = domainExecutionWorkHash(full);
+  const planned = full.batches.filter(({ status }) => status === "PLANNED");
+  const retention = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  const alongside = planned.find(({ domain }) => domain !== retention.domain);
+  const unrouted = full.batches.find(({ status }) => status === "NO_ROUTED_EVIDENCE");
+  const input = { expectedWorkPlanHash, deferredBatchIds: [retention.id, alongside.id] };
+  const proposal = buildOfflinePartialDomainProposal(run, options, input);
+  assert.equal(proposal.authorizesExecution, false);
+  assert.equal(proposal.fullWorkPlanHash, expectedWorkPlanHash);
+  assert.equal(proposal.executionPacketManifestHash, full.executionPacketManifestHash);
+  assert.equal(proposal.acquisitionManifestHash, snapshot.sourceIngestion.manifestHash);
+  assert.deepEqual(proposal.fullPlanOmissions, full.omissions);
+  assert.deepEqual({ packets: run.packets, sourceIngestion: run.sourceIngestion, approvedIntake: run.approvedIntake }, snapshot);
+  assert.deepEqual(buildOfflinePartialDomainProposal(run, options, { ...input, deferredBatchIds: [...input.deferredBatchIds].reverse() }), proposal);
+  assert.notEqual(buildOfflinePartialDomainProposal(run, options, { ...input, deferredBatchIds: [retention.id] }).proposalHash, proposal.proposalHash);
+
+  assert.deepEqual(proposal.batches, full.batches.map((batch) => input.deferredBatchIds.includes(batch.id)
+    ? { ...batch, status: "PROPOSED_DEFERRAL", reason: "DEFERRED_BY_SCOPE" }
+    : batch));
+  const deferred = proposal.batches.find(({ id }) => id === retention.id);
+  assert.ok(deferred.workItemIds.includes("AP-B2"));
+  const sources = sourceUnitsByPath(run);
+  for (const name of ["session-store", "session-cleanup", "unbounded-store"]) {
+    const unit = sources.get(`src/${name}.js`).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+    assert.ok(deferred.sourceUnitIds.includes(unit.id));
+  }
+  const deferredTokens = [retention, alongside].reduce((sum, { routes: [{ normal }] }) => sum + normal.estimatedInputTokens + normal.reservedOutputTokens, 0);
+  assert.equal(proposal.feasibility.primaryTokens, full.feasibility.primaryTokens - deferredTokens);
+  assert.equal(proposal.feasibility.requiredPrimaryCalls, planned.length - 2);
+  assert.equal(proposal.feasibility.wholeRunValidated, false);
+  assert.throws(() => adaptiveDomainBatchRequest(run, deferred, [], options), /require a planned batch/);
+  for (const ids of [[], [retention.id, retention.id], [unrouted.id], ["missing-batch"]]) {
+    assert.throws(() => buildOfflinePartialDomainProposal(run, options, { ...input, deferredBatchIds: ids }), /defer|deferral|unique/i);
+  }
+  assert.throws(() => buildOfflinePartialDomainProposal(run, { ...options, domainConcurrency: 1 }, input), /work plan changed/);
+
+  // Hold all remaining item outcomes complete to isolate the effect of deferral on readiness.
+  const makeCoverage = (batches) => buildAssessmentCoverageMatrix(fixture.knowledge, run.dossier, [], Object.keys(DOMAINS).map((domain) => ({
+    domain, status: "COMPLETED", assessmentResults: batches.filter((batch) => batch.domain === domain).flatMap(({ status, reason, workItemIds }) =>
+      workItemIds.map((objectId) => status === "PROPOSED_DEFERRAL"
+        ? { objectId, status: "NOT_ATTEMPTED", scope: reason }
+        : { objectId, status: "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" }))
+  })));
+  assert.equal(makeCoverage(full.batches).complete, true);
+  const coverage = makeCoverage(proposal.batches);
+  assert.equal(coverage.complete, false);
+  const missing = coverage.entries.filter(({ status }) => status === "UNKNOWN");
+  assert.deepEqual(missing.map(({ objectId }) => objectId).sort(), [...retention.workItemIds, ...alongside.workItemIds].sort());
+  assert.ok(missing.every(({ evidenceStatus, mandatory }) => mandatory && evidenceStatus === "DEFERRED_BY_SCOPE"));
+  for (const [targetStage, outcome] of [["VERIFICATION_AND_VALIDATION", "HUMAN_REVIEW_REQUIRED"], ["DEPLOYMENT", "BLOCKED_IN_CURRENT_FORM"]]) {
+    const gates = evaluateHardGates({ dossier: { ...run.dossier, targetStage }, registryFindings: [], controlAssessments: [], applicability: [], evidence: [],
+      cognitiveCoverage: { required: true, complete: coverage.complete } }).filter(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE");
+    assert.equal(gates.length, 1);
+    assert.equal(calculateReadiness([], [], gates).outcome, outcome);
+  }
 });
 
 test("Step D2: Landing trial keeps the exact retention units and excludes reference material", async (t) => {
@@ -309,6 +373,13 @@ test("an oversized material evidence group is blocked, not trimmed to fit", asyn
   });
   assert.ok(preview.domainWork.omissions.some(({ sourceUnitId, reason }) => linked.includes(sourceUnitId) && reason === "IN_BLOCKED_BATCH"));
   assert.ok(preview.scenarios.every(({ status, offeredLimits }) => status === "BLOCKED" && offeredLimits === null));
+  const expectedWorkPlanHash = domainExecutionWorkHash(plan);
+  const retainedBlock = buildOfflinePartialDomainProposal(run, options, {
+    expectedWorkPlanHash, deferredBatchIds: [plan.batches.find(({ status }) => status === "PLANNED").id]
+  });
+  assert.deepEqual(retainedBlock.batches.find(({ id }) => id === batch.id), batch);
+  assert.ok(retainedBlock.feasibility.issues.includes("DOMAIN_REQUEST_TOO_LARGE"));
+  assert.throws(() => buildOfflinePartialDomainProposal(run, options, { expectedWorkPlanHash, deferredBatchIds: [batch.id] }), /existing planned batches/);
 });
 
 test("lack of three authorized independent providers blocks batches without hiding evidence", async () => {

@@ -23,7 +23,15 @@ Show the estimate between approved Intake and execution. Mark blocked batches an
 
 The budget-review response includes a read-only `domainWork` view of the same adaptive plan. It lists domains A–F in order and includes each batch's criterion and opaque source-unit IDs, status, and block reason where applicable. Planned batches show the estimated input and reserved output tokens for the primary attempt. `maxRepairInputTokens` is the largest modeled repair input on the batch's eligible routes, including measured batches blocked for size. A blocked batch can still list its selected units. `NO_ROUTED_EVIDENCE` means the planner found no local binding for those items. The `omissions` list accounts for eligible evidence omitted from all executable batches and gives the planner's reason.
 
-The view contains IDs, statuses and estimates. The existing `planHash` binds its source data, and `workPlanHash` ties the viewed batches to the plan the worker checks against approval. The additive response preserves preview hashes and previously queued approvals. In the budget dialog, expand **Domain work** to inspect batch statuses, criterion IDs, evidence counts, primary and repair sizes, and recorded omissions. This view describes the work shared by all three recovery scenarios. Explicit scope deferrals are a subsequent change.
+The view contains IDs, statuses and estimates. The existing `planHash` binds its source data, and `workPlanHash` ties the viewed batches to the plan the worker checks against approval. The additive response preserves preview hashes and previously queued approvals. In the budget dialog, expand **Domain work** to inspect batch statuses, criterion IDs, evidence counts, primary and repair sizes, and recorded omissions. This view describes the work shared by all three recovery scenarios.
+
+### Proposed partial scope
+
+The offline proposal takes the reviewed full work-plan hash and an explicit list of planned batch IDs. Selecting whole batches keeps related criteria and their evidence together. The proposal hash binds the full plan and exact batch selection in plan order. Unknown, duplicate, blocked and unrouted batch IDs are rejected as deferrals, and stale full plans must be reviewed again.
+
+Each `PROPOSED_DEFERRAL` keeps its exact criterion and source-unit IDs, with the original acquisition and execution packet manifests still bound. Other batches retain their status, evidence and request sizes. The proposal records full-plan omissions and recomputes domain feasibility for the remaining work. `authorizesExecution` is false and the request builder requires a planned batch. The proposal is an offline diagnostic. The later approval flow must separately price the whole partial run and bind the selected budget to this exact scope.
+
+The coverage fixture records proposed deferrals as `NOT_ATTEMPTED` with `DEFERRED_BY_SCOPE` to test the outcome of an approved deferral. Mandatory items retain `UNKNOWN` coverage. The existing incomplete-assessment gate requires human review for earlier stages and blocks a deployment recommendation.
 
 ## 3. Enforce the approved limits
 

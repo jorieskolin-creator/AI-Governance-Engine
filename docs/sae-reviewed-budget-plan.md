@@ -29,7 +29,13 @@ The view contains IDs, statuses and estimates. The existing `planHash` binds its
 
 The offline proposal takes the reviewed full work-plan hash and an explicit list of planned batch IDs. Selecting whole batches keeps related criteria and their evidence together. The proposal hash binds the full plan and exact batch selection in plan order. Unknown, duplicate, blocked and unrouted batch IDs are rejected as deferrals, and stale full plans must be reviewed again.
 
-Each `PROPOSED_DEFERRAL` keeps its exact criterion and source-unit IDs, with the original acquisition and execution packet manifests still bound. Other batches retain their status, evidence and request sizes. The proposal records full-plan omissions and recomputes domain feasibility for the remaining work. `authorizesExecution` is false and the request builder requires a planned batch. The proposal is an offline diagnostic. The later approval flow must separately price the whole partial run and bind the selected budget to this exact scope.
+Each `PROPOSED_DEFERRAL` keeps its exact criterion and source-unit IDs, with the original acquisition and execution packet manifests still bound. Other batches retain their status, evidence and request sizes. The proposal records full-plan omissions and recomputes domain feasibility for the remaining work. `authorizesExecution` is false and the request builder requires a planned batch.
+
+The offline partial-budget forecast uses the same scheduler and default and maximum caps as the full-scope review. It reports calls, reserved tokens and elapsed time by stage and for the run, with zero, half and maximum extra attempts. It prices retained extraction batches and their claim bound, verification and adjudication reserves, and interleaved dispute time. Opening understanding and possible solution-fact verification remain priced against the approved evidence, and synthesis and publication estimates reflect the retained claim bound. A remaining blocked batch keeps the scenarios blocked.
+
+`forecastHash` binds the exact proposal, intake, eligible routes, Knowledge Base and forecast. `candidateLimits` describes the budget that fits a scenario. Partial forecasts carry `authorizesExecution: false` and use a separate identity from the full-scope approval preview. The later approval flow must bind the operator's selection to the exact forecast before queueing.
+
+In the offline Landing fixture, retaining two batches and a bound of four claims reduced the zero-extra estimate from 103 to 22 calls, from 2,074,403 to 460,977 reserved tokens and from 1,930 to 490 seconds. These are modeled costs for one explicit selection.
 
 The coverage fixture records proposed deferrals as `NOT_ATTEMPTED` with `DEFERRED_BY_SCOPE` to test the outcome of an approved deferral. Mandatory items retain `UNKNOWN` coverage. The existing incomplete-assessment gate requires human review for earlier stages and blocks a deployment recommendation.
 

@@ -23,6 +23,10 @@ const pdfMarker = "alder-local-page-sentinel";
 const pagesPerPdf = 28;
 const monitoringObligation = "The monitoring review is required for the assessed solution.";
 
+function promptSection(prompt, heading, nextHeading) {
+  return JSON.parse(prompt.split(`\n${heading}\n`)[1].split(`\n${nextHeading}`)[0]);
+}
+
 function repoFile(path, content, type) {
   const file = new File([content], path.split("/").at(-1), { type });
   return Object.defineProperty(file, "webkitRelativePath", { value: `alder/${path}` });
@@ -72,7 +76,7 @@ async function mixedFixture() {
   return { folder, pdfs };
 }
 
-test("mixed repository and PDF Intake retains evidence and previews the reviewed budget offline", async (t) => {
+test("mixed repository and PDF replay binds the reviewed budget through independent review and publication", async (t) => {
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline mixed fixture cannot fetch"); });
   const { folder, pdfs } = await mixedFixture();
   const { assessedRoot, files } = repositoryFileSelection(folder, pdfs);
@@ -148,7 +152,8 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
     sourceId === lateMonitoring.sourceId && evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT"
     && locator === lateMonitoring.locator && JSON.parse(content).sanitizedExcerpt.includes(monitoringObligation));
   const selectedFor = (objectId) => new Set(planned.filter(({ workItemIds }) => workItemIds.includes(objectId)).flatMap(({ sourceUnitIds }) => sourceUnitIds));
-  assert.ok(monitoringUnits.some(({ id, assuranceCeiling }) => assuranceCeiling === "DECLARED" && selectedFor("CTRL-F5").has(id)));
+  const monitoringUnit = monitoringUnits.find(({ id, assuranceCeiling }) => assuranceCeiling === "DECLARED" && selectedFor("CTRL-F5").has(id));
+  assert.ok(monitoringUnit);
   const retentionUnit = units.find(({ sourceId, evidenceKind }) => pathsBySource.get(sourceId) === "src/cards/card-weights-99.js"
     && evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
   assert.equal(retentionUnit.assuranceCeiling, "IMPLEMENTED");
@@ -175,21 +180,113 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
   releaseLocalEvidenceForCognitiveExecution(run);
   assert.equal(run.localSourceUnits.length, 0);
   assert.equal(buildBudgetReview(run, { ...previewOptions, limits: testLimits }).previewHash, reviewed.previewHash);
+  const claimSpecs = {
+    "CTRL-B2": { domain: "B", unit: retentionUnit, quote: '"operation":"DELETE_OR_PURGE"', statement: "The implementation contains an expiry-based session record cleanup operation." },
+    "CTRL-F5": { domain: "F", unit: monitoringUnit, quote: monitoringObligation, statement: "The governance review states that a monitoring review is required." }
+  };
+  const observedBatches = [];
+  const emitted = [];
+  const rolesBySchema = new Map();
+  const batchKey = (domain, workItemIds, sourceUnitIds) => JSON.stringify([domain, [...workItemIds].sort(), [...sourceUnitIds].sort()]);
   const executionBudget = modelBudgetForReview(reviewed, chosen);
-  const { cognitive } = await executeCognitiveRun(run, { ...options, budget: executionBudget, expectedWorkPlanHash: reviewed.workPlanHash,
+  const { cognitive, coverageMatrix, publicationGate, hardGates } = await executeCognitiveRun(run, { ...options, budget: executionBudget, expectedWorkPlanHash: reviewed.workPlanHash,
     adaptiveDomainBatching: true, transport: ({ profile, schemaName, prompt }) => {
       assert.doesNotMatch(prompt, markers);
-      const value = schemaName === "solution_model" ? { facts: [], contradictions: [], unknowns: [] }
-        : schemaName === "readiness_synthesis" ? { items: [] }
-          : /^domain_[a-f]_claims$/.test(schemaName) ? { claims: [] } : null;
-      assert.ok(value, `Unexpected offline stage: ${schemaName}`);
+      rolesBySchema.set(schemaName, profile.role);
+      const { stage, sourceUnitIds } = run.transmissionManifest.at(-1);
+      let value;
+      const domain = /^DOMAIN_([A-F])$/.exec(stage)?.[1];
+      if (domain) {
+        const workItemIds = promptSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId);
+        observedBatches.push(batchKey(domain, workItemIds, sourceUnitIds));
+        const controlId = workItemIds.find((id) => Object.hasOwn(claimSpecs, id));
+        value = { claims: [] };
+        if (controlId) {
+          const { unit, quote, statement } = claimSpecs[controlId];
+          assert.ok(sourceUnitIds.includes(unit.id) && prompt.includes(quote));
+          emitted.push(controlId);
+          value.claims.push({ claimType: "CONTROL_SUPPORT", statement, sourceUnitIds: [unit.id],
+            evidenceQuotes: [{ sourceUnitId: unit.id, quote }], controlIds: [controlId], domains: [domain],
+            assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [], severity: "HIGH",
+            proposedAssuranceState: unit.assuranceCeiling, proposedFindingState: null, absenceTest: null, limitations: ["Evidence is restricted to this source."] });
+        }
+      } else if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+      else if (schemaName === "targeted_rescan") value = { claims: [] };
+      else if (schemaName === "claim_verification" || schemaName === "claim_adjudication") {
+        const adjudicating = schemaName === "claim_adjudication";
+        const claim = promptSection(prompt, "CANDIDATE_CLAIM", adjudicating ? "VERIFICATIONS" : "SOURCE_PACKET");
+        const disputed = claim.controlIds.includes("CTRL-F5") && !adjudicating;
+        value = { status: disputed ? "PARTIAL" : "SUPPORTED", rationale: disputed ? "The scope needs adjudication." : "The exact citation supports the scoped statement.",
+          checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], acceptedAssuranceState: claim.proposedAssuranceState,
+          mappingStatus: "SUPPORTED", scopeStatus: "SUPPORTED", quoteStatus: "SUPPORTED" };
+      } else if (schemaName === "readiness_synthesis") {
+        const { lockedFindings } = promptSection(`${prompt}\n`, "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA");
+        value = { items: lockedFindings.map(({ id, controlIds: [controlId], domains: [findingDomain], statement }) => ({
+          id: controlId, section: "DOMAIN_NARRATIVE", domain: findingDomain, authority: null, text: statement,
+          findingIds: [id], controlIds: [controlId], gateIds: [], evidenceIds: [], actionIds: [] })) };
+      } else {
+        assert.equal(schemaName, "narrative_fact_check");
+        const { items } = promptSection(prompt, "SYNTHESIS", "LOCKED_FINDINGS");
+        value = { supported: true, itemResults: items.filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC")
+          .map(({ id }) => ({ itemId: id, status: "SUPPORTED", rationale: "The text matches the locked finding.", correctedText: "",
+            issueType: null, affectedFindingIds: [], affectedActionIds: [] })) };
+      }
       return { value, responseModel: profile.model, usage: { totalTokens: 125 } };
     } });
-  assert.equal(cognitive.budget.calls, planned.length + 2);
+  assert.deepEqual(observedBatches.sort(), planned.map(({ domain, workItemIds, sourceUnitIds }) => batchKey(domain, workItemIds, sourceUnitIds)).sort());
+  assert.deepEqual(emitted.sort(), Object.keys(claimSpecs).sort());
+  assert.equal(cognitive.budget.calls, planned.length + 8);
   assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 0);
   assert.deepEqual(cognitive.budget.reviewed, run.approvedBudget);
   assert.ok(cognitive.modelExecutionTrace.every(({ status }) => status === "COMPLETED"));
-  assert.equal(cognitive.lockedFindings.length, 0);
+  const actualStages = {};
+  for (const { schemaName, requestSize } of cognitive.modelExecutionTrace) {
+    const stage = rolesBySchema.get(schemaName);
+    const actual = actualStages[stage] ??= { calls: 0, reservedTokens: 0 };
+    actual.calls += 1;
+    actual.reservedTokens += requestSize.estimatedInputTokens + requestSize.reservedOutputTokens;
+  }
+  const reservedTokens = Object.values(actualStages).reduce((sum, stage) => sum + stage.reservedTokens, 0);
+  assert.ok(cognitive.budget.calls <= chosen.required.run.calls && reservedTokens <= chosen.required.run.tokens);
+  for (const [stage, actual] of Object.entries(actualStages)) {
+    assert.ok(actual.calls <= chosen.required.stages[stage].calls, stage);
+    assert.ok(actual.reservedTokens <= chosen.required.stages[stage].tokens, stage);
+  }
+  assert.equal(cognitive.lockedFindings.length, 2);
+  for (const [controlId, { domain, unit, quote }] of Object.entries(claimSpecs)) {
+    const finding = cognitive.lockedFindings.find(({ controlIds }) => controlIds.includes(controlId));
+    assert.equal(finding.proposedAssuranceState, unit.assuranceCeiling);
+    assert.equal(finding.evidenceLinks.length, 1);
+    const [link] = finding.evidenceLinks;
+    assert.equal(link.sourceUnitId, unit.id);
+    assert.equal(link.sourceUnitHash, unit.sha256);
+    assert.equal(link.locator, unit.locator);
+    assert.equal(link.quote, quote);
+    assert.equal(link.locallyVerified, true);
+    const sent = cognitive.transmissionManifest.filter(({ sourceUnitIds }) => sourceUnitIds.includes(unit.id));
+    const extract = sent.find(({ stage }) => stage === `DOMAIN_${domain}`);
+    const review = sent.filter(({ stage }) => ["EVIDENCE_VERIFICATION", "TARGETED_RESCAN", "EVIDENCE_VERIFICATION_RECHECK", "ADJUDICATION"].includes(stage));
+    assert.deepEqual(review.map(({ stage }) => stage), controlId === "CTRL-B2" ? ["EVIDENCE_VERIFICATION"]
+      : ["EVIDENCE_VERIFICATION", "TARGETED_RESCAN", "EVIDENCE_VERIFICATION_RECHECK", "ADJUDICATION"]);
+    assert.deepEqual(cognitive.verificationRecords.filter(({ claimId }) => claimId === finding.claimId).map(({ status }) => status),
+      controlId === "CTRL-B2" ? ["SUPPORTED"] : ["PARTIAL", "PARTIAL", "SUPPORTED"]);
+    assert.notEqual(review[0].provider, extract.provider);
+    if (controlId === "CTRL-F5") {
+      const [, rescan, recheck, adjudication] = review;
+      assert.notEqual(rescan.provider, review[0].provider);
+      assert.notEqual(recheck.provider, extract.provider);
+      assert.equal(new Set([extract.provider, recheck.provider, adjudication.provider]).size, 3);
+    }
+  }
+  const synthesis = cognitive.transmissionManifest.find(({ stage }) => stage === "CONTROLLED_SYNTHESIS");
+  const factCheck = cognitive.transmissionManifest.find(({ stage }) => stage === "FINAL_FACT_CHECK");
+  assert.notEqual(synthesis.provider, factCheck.provider);
+  assert.equal(cognitive.factCheckIntegrity.valid, true);
+  const checkedItems = cognitive.narrative.items.filter(({ supportStatus }) => supportStatus === "FACT_CHECKED");
+  assert.deepEqual(checkedItems.flatMap(({ findingIds }) => findingIds).sort(), cognitive.lockedFindings.map(({ id }) => id).sort());
+  assert.equal(coverageMatrix.complete, false);
+  assert.ok(hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.equal(publicationGate.status, "REPORT_WITH_LIMITATIONS");
   assert.ok(cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
   assert.equal(noFetch.mock.callCount(), 0);
   t.diagnostic(JSON.stringify({ codeLines, files: sources.length, pdfPages: [...localPdfPages.values()].reduce((sum, pages) => sum + pages.size, 0),
@@ -200,7 +297,6 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
       pdfUnits: pdfUnits.map(({ sourceId, locator, evidenceKind, id }) =>
         ({ path: pathsBySource.get(sourceId), locator, evidenceKind, routed: routed.has(id) })) },
     planning: plan.feasibility, blocked: preview.batchesBlocked,
-    replay: { calls: cognitive.budget.calls,
-      reservedTokens: cognitive.modelExecutionTrace.reduce((sum, { requestSize }) => sum + requestSize.estimatedInputTokens + requestSize.reservedOutputTokens, 0) },
+    replay: { calls: cognitive.budget.calls, reservedTokens, actualStages, publication: publicationGate.status },
     scenarios: preview.scenarios.map(({ id, status, required, defaultShortfalls }) => ({ id, status, required, defaultShortfalls })) }));
 });

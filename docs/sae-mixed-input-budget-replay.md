@@ -42,6 +42,22 @@ Even with zero extra attempts, the forecast reserves a dispute path per possible
 | Verification | 37 / 160 | 543,812 / 500,000 | 1,630 s / 600 s |
 | Adjudication | 18 / 32 | 321,732 / 200,000 | 1,210 s / 300 s |
 
-The zero-extra replay completes **20 injected calls** and sums **561,610 reserved tokens** across the attempted requests under explicit test-only ceilings. The transcript returns empty facts and claims to exercise the sized opening, domain and synthesis requests. It therefore supplies no large-fixture sample for response-dependent verification or publication cost. Landing and Juniper cover those branches on their pinned transcripts. [Landing replay](sae-landing-reviewed-budget-replay.md) · [Juniper replay](sae-juniper-reviewed-budget-replay.md)
+## Claim-bearing replay
+
+Under explicit test-only ceilings, the zero-extra scenario completes **26 injected calls** and sums **651,468 reserved tokens** across attempted requests. The worker sends exactly the approved 18 domain batches with the same work items and source-unit IDs. The totals below use rendered input estimates and reserved output capacity.
+
+| Stage | Calls, forecast / replay | Reserved tokens, forecast / replay |
+|---|---:|---:|
+| Whole run | 94 / 26 | 2,018,986 / 651,468 |
+| Solution understanding | 1 / 1 | 54,348 / 54,348 |
+| Domain assessment, including F5 rescan | 36 / 19 | 1,005,194 / 507,242 |
+| Verification | 37 / 3 | 543,812 / 22,476 |
+| Adjudication | 18 / 1 | 321,732 / 9,565 |
+| Synthesis | 1 / 1 | 43,900 / 25,816 |
+| Final fact check | 1 / 1 | 50,000 / 32,021 |
+
+B2 locks at `IMPLEMENTED` after independent verification of the expiry-cleanup implementation. F5 uses the exact obligation on PDF page 28. It receives two partial verification outcomes, separated by a targeted rescan, and locks at `DECLARED` after adjudication. The fixture checks the sent unit IDs, exact quotes, source-unit hashes and locators, and three distinct providers for F5 extraction, verification and adjudication. The final fact check uses a provider independent of synthesis and preserves both narratives. The report retains the incomplete-assessment gate and publication limitation for mandatory coverage still missing.
+
+The earlier empty-response replay completed 20 injected calls and reserved 561,610 tokens. This two-claim transcript measures one response-dependent path. Maximum claim volume and live provider usage and latency remain open.
 
 This fixture covers deterministic acquisition at the stated volume. It uses text-native PDFs and checks the serialized request size locally. OCR, upload limits at the HTTP boundary, near-deadline independent review and live provider latency remain open measurements.

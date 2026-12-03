@@ -1135,6 +1135,108 @@ test("worker executes only approved retained batches and records deferred mandat
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test("an approved partial assessment preserves distinct outcomes after a retained batch fails", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline worker cannot fetch"); });
+  const logPath = "src/redacted-log.js";
+  const { run, ...fixture } = await landingFixture([{ path: logPath, mimeType: "application/javascript",
+    content: "export function audit(logger, summary) { logger.info(redactText(summary)); }" }]);
+  const budget = new ModelBudget().view();
+  const partialBudgetReviewOptions = { budget, limits: budgetReviewLimits(budget), maxExtraAttempts: 4 };
+  const execution = { ...fixture, maxDomainClaimsPerBatch: 1, adaptiveDomainBatching: true, domainConcurrency: 1 };
+  const review = { ...execution, ...partialBudgetReviewOptions };
+  const full = buildOfflineDomainExecutionPlan(run, review);
+
+  // B1 completes, B2 fails, B3 was deferred, B4 is skipped after the failure, and B5 has no local binding.
+  const [first, failing, deferred, skipped, unrouted, otherDomain] = ["CTRL-B1", "CTRL-B2", "CTRL-B3", "CTRL-B4", "CTRL-B5", "CTRL-D1"]
+    .map((objectId) => full.batches.find(({ workItemIds }) => workItemIds.includes(objectId)));
+  assert.deepEqual(full.batches.filter(({ domain }) => domain === "B"), [first, failing, deferred, skipped, unrouted]);
+  assert.deepEqual([first, failing, deferred, skipped, otherDomain].map(({ status }) => status), Array(5).fill("PLANNED"));
+  assert.equal(unrouted.status, "NO_ROUTED_EVIDENCE");
+  const retained = new Set([first.id, failing.id, skipped.id, otherDomain.id]);
+  const forecast = buildOfflinePartialBudgetForecast(run, review, { expectedWorkPlanHash: domainExecutionWorkHash(full),
+    deferredBatchIds: full.batches.filter(({ id, status }) => status === "PLANNED" && !retained.has(id)).map(({ id }) => id) });
+  const approval = createPartialBudgetApproval(run, review, { ...forecast, confirmed: true, scenarioId: "NONE" });
+  const unit = sourceUnitsByPath(run).get(logPath).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE");
+  assert.ok(first.sourceUnitIds.includes(unit.id));
+
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const readCheckpoint = (state) => deserializeDurableRun(JSON.parse(JSON.stringify(state)));
+  const worker = readCheckpoint(serializeDurableRun({ ...run, approvedPartialBudget: approval, status: "QUEUED" }));
+  worker.status = "RUNNING";
+  let failureCheckpoint;
+  const domainCalls = [];
+  const verified = [];
+  const result = await executeCognitiveRun(worker, { ...execution, partialBudgetReviewOptions,
+    onCheckpoint: ({ kind, status }) => {
+      if (kind === "DOMAIN_BATCH" && status === "FAILED") failureCheckpoint = readCheckpoint(serializeDurableRun(worker));
+    },
+    transport: async ({ profile, prompt, schemaName }) => {
+      let value;
+      if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+      else if (/^domain_[a-f]_claims$/.test(schemaName)) {
+        const workItemIds = jsonSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId);
+        domainCalls.push({ workItemIds, sourceUnitIds: [...prompt.matchAll(/^SOURCE_UNIT (\S+)/gm)].map(([, id]) => id).sort() });
+        if (workItemIds.includes("CTRL-B2")) throw Object.assign(new Error("Fixture provider rejected the retained request"), { statusCode: 400, usage: { totalTokens: 100 } });
+        value = { claims: workItemIds.includes("CTRL-B1") ? [{ claimType: "CONTROL_SUPPORT", controlIds: ["CTRL-B1"],
+          statement: "The implementation records a redacted payload on the application log lineage.", sourceUnitIds: [unit.id],
+          evidenceQuotes: [{ sourceUnitId: unit.id, quote: unit.content }], assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [],
+          domains: ["B"], severity: "MEDIUM", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static implementation only."] }] : [] };
+      } else if (schemaName === "claim_verification") {
+        const claim = jsonSection(prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET");
+        verified.push({ claimId: claim.id, provider: profile.provider });
+        value = fixtureVerification(claim);
+      } else if (schemaName === "readiness_synthesis") value = { items: [] };
+      else assert.fail(`Unexpected fixture request: ${schemaName}`);
+      return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+    } });
+
+  assert.deepEqual(domainCalls, [first, failing, otherDomain].map(({ workItemIds, sourceUnitIds }) => ({ workItemIds, sourceUnitIds })));
+  assert.equal(failureCheckpoint?.status, "INTERRUPTED");
+  assert.deepEqual(failureCheckpoint.approvedPartialBudget, approval);
+  const firstCheckpoint = failureCheckpoint.domainBatchProgress.find(({ batchId }) => batchId === first.id);
+  assert.equal(firstCheckpoint.status, "COMPLETED");
+  assert.equal(firstCheckpoint.provisionalClaims.length, 1);
+  const [candidate] = firstCheckpoint.provisionalClaims;
+  assert.equal(verified.length, 1);
+  assert.equal(verified[0].claimId, candidate.id);
+  assert.notEqual(verified[0].provider, candidate.extractor.provider);
+
+  const failedCheckpoint = failureCheckpoint.domainBatchProgress.find(({ batchId }) => batchId === failing.id);
+  assert.equal(failedCheckpoint.status, "FAILED");
+  assert.equal(failedCheckpoint.failureCode, "PROVIDER_INVALID_REQUEST");
+  assert.deepEqual(failedCheckpoint.provisionalClaims, []);
+  const expectedOutcomes = [
+    [failing, "FAILED", "PROVIDER_INVALID_REQUEST", "Assessment failed"],
+    [deferred, "NOT_ATTEMPTED", "DEFERRED_BY_SCOPE", "Deferred by approved assessment scope"],
+    [skipped, "NOT_ATTEMPTED", "NOT_ATTEMPTED_AFTER_BATCH_FAILURE", "Not attempted after an earlier batch stopped"],
+    [unrouted, "NOT_ATTEMPTED", "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING", "No local evidence binding for this item"]
+  ];
+  assert.deepEqual(failedCheckpoint.assessmentResults, expectedOutcomes.flatMap(([batch, status, scope]) =>
+    batch.workItemIds.map((objectId) => ({ objectId, status, scope }))));
+
+  const restored = readCheckpoint(serializeDurableRun(worker));
+  const restoredResult = validateReadinessPackage(restored.result);
+  assert.deepEqual(restoredResult, result);
+  assert.deepEqual(restoredResult.cognitive.budget.reviewedPartial.approval, approval);
+  assert.ok(restoredResult.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-B1")));
+  assert.equal(restoredResult.coverageMatrix.domainStatus.B, "PARTIAL");
+  assert.equal(restoredResult.coverageMatrix.complete, false);
+  assert.ok(restoredResult.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.ok(["HUMAN_REVIEW_REQUIRED", "BLOCKED_IN_CURRENT_FORM"].includes(restoredResult.recommendation.outcome));
+  const coverage = new Map(restoredResult.coverageMatrix.entries.map((entry) => [entry.objectId, entry]));
+  const report = new Map(criterionOutcomeRows(restoredResult).map(({ objectId, outcome }) => [objectId, outcome]));
+  assert.equal(report.get("CTRL-B1"), "Independently verified work recorded");
+  assert.equal(report.get("CTRL-D1"), "Searched in a bounded batch — no supported result retained");
+  for (const [batch, status, scope, outcome] of expectedOutcomes) {
+    for (const id of batch.workItemIds) {
+      assert.equal(coverage.get(id).status, status === "FAILED" ? "FAILED" : "UNKNOWN", id);
+      assert.equal(coverage.get(id).evidenceStatus, scope, id);
+      assert.equal(report.get(id), outcome, id);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline scenario cannot fetch"); });
   const { run, ...options } = await landingFixture();

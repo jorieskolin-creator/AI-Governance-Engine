@@ -1411,13 +1411,17 @@ export async function executeCognitiveRun(run, options = {}) {
   const itemSearchScopes = domainResults.flatMap(({ domain, assessmentResults = [] }) => assessmentResults
     .filter(({ status }) => status === "NO_EVIDENCE_FOUND")
     .map(({ objectId, scope }) => ({ domain, objectId, scope })));
+  const reviewedPartial = partial ? {
+    approval: partial.approval,
+    deferredBatches: partial.deferredBatches.map(({ id, domain, workItemIds, sourceUnitIds }) => ({ id, domain, workItemIds, sourceUnitIds }))
+  } : null;
   const cognitive = {
     contractVersion: COGNITIVE_CONTRACT_VERSION, rolloutMode: "ENABLED", solutionModel, derivedSourceUnits: derivedSourceUnits.map(({ content, ...item }) => ({ ...item, contentHash: sha256(content) })),
     claimLedger: [...claimRecords.values()], contradictionGraph: consolidated.contradictionGraph, verificationRecords, adjudicatedClaims, unresolvedClaims, lockedFindings, findingLockRecords,
     coverage: { ...cognitiveCoverage, verificationTelemetry: verificationSummary, itemSearchScopes }, coverageMatrix, narrative: publicationGate.status === "REPORT_WITHHELD" ? deterministicNarrative(provisional, lockedFindings) : synthesis, factCheck, factCheckIntegrity,
     reanalysisTrace, publicationGate, actionGroundingRecords: provisional.actionGroundingRecords, integrityIncidents,
     transmissionManifest: run.transmissionManifest, modelExecutionTrace: client.traces,
-    budget: { ...budget.view(), ...(run.approvedBudget && { reviewed: run.approvedBudget }) },
+    budget: { ...budget.view(), ...(run.approvedBudget && { reviewed: run.approvedBudget }), ...(reviewedPartial && { reviewedPartial }) },
     authorityBoundary: "The Engine recommends readiness and required actions. Authorized humans make formal decisions."
   };
   const lockedEvidence = [...evidenceFromLockedFindings(lockedFindings, sourceUnits, now), ...scanner.evidence];

@@ -1,6 +1,7 @@
 import { DOMAINS, invariant } from "../contracts.js";
 import { sha256 } from "../core/hash.js";
 import { CLAIM_REVIEW_STEPS } from "./claim-review-timing.js";
+import { PARTIAL_BUDGET_APPROVAL_VERSION } from "./contracts.js";
 import { buildOfflineDomainExecutionPlan, buildOfflinePartialDomainProposal, domainExecutionWorkHash } from "./domain-execution-plan.js";
 import { measureReviewedOpening } from "./pipeline.js";
 import { ModelBudget } from "./provider-client.js";
@@ -191,8 +192,6 @@ export function buildOfflinePartialBudgetForecast(run, options, selection) {
   return buildPartialBudgetReview(run, options, selection).forecast;
 }
 
-const partialApprovalVersion = "partial-budget-approval-1.0.0";
-
 function partialApprovalMismatch(message) {
   return Object.assign(new Error(message), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
 }
@@ -210,12 +209,12 @@ function resolvePartialApproval(run, options, { snapshotHash, fullWorkPlanHash, 
     throw Object.assign(new Error("This budget is unavailable for the proposed partial scope."), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
   }
   const binding = {
-    version: partialApprovalVersion, confirmed: true, runId: forecast.runId, snapshotHash: forecast.snapshotHash,
+    version: PARTIAL_BUDGET_APPROVAL_VERSION, confirmed: true, runId: forecast.runId, snapshotHash: forecast.snapshotHash,
     packetManifestHash: forecast.packetManifestHash, fullWorkPlanHash: forecast.fullWorkPlanHash,
     proposalHash: forecast.proposalHash, forecastHash: forecast.forecastHash, deferredBatchIds: forecast.deferredBatchIds,
     scenarioId: scenario.id, limits: scenario.candidateLimits, extraAttempts: scenario.extraAttempts
   };
-  return { approval: { ...binding, approvalHash: sha256(binding) }, proposal,
+  return { approval: { ...binding, approvalHash: sha256(binding) }, proposal, deferredBatches: forecast.deferredBatches,
     budget: reviewedModelBudget(binding.limits, forecast.holds, binding.extraAttempts) };
 }
 
@@ -231,14 +230,14 @@ export function createPartialBudgetApproval(run, options, input) {
 }
 
 export function revalidatePartialBudgetApproval(run, options, approval) {
-  if (approval?.version !== partialApprovalVersion || approval.confirmed !== true || approval.runId !== run.id) {
+  if (approval?.version !== PARTIAL_BUDGET_APPROVAL_VERSION || approval.confirmed !== true || approval.runId !== run.id) {
     throw partialApprovalMismatch("The stored partial budget approval requires a new review.");
   }
   const current = resolvePartialApproval(run, options, approval);
   if (sha256(current.approval) !== sha256(approval)) {
     throw partialApprovalMismatch("The stored partial budget approval differs from the current reviewed plan.");
   }
-  return { proposal: current.proposal, budget: current.budget };
+  return current;
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {

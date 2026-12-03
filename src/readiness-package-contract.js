@@ -1,8 +1,8 @@
-import { HUMAN_AUTHORITIES, READINESS_OUTCOMES, invariant } from "./contracts.js";
-import { sha256 } from "./core/hash.js";
+import { DOMAINS, HUMAN_AUTHORITIES, READINESS_OUTCOMES, invariant } from "./contracts.js";
+import { sha256, stableId } from "./core/hash.js";
 import { EVIDENCE_ACQUISITION_VERSION, INGESTION_DISPOSITIONS, LIMITED_SOURCE_ROLES } from "./core/source-ingestion.js";
 import { REPOSITORY_SCOPE_VERSION, SOURCE_INGESTION_VERSION } from "../public/upload-types.js";
-import { COGNITIVE_CONTRACT_VERSION, COVERAGE_STATES, PUBLICATION_STATES } from "./cognitive/contracts.js";
+import { COGNITIVE_CONTRACT_VERSION, COVERAGE_STATES, PARTIAL_BUDGET_APPROVAL_VERSION, PUBLICATION_STATES } from "./cognitive/contracts.js";
 import { VERIFICATION_BRANCHES } from "./cognitive/verification-telemetry.js";
 
 export const READINESS_PACKAGE_VERSIONS = Object.freeze(["1.4.0", "2.6.0"]);
@@ -338,6 +338,33 @@ const COGNITIVE_ARRAY_FIELDS = Object.freeze([
   "modelExecutionTrace", "integrityIncidents"
 ]);
 
+const APPROVED_BUDGET_METRICS = { calls: "maxCalls", tokens: "maxTokens", elapsedMs: "maxMs" };
+const BUDGET_CAP_SCHEMA = {
+  type: "object", additionalProperties: false, required: Object.keys(APPROVED_BUDGET_METRICS),
+  properties: Object.fromEntries(Object.keys(APPROVED_BUDGET_METRICS).map((metric) => [metric, { type: "integer", minimum: 0 }]))
+};
+const APPROVAL_HASH_FIELDS = ["snapshotHash", "packetManifestHash", "fullWorkPlanHash", "proposalHash", "forecastHash", "approvalHash"];
+const DISTINCT_IDS_SCHEMA = { type: "array", minItems: 1, uniqueItems: true, items: { type: "string", minLength: 1 } };
+const PARTIAL_APPROVAL_PROPERTIES = {
+  version: { const: PARTIAL_BUDGET_APPROVAL_VERSION }, confirmed: { const: true }, runId: { type: "string", minLength: 1 },
+  ...Object.fromEntries(APPROVAL_HASH_FIELDS.map((field) => [field, SHA256_SCHEMA])),
+  deferredBatchIds: DISTINCT_IDS_SCHEMA, scenarioId: { enum: ["NONE", "HALF", "MAXIMUM"] },
+  limits: { type: "object", additionalProperties: false, required: ["run", "stages"], properties: {
+    run: BUDGET_CAP_SCHEMA, stages: { type: "object", minProperties: 1, additionalProperties: BUDGET_CAP_SCHEMA }
+  } },
+  extraAttempts: { type: "integer", minimum: 0 }
+};
+const DEFERRED_BATCH_PROPERTIES = {
+  id: { type: "string", pattern: "^domain-batch-[a-f0-9]{24}$" }, domain: { enum: Object.keys(DOMAINS) },
+  workItemIds: DISTINCT_IDS_SCHEMA, sourceUnitIds: { ...DISTINCT_IDS_SCHEMA, items: { type: "string", pattern: "^unit-[a-f0-9]{24}$" } }
+};
+const REVIEWED_PARTIAL_PROPERTIES = {
+  approval: { type: "object", additionalProperties: false, required: Object.keys(PARTIAL_APPROVAL_PROPERTIES), properties: PARTIAL_APPROVAL_PROPERTIES },
+  deferredBatches: { type: "array", minItems: 1, items: {
+    type: "object", additionalProperties: false, required: Object.keys(DEFERRED_BATCH_PROPERTIES), properties: DEFERRED_BATCH_PROPERTIES
+  } }
+};
+
 const VERIFICATION_BRANCH_COUNT_FIELDS = ["completedChecks", "failedChecks", "failedBeforeTransport", "providerAttempts", "failedProviderAttempts", "attemptsWithUsage", "attemptsWithTotalTokens"];
 const VERIFICATION_BRANCH_SCHEMA = {
   type: "object", additionalProperties: false, required: ["status", "skipReason", "usageAvailability", ...VERIFICATION_BRANCH_COUNT_FIELDS],
@@ -391,7 +418,9 @@ const COGNITIVE_SCHEMA = Object.freeze({
     factCheck: { type: "object" },
     factCheckIntegrity: { type: "object" },
     publicationGate: PUBLICATION_GATE_SCHEMA,
-    budget: { type: "object" },
+    budget: { type: "object", properties: { reviewedPartial: {
+      type: "object", additionalProperties: false, required: Object.keys(REVIEWED_PARTIAL_PROPERTIES), properties: REVIEWED_PARTIAL_PROPERTIES
+    } } },
     claimLedger: { type: "array" },
     contradictionGraph: { type: "array" },
     verificationRecords: { type: "array" },
@@ -530,6 +559,46 @@ function jsonSafe(value, path = "$") {
   for (const [key, child] of Object.entries(value)) jsonSafe(child, `${path}.${key}`);
 }
 
+function exactFields(value, properties, path) {
+  objectValue(value, path);
+  invariant(Object.keys(value).length === Object.keys(properties).length && Object.keys(properties).every((field) => Object.hasOwn(value, field)),
+    `${path} contains missing or unregistered fields`);
+}
+
+function validateReviewedPartial(pkg) {
+  const { budget } = pkg.cognitive;
+  if (!Object.hasOwn(budget, "reviewedPartial")) return;
+  exactFields(budget.reviewedPartial, REVIEWED_PARTIAL_PROPERTIES, "package.cognitive.budget.reviewedPartial");
+  const { approval, deferredBatches } = budget.reviewedPartial;
+  exactFields(approval, PARTIAL_APPROVAL_PROPERTIES, "partial budget approval");
+  const { approvalHash, ...binding } = approval;
+  invariant(!Object.hasOwn(budget, "reviewed") && approval.confirmed === true && approval.version === PARTIAL_BUDGET_APPROVAL_VERSION
+    && approval.runId === pkg.runId && PARTIAL_APPROVAL_PROPERTIES.scenarioId.enum.includes(approval.scenarioId)
+    && APPROVAL_HASH_FIELDS.every((field) => typeof approval[field] === "string" && /^[a-f0-9]{64}$/.test(approval[field]))
+    && approvalHash === sha256(binding), "Partial budget approval failed its integrity check");
+  invariant(Number.isSafeInteger(approval.extraAttempts) && approval.extraAttempts >= 0
+    && approval.extraAttempts === budget.executionAllowances?.maxAdditionalAttempts, "Partial budget approval attempt allowance differs from execution");
+  objectValue(approval.limits?.stages, "partial budget stage limits");
+  for (const [metric, cap] of Object.entries(APPROVED_BUDGET_METRICS)) {
+    const stageCaps = Object.fromEntries(Object.entries(approval.limits.stages).map(([stage, limits]) => [stage, limits?.[metric]]));
+    invariant(Number.isSafeInteger(approval.limits.run?.[metric]) && approval.limits.run[metric] === budget[cap]
+      && sha256(stageCaps) === sha256(budget[`${cap}ByStage`]), "Partial budget approval caps differ from execution");
+  }
+  invariant(Array.isArray(deferredBatches) && deferredBatches.length > 0, "Partial budget approval requires deferred batches");
+  const deferredItemKeys = deferredBatches.flatMap((batch) => {
+    exactFields(batch, DEFERRED_BATCH_PROPERTIES, "deferred batch");
+    invariant(Object.hasOwn(DOMAINS, batch.domain) && Array.isArray(batch.workItemIds) && batch.workItemIds.length > 0
+      && batch.id === stableId("domain-batch", { domain: batch.domain, workItemIds: batch.workItemIds }), "Invalid deferred batch work identity");
+    invariant(Array.isArray(batch.sourceUnitIds) && batch.sourceUnitIds.length > 0 && new Set(batch.sourceUnitIds).size === batch.sourceUnitIds.length
+      && batch.sourceUnitIds.every((id) => typeof id === "string" && /^unit-[a-f0-9]{24}$/.test(id)), "Deferred batches must reference opaque evidence IDs");
+    return batch.workItemIds.map((id) => `${batch.domain}:${id}`);
+  });
+  invariant(sha256(deferredBatches.map(({ id }) => id)) === sha256(approval.deferredBatchIds), "Deferred batches differ from the approved list");
+  const rows = pkg.coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "DEFERRED_BY_SCOPE");
+  invariant(new Set(deferredItemKeys).size === deferredItemKeys.length && rows.every(({ status, mandatory }) => status === "UNKNOWN" && mandatory === true)
+    && sha256(rows.map(({ domain, objectId }) => `${domain}:${objectId}`).sort()) === sha256(deferredItemKeys.sort()), "Deferred criteria differ from the coverage matrix");
+}
+
 function validateCognitiveContract(pkg) {
   if (pkg.schemaVersion === "1.4.0") {
     invariant(!Object.hasOwn(pkg, "cognitive"), "ReadinessPackage 1.4.0 must not contain a cognitive contract");
@@ -545,6 +614,7 @@ function validateCognitiveContract(pkg) {
   invariant(typeof pkg.cognitive.coverage.complete === "boolean", "package.cognitive.coverage.complete must be a boolean");
   invariant(typeof pkg.cognitive.authorityBoundary === "string" && pkg.cognitive.authorityBoundary.length > 0, "package.cognitive.authorityBoundary is required");
   invariant(sha256(pkg.coverageMatrix) === sha256(pkg.cognitive.coverageMatrix), "package.coverageMatrix must match the cognitive coverage matrix");
+  validateReviewedPartial(pkg);
   invariant(sha256(pkg.derivedSourceUnits) === sha256(pkg.cognitive.derivedSourceUnits), "package.derivedSourceUnits must match the cognitive derived-source ledger");
   invariant(sha256(pkg.adjudicatedClaims) === sha256(pkg.cognitive.adjudicatedClaims), "package.adjudicatedClaims must match the cognitive claim ledger");
   invariant(sha256(pkg.unresolvedClaims) === sha256(pkg.cognitive.unresolvedClaims), "package.unresolvedClaims must match the cognitive unresolved ledger");

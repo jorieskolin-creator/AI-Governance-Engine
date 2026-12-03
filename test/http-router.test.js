@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
@@ -11,6 +14,17 @@ import { describeAnalysisAdmissionRejection } from "../public/intake-controls.js
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
+const emptyAssessmentTransport = `data:text/javascript,${encodeURIComponent(`
+  globalThis.fetch = async (_, options) => {
+    const request = JSON.parse(options.body);
+    const name = request.text?.format?.name ?? request.response_format?.json_schema?.name;
+    const value = name === "solution_model" ? { facts: [], contradictions: [], unknowns: [] }
+      : name === "readiness_synthesis" ? { items: [] }
+      : /^domain_[a-f]_claims$/.test(name) ? { claims: [] } : null;
+    if (!value) throw new Error("Unexpected offline provider request");
+    const content = JSON.stringify(value);
+    return Response.json({ model: request.model, output_text: content, choices: [{ finish_reason: "stop", message: { content } }], usage: { total_tokens: 80 } });
+  };`)}`;
 
 async function availablePort() {
   const server = createServer();
@@ -65,6 +79,7 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     assert.equal(health.body.runStore, "MEMORY");
     const disabledPartial = await request(baseUrl, "/api/v2/runs/test/partial-budget-review", { method: "POST", body: "{}" });
     assert.equal(disabledPartial.status, 404);
+    assert.equal((await request(baseUrl, "/api/v2/runs/test/execute-partial", { method: "POST", body: "{}" })).status, 404);
     assert.deepEqual(health.body.cognitiveReadiness, {
       status: "CONFIGURATION_REQUIRED",
       issueCodes: ["MODEL_CREDENTIALS_MISSING"],
@@ -446,18 +461,7 @@ test("HTTP fixed execution rejects a shortfall with protected review capacity be
 test("HTTP reviewed budgets reject stale approvals and enforce the approved scenario in the worker", async () => {
   const port = await availablePort();
   const baseUrl = new URL(`http://127.0.0.1:${port}`);
-  const injectedTransport = `data:text/javascript,${encodeURIComponent(`
-    globalThis.fetch = async (_, options) => {
-      const request = JSON.parse(options.body);
-      const name = request.text?.format?.name ?? request.response_format?.json_schema?.name;
-      const value = name === "solution_model" ? { facts: [], contradictions: [], unknowns: [] }
-        : name === "readiness_synthesis" ? { items: [] }
-        : /^domain_[a-f]_claims$/.test(name) ? { claims: [] } : null;
-      if (!value) throw new Error("Unexpected offline provider request");
-      const content = JSON.stringify(value);
-      return Response.json({ model: request.model, output_text: content, choices: [{ finish_reason: "stop", message: { content } }], usage: { total_tokens: 80 } });
-    };`)}`;
-  const child = spawn(process.execPath, ["--import", injectedTransport, "src/server.js"], {
+  const child = spawn(process.execPath, ["--import", emptyAssessmentTransport, "src/server.js"], {
     cwd: repositoryRoot, stdio: "ignore",
     env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
       COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_REVIEWED_BUDGET_EXTRA_ATTEMPTS: "5", COGNITIVE_MAX_CALLS_PER_RUN: "3",
@@ -532,27 +536,71 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
   }
 });
 
-test("HTTP partial budget review binds exact deferrals and leaves execution unapproved", async () => {
+test("HTTP partial approval queues exactly once and rebuilds the approved scope after restart", async (t) => {
   const port = await availablePort();
   const baseUrl = new URL(`http://127.0.0.1:${port}`);
+  const directory = await mkdtemp(join(tmpdir(), "sae-partial-queue-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const checkpointPath = join(directory, "queued.json");
+  const storeModule = new URL("../src/cognitive/run-store.js", import.meta.url).href;
+  const persistenceModule = new URL("../src/cognitive/run-persistence.js", import.meta.url).href;
   const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
-  const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
-    cwd: repositoryRoot, stdio: ["ignore", "pipe", "ignore"],
-    env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
-      COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
-      OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
-  });
-  let stdout = "";
-  child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
-  const exited = once(child, "exit");
+  const checkpointImport = (script) => `data:text/javascript,${encodeURIComponent(`
+    import { EphemeralRunStore } from ${JSON.stringify(storeModule)};
+    import { deserializeDurableRun, serializeDurableRun } from ${JSON.stringify(persistenceModule)};
+    import { readFileSync, writeFileSync } from "node:fs";
+    const file = ${JSON.stringify(checkpointPath)};
+    ${script}`)}`;
+  const capture = checkpointImport(`
+    let rejectFirstQueue = true;
+    EphemeralRunStore.prototype.checkpoint = function (run) {
+      if (run.status !== "QUEUED") return run;
+      if (rejectFirstQueue) { rejectFirstQueue = false; throw new Error("Synthetic checkpoint failure"); }
+      writeFileSync(file, JSON.stringify(serializeDurableRun(run)));
+      return run;
+    };
+    EphemeralRunStore.prototype.claimNextQueued = () => null;
+  `);
+  const restore = checkpointImport(`
+    const queued = deserializeDurableRun(JSON.parse(readFileSync(file, "utf8")));
+    const claimNextQueued = EphemeralRunStore.prototype.claimNextQueued;
+    EphemeralRunStore.prototype.claimNextQueued = function () {
+      if (queued.status === "QUEUED" && !this.runs.has(queued.id)) this.create(queued);
+      return claimNextQueued.call(this);
+    };
+  `);
+  async function withServer(transport, checkpoint, operation, env = {}) {
+    const child = spawn(process.execPath, ["--import", transport, "--import", checkpoint, "src/server.js"], {
+      cwd: repositoryRoot, stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+        COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
+        COGNITIVE_RATE_LIMIT_PER_MINUTE: "30", OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai", ...env }
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+    const exited = once(child, "exit");
+    try { await waitUntilHealthy(baseUrl, child); await operation(); }
+    finally { child.kill("SIGTERM"); await exited; }
+    assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|src\/runtime\.js|session_records/);
+    return stdout;
+  }
   const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
-  try {
-    await waitUntilHealthy(baseUrl, child);
+  let runPath, queuedApproval, retainedSelections, deferredIds;
+  async function terminalRun() {
+    let run;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      run = (await request(baseUrl, runPath)).body;
+      if (["COMPLETED", "FAILED"].includes(run.status)) return run;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.fail(`Recovered run did not reach a terminal state: ${run.status}`);
+  }
+  const queuedLogs = await withServer(forbidFetch, capture, async () => {
     const preflight = await post("/api/v2/runs/preflight", {
       sources: [{ path: "src/runtime.js", mimeType: "application/javascript", content: "export function purge(pool) { return pool.query('DELETE FROM session_records WHERE expires_at <= NOW()'); }" }]
     });
     assert.equal(preflight.status, 201);
-    const runPath = `/api/v2/runs/${preflight.body.runId}`;
+    runPath = `/api/v2/runs/${preflight.body.runId}`;
     const partialPath = `${runPath}/partial-budget-review`;
     assert.equal((await post(partialPath, { expectedSnapshotHash: "unconfirmed" })).status, 409);
     const dossier = structuredClone(SAMPLE_REQUEST.dossier);
@@ -606,11 +654,76 @@ test("HTTP partial budget review binds exact deferrals and leaves execution unap
     assert.equal(before.queueAttempt, 0);
     assert.equal(before.approvedBudget, undefined);
     assert.deepEqual((await post(`${runPath}/budget-review`, intake)).body, full.body);
-  } finally {
-    child.kill("SIGTERM");
-    await exited;
-  }
-  assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|cognitive_execution_(?:queued|started)|src\/runtime\.js|session_records/);
+
+    const approvePath = `${runPath}/execute-partial`;
+    const { snapshotHash, fullWorkPlanHash, forecastHash, deferredBatchIds } = review.body;
+    const approval = { confirmed: true, snapshotHash, fullWorkPlanHash, forecastHash, deferredBatchIds, scenarioId: "NONE" };
+    for (const [changes, status, code] of [
+      [{ confirmed: undefined }, 422, "PARTIAL_SCOPE_APPROVAL_REQUIRED"],
+      [{ snapshotHash: "stale" }, 409],
+      [{ fullWorkPlanHash: "stale" }, 409, "EXECUTION_PLAN_ATTEMPT_MISMATCH"],
+      [{ forecastHash: "stale" }, 409, "EXECUTION_PLAN_ATTEMPT_MISMATCH"],
+      [{ scenarioId: "UNAVAILABLE" }, 409, "COGNITIVE_PLAN_INFEASIBLE"],
+      [{ expectedBudgetPreviewHash: full.body.previewHash }, 422, "PARTIAL_SCOPE_SELECTION_INVALID"],
+      [{ limits: { run: { calls: 9000 } } }, 422, "PARTIAL_SCOPE_SELECTION_INVALID"]
+    ]) {
+      const rejected = await post(approvePath, { ...approval, ...changes });
+      assert.equal(rejected.status, status);
+      if (code) assert.equal(rejected.body.failureCode, code);
+    }
+    assert.deepEqual((await request(baseUrl, runPath)).body, before);
+    assert.equal((await post(approvePath, approval)).status, 500);
+    assert.deepEqual((await request(baseUrl, runPath)).body, before);
+    assert.deepEqual((await post(partialPath, selection)).body, review.body);
+
+    const approvals = [approval, { ...approval, scenarioId: "HALF" }];
+    const competing = await Promise.all(approvals.map((choice) => post(approvePath, choice)));
+    assert.deepEqual(competing.map(({ status }) => status).sort(), [202, 409]);
+    const winner = competing.findIndex(({ status }) => status === 202);
+    const queued = competing[winner].body;
+    queuedApproval = queued.approvedPartialBudget;
+    assert.equal(queuedApproval.scenarioId, approvals[winner].scenarioId);
+    const selected = review.body.scenarios.find(({ id }) => id === queuedApproval.scenarioId);
+    assert.equal(queued.status, "QUEUED");
+    assert.equal(queued.queueAttempt, 1);
+    assert.equal(queued.approvedBudget, undefined);
+    assert.equal(queuedApproval.forecastHash, forecastHash);
+    assert.deepEqual(queuedApproval.deferredBatchIds, deferredBatchIds);
+    assert.deepEqual(queuedApproval.limits, selected.candidateLimits);
+    assert.equal(queuedApproval.extraAttempts, selected.extraAttempts);
+    assert.deepEqual((await request(baseUrl, runPath)).body, queued);
+    retainedSelections = batches.filter(({ status, id }) => status === "PLANNED" && !deferredBatchIds.includes(id))
+      .map(({ domain, sourceUnitIds }) => JSON.stringify([`DOMAIN_${domain}`, sourceUnitIds])).sort();
+    assert.ok(retainedSelections.length);
+    deferredIds = planned.workItemIds;
+  });
+  assert.equal((queuedLogs.match(/"event":"cognitive_execution_queued"/g) ?? []).length, 1);
+  assert.doesNotMatch(queuedLogs, /"event":"cognitive_execution_started"/);
+
+  await withServer(emptyAssessmentTransport, restore, async () => {
+    const terminal = await terminalRun();
+    assert.equal(terminal.status, "COMPLETED", JSON.stringify({ stage: terminal.stage, failureCode: terminal.failureCode }));
+    assert.deepEqual(terminal.approvedPartialBudget, queuedApproval);
+    assert.equal(terminal.queueAttempt, 1);
+    const { status, body } = await request(baseUrl, `${runPath}/result`);
+    assert.equal(status, 200);
+    const { budget, transmissionManifest } = body.cognitive;
+    assert.equal(budget.maxCalls, queuedApproval.limits.run.calls);
+    assert.equal(budget.executionAllowances.maxAdditionalAttempts, queuedApproval.extraAttempts);
+    const sent = transmissionManifest.filter(({ stage }) => /^DOMAIN_[A-F]$/.test(stage))
+      .map(({ stage, sourceUnitIds }) => JSON.stringify([stage, [...sourceUnitIds].sort()])).sort();
+    assert.deepEqual(sent, retainedSelections);
+    assert.deepEqual(body.coverageMatrix.entries.filter(({ objectId, status, evidenceStatus }) =>
+      deferredIds.includes(objectId) && status === "UNKNOWN" && evidenceStatus === "DEFERRED_BY_SCOPE").map(({ objectId }) => objectId), deferredIds);
+    assert.ok(body.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  });
+
+  await withServer(forbidFetch, restore, async () => {
+    const terminal = await terminalRun();
+    assert.equal(terminal.status, "FAILED");
+    assert.equal(terminal.failureCode, "EXECUTION_PLAN_ATTEMPT_MISMATCH");
+    assert.equal(terminal.queueAttempt, 1);
+  }, { COGNITIVE_REVIEWED_BUDGETS: "false" });
 });
 
 test("HTTP adaptive execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(true));
@@ -706,6 +819,9 @@ test("ADMIN_SECRET keeps the dashboard readable and requires a password before w
     const blockedPartial = await request(baseUrl, "/api/v2/runs/test/partial-budget-review", { method: "POST", body: "{}" });
     assert.equal(blockedPartial.status, 401);
     assert.equal(blockedPartial.body.failureCode, "WRITE_ACCESS_REQUIRED");
+    const blockedPartialApproval = await request(baseUrl, "/api/v2/runs/test/execute-partial", { method: "POST", body: "{}" });
+    assert.equal(blockedPartialApproval.status, 401);
+    assert.equal(blockedPartialApproval.body.failureCode, "WRITE_ACCESS_REQUIRED");
     const denied = await request(baseUrl, "/api/v2/session", { method: "POST", body: JSON.stringify({ secret: "wrong-password" }) });
     assert.equal(denied.status, 401);
     assert.equal(denied.body.failureCode, "WRITE_ACCESS_DENIED");

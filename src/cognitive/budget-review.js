@@ -215,14 +215,19 @@ function resolvePartialApproval(run, options, { snapshotHash, fullWorkPlanHash, 
     proposalHash: forecast.proposalHash, forecastHash: forecast.forecastHash, deferredBatchIds: forecast.deferredBatchIds,
     scenarioId: scenario.id, limits: scenario.candidateLimits, extraAttempts: scenario.extraAttempts
   };
-  return { approval: { ...binding, approvalHash: sha256(binding) }, proposal, holds: forecast.holds };
+  return { approval: { ...binding, approvalHash: sha256(binding) }, proposal,
+    budget: reviewedModelBudget(binding.limits, forecast.holds, binding.extraAttempts) };
 }
 
-export function createPartialBudgetApproval(run, options, input) {
+export function preparePartialBudgetApproval(run, options, input) {
   if (input?.confirmed !== true) {
     throw Object.assign(new Error("Confirm the exact partial scope and budget before approving them."), { statusCode: 422, failureCode: "PARTIAL_SCOPE_APPROVAL_REQUIRED" });
   }
-  return resolvePartialApproval(run, options, input).approval;
+  return resolvePartialApproval(run, options, input);
+}
+
+export function createPartialBudgetApproval(run, options, input) {
+  return preparePartialBudgetApproval(run, options, input).approval;
 }
 
 export function revalidatePartialBudgetApproval(run, options, approval) {
@@ -233,7 +238,7 @@ export function revalidatePartialBudgetApproval(run, options, approval) {
   if (sha256(current.approval) !== sha256(approval)) {
     throw partialApprovalMismatch("The stored partial budget approval differs from the current reviewed plan.");
   }
-  return { proposal: current.proposal, budget: reviewedModelBudget(current.approval.limits, current.holds, current.approval.extraAttempts) };
+  return { proposal: current.proposal, budget: current.budget };
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {

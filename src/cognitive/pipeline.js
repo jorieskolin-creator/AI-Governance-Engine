@@ -961,8 +961,8 @@ function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDom
   return { feasibility, adaptivePlan };
 }
 
-export function checkCognitiveAdmission(run, options) {
-  return prepareCognitiveAdmission(run, options).feasibility;
+export function checkCognitiveAdmission(run, options, partialPlan) {
+  return prepareCognitiveAdmission(run, options, partialPlan).feasibility;
 }
 
 export function assertCognitiveFeasibility(feasibility) {

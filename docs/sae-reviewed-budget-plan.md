@@ -67,6 +67,14 @@ The worker uses the actual claim count once review starts. It releases the curre
 
 Exercise the three scenarios with injected transport. Check uneven batch sizes, missing budgets, stale plans, fallback and schema-repair limits, lease recovery, and scope changes. Compare predicted and actual counts and token availability on the pinned Landing and Juniper fixtures, plus a separate large code and PDF case. Check that partial coverage and failed publication remain visible. Enable reviewed budgeting with bounded adaptive batching after operator validation of the estimates and ceilings.
 
+### Fixed routing with no eligible domain evidence
+
+Fixed mode checks admission against the local domain routes. It does not expose a reviewed adaptive budget. The current egress contract admits only validated structured derivatives and the approved Intake declaration. Structured summaries with no recognized domain signals receive an empty local route, while the declaration alone cannot make a domain callable. The older semantic-routing branch did not receive any evidence on this approved Intake fixture. [HTTP replay](../test/http-router.test.js)
+
+The fixture uses a neutral JavaScript file with a safe code summary. With one call held for verification and one for adjudication, fixed admission reports a minimum of three calls, including a possible final fact check, and zero domain calls. A two-call cap rejects the run before queueing or transport. A three-call cap admits it. The injected worker sends only solution understanding and synthesis. It skips the final fact check because the synthesis yields no eligible narrative. No semantic routing or domain requests reach transport.
+
+The replay exposed a coverage discrepancy. The report says no eligible evidence was routed and shows no locked findings. The fixed path currently records `NO_EVIDENCE_FOUND` for criteria without a routed packet. The coverage matrix therefore counts 270 criteria as `ASSESSED`, declares coverage complete and omits `COGNITIVE_ASSESSMENT_INCOMPLETE`. Correct the fixed no-packet outcome separately from budget admission. Preserve the distinction between an unrouted criterion and a bounded search that completed without finding support, and check canonical JSON and historical report rendering together.
+
 ## Configuration and estimation assumptions
 
 - `COGNITIVE_REVIEWED_BUDGETS=true` enables preview and approval for bounded adaptive execution. Set `COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH` to the reviewed claim limit. The setting is optional for deployments using the existing execution path.

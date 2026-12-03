@@ -1,5 +1,29 @@
 # Step D4 domain request sizing
 
+## Augmented Juniper reservation breakdown
+
+**Baseline** `main` at `960860c`, after PR #111. The measurement uses the same 20 planned batches, one-claim bound, approved Intake, paired F5 evidence and LEGACY routes as the sizing trial below. A primary reservation counts the first route's normal attempt per batch. The all-eligible envelope counts every normal and schema-repair attempt on both routes. The offline test reconciles the component totals to the planner and preserves the existing request-hash, work-item, evidence and citation checks.
+
+| Primary reservation | Calls | Estimated input | Configured output | Total | Above 525,000 target |
+|---|---:|---:|---:|---:|---:|
+| Executable renderer | 20 | 146,518 | 400,000 | 546,518 | 21,518 |
+| Offline compact renderer | 20 | 137,513 | 400,000 | 537,513 | 12,513 |
+| Offline compact renderer with F5 rows | 20 | 137,448 | 400,000 | 537,448 | 12,448 |
+| F5 portion with rows | 1 | 9,025 | 20,000 | 29,025 | — |
+| Other batches in the F5 row experiment | 19 | 128,423 | 380,000 | 508,423 | — |
+
+| Eligible attempts with F5 rows | Calls | Estimated input | Configured output | Total | F5 input |
+|---|---:|---:|---:|---:|---:|
+| Moonshot normal | 20 | 137,448 | 400,000 | 537,448 | 9,025 |
+| Moonshot repair | 20 | 138,456 | 400,000 | 538,456 | 9,076 |
+| OpenAI normal | 20 | 137,776 | 400,000 | 537,776 | 9,042 |
+| OpenAI repair | 20 | 138,782 | 400,000 | 538,782 | 9,092 |
+| **All eligible** | **80** | **552,462** | **1,600,000** | **2,152,462** | — |
+
+Each rendered request sets a 20,000-token generation limit and requests high reasoning effort. The planner adds that single allowance to its rendered input estimate. It assigns no separate numeric reasoning reserve. OpenAI documents reasoning within its output limit. Moonshot documents a completion limit and a reasoning-token count within reported completion usage. The offline measurement cannot determine the split between reasoning and visible output or how close either provider gets to truncation. [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Kimi Chat Completions API](https://platform.kimi.ai/docs/api/chat)
+
+The configured output allowance accounts for 74.4% of the row trial's primary reservation. With that allowance intact, the total input estimate would need to fall by 12,448 tokens across the stage. Even a zero input charge for F5 alone would leave a 3,423-token gap. The 80-attempt envelope also exceeds the 48-call hard cap independently of token sizing. Treat these numbers as diagnostic. Before changing the generation allowance, verify that provider usage counts can distinguish visible output from reasoning and that the assessment retains exact citations and completed criteria at any proposed limit.
+
 ## F5 work-item row layout
 
 **Baseline** `main` at `c3e8488`, after PR #78. This offline experiment layers a shared column list and a short decoding instruction onto the previous work-item compaction, only for the F5 family in the two executable plans. The test reconstructs every original object, including the exact question, ID, parent, and dimension. It checks that all surrounding prompt text and byte counts remain identical, including scoped criteria, source units and citations, the response schema, and repair instructions. The obligation and exemption retain their approved `DECLARED` ceiling. Both eligible LEGACY adapters use their original output reserve.

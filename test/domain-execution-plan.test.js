@@ -21,7 +21,7 @@ import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
 import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
-import { criterionOutcomeRows } from "../public/report.js";
+import { criterionOutcomeRows, renderAssuranceSummary, standaloneReportHtml } from "../public/report.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const policy = modelPolicy({ OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" });
@@ -1308,6 +1308,95 @@ test("an approved scope with zero retained batches completes without extraction 
       }
     }
   }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("partial results keep verified evidence and deferrals when generated narrative is quarantined", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline worker cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const budget = new ModelBudget({ maxCalls: 9 }).view();
+  const partialBudgetReviewOptions = { budget, limits: budgetReviewLimits(budget), maxExtraAttempts: 4 };
+  const execution = { ...fixture, maxDomainClaimsPerBatch: 1, adaptiveDomainBatching: true };
+  const review = { ...execution, ...partialBudgetReviewOptions };
+  const plan = buildOfflineDomainExecutionPlan(run, review);
+  const retained = plan.batches.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
+  assert.equal(retained?.status, "PLANNED");
+  const deferred = plan.batches.filter(({ id, status }) => status === "PLANNED" && id !== retained.id);
+  assert.ok(deferred.length);
+  const forecast = buildOfflinePartialBudgetForecast(run, review, { expectedWorkPlanHash: domainExecutionWorkHash(plan),
+    deferredBatchIds: deferred.map(({ id }) => id) });
+  const approval = createPartialBudgetApproval(run, review, { ...forecast, confirmed: true, scenarioId: "NONE" });
+  const unitsByPath = sourceUnitsByPath(run);
+  const units = ["src/session-store.js", "src/session-cleanup.js", "src/unbounded-store.js"].map((path) =>
+    unitsByPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE"));
+  const findingText = "The fixtures record session expiry and a separate transcript sink.";
+  const rejectedText = "Live traffic confirmed automatic deletion of every transcript.";
+  const rejectionReason = "The cited finding describes static code and does not establish a live test.";
+  let decisionAtSynthesis, checkedItemId;
+  const calls = [];
+
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const restore = (value) => deserializeDurableRun(JSON.parse(JSON.stringify(serializeDurableRun(value))));
+  const worker = restore({ ...run, approvedPartialBudget: approval, status: "QUEUED" });
+  const result = await executeCognitiveRun(worker, { ...execution, partialBudgetReviewOptions, transport: async ({ profile, prompt, schemaName }) => {
+    calls.push({ schemaName, provider: profile.provider });
+    let value;
+    if (schemaName === "solution_model") value = { facts: [], contradictions: [], unknowns: [] };
+    else if (schemaName === "domain_b_claims") value = { claims: [{ claimType: "CONTROL_SUPPORT", controlIds: ["CTRL-B2"], statement: findingText,
+      sourceUnitIds: units.map(({ id }) => id), evidenceQuotes: units.map(({ id, content }) => ({ sourceUnitId: id, quote: content })),
+      assessmentObjectIds: [], antiPatternIds: [], requirementIds: [], findingDefinitionIds: [], domains: ["B"],
+      severity: "MEDIUM", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static implementation only."] }] };
+    else if (schemaName === "claim_verification") value = fixtureVerification(jsonSection(prompt, "CANDIDATE_CLAIM", "SOURCE_PACKET"));
+    else if (schemaName === "readiness_synthesis") {
+      decisionAtSynthesis = jsonSection(`${prompt}\n`, "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA");
+      const [finding] = decisionAtSynthesis.lockedFindings;
+      value = { items: [{ id: "fixture-publication", section: "DOMAIN_NARRATIVE", domain: "B", authority: null, text: rejectedText,
+        findingIds: [finding.id], controlIds: [], gateIds: [], evidenceIds: [], actionIds: [] }] };
+    } else if (schemaName === "narrative_fact_check") {
+      const items = jsonSection(prompt, "SYNTHESIS", "LOCKED_FINDINGS").items.filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC");
+      assert.equal(items.length, 1);
+      assert.equal(items[0].text, rejectedText);
+      checkedItemId = items[0].id;
+      value = { supported: false, itemResults: [{ itemId: checkedItemId, status: "UNSUPPORTED", rationale: rejectionReason,
+        correctedText: "", issueType: "DETERMINISTIC_INCONSISTENCY", affectedFindingIds: [], affectedActionIds: [] }] };
+    } else assert.fail(`Unexpected fixture request: ${schemaName}`);
+    return { value, responseModel: profile.model, usage: { totalTokens: 100 } };
+  } });
+
+  assert.deepEqual(calls.map(({ schemaName }) => schemaName), ["solution_model", "domain_b_claims", "claim_verification", "readiness_synthesis", "narrative_fact_check"]);
+  assert.notEqual(calls[1].provider, calls[2].provider);
+  assert.notEqual(calls[3].provider, calls[4].provider);
+  const recovered = validateReadinessPackage(restore(worker).result);
+  assert.deepEqual(recovered, result);
+  const { cognitive, coverageMatrix, publicationGate } = recovered;
+  assert.equal(cognitive.factCheckIntegrity.valid, true);
+  assert.equal(cognitive.narrative.quarantine?.status, "QUARANTINED");
+  assert.deepEqual(cognitive.narrative.quarantine?.items, [{ itemId: checkedItemId, text: rejectedText, reason: rejectionReason }]);
+  assert.ok(cognitive.narrative.items.every(({ supportStatus }) => supportStatus === "DETERMINISTIC"));
+  assert.equal(publicationGate.status, "REPORT_WITH_LIMITATIONS");
+  assert.ok(publicationGate.limitations.includes("NARRATIVE_ITEMS_QUARANTINED"));
+  assert.deepEqual(cognitive.lockedFindings, decisionAtSynthesis.lockedFindings);
+  assert.equal(cognitive.lockedFindings[0].statement, findingText);
+  assert.deepEqual(recovered.recommendation, decisionAtSynthesis.recommendation);
+  assert.equal(recovered.recommendation.formalApproval, false);
+  assert.ok(recovered.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.equal(coverageMatrix.complete, false);
+  assert.deepEqual(cognitive.budget.reviewedPartial.approval, approval);
+  const deferredRows = coverageMatrix.entries.filter(({ evidenceStatus }) => evidenceStatus === "DEFERRED_BY_SCOPE");
+  assert.deepEqual(deferredRows.map(({ objectId }) => objectId).sort(), deferred.flatMap(({ workItemIds }) => workItemIds).sort());
+  assert.ok(deferredRows.every(({ status }) => status === "UNKNOWN"));
+  assert.equal(criterionOutcomeRows(recovered).find(({ objectId }) => objectId === "CTRL-B2")?.outcome, "Independently verified work recorded");
+
+  const browserReport = { replaceChildren() {}, innerHTML: "" };
+  renderAssuranceSummary(browserReport, recovered);
+  const html = standaloneReportHtml(recovered);
+  assert.ok(html.includes(browserReport.innerHTML));
+  assert.ok(html.includes("Quarantined narrative items are not shown"));
+  assert.ok(html.includes("1 locked finding(s) in canonical JSON"));
+  assert.ok(html.includes("Independently verified work recorded"));
+  assert.ok(html.includes("Deferred by approved assessment scope"));
+  assert.ok(!html.includes(rejectedText));
+  assert.ok(!html.includes(rejectionReason));
   assert.equal(fetch.mock.callCount(), 0);
 });
 

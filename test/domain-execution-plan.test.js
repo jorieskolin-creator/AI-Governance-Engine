@@ -14,7 +14,7 @@ import { releaseLocalEvidenceForCognitiveExecution } from "../src/cognitive/orch
 import { checkCognitiveAdmission, executeCognitiveRun, measureOfflineClaimVerification } from "../src/cognitive/pipeline.js";
 import { confirmPreflightDossier, createPreflight } from "../src/cognitive/preflight.js";
 import { serializeProviderRequest } from "../src/cognitive/provider-adapters.js";
-import { ModelBudget, renderProviderAttempt } from "../src/cognitive/provider-client.js";
+import { ModelBudget, PROVIDER_TIMEOUT_MS, renderProviderAttempt } from "../src/cognitive/provider-client.js";
 import { buildOfflineWholeRunExecutionPlan } from "../src/cognitive/whole-run-feasibility.js";
 import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, createPartialBudgetApproval, modelBudgetForReview, revalidatePartialBudgetApproval } from "../src/cognitive/budget-review.js";
 import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
@@ -717,6 +717,27 @@ for (const verificationDeadline of ["RUN_BUDGET", "STAGE_BUDGET"]) {
 
 const disputeStages = ["EVIDENCE_VERIFICATION", "TARGETED_RESCAN", "EVIDENCE_VERIFICATION_RECHECK", "ADJUDICATION"];
 const secondPrimaryTimeoutMs = 250_000;
+const recordedReviewStep = { EVIDENCE_VERIFICATION: "PRIMARY", EVIDENCE_VERIFICATION_RECHECK: "TARGETED_RESCAN", ADJUDICATION: "ADJUDICATION" };
+
+function retimeDisputeReplay(attempts) {
+  let time = 0;
+  return attempts.map((attempt) => {
+    const startMs = time;
+    time += attempt.finishMs - attempt.startMs;
+    return { ...attempt, startMs, finishMs: time };
+  });
+}
+
+function disputeFindingsAt({ cognitive, knowledge, sourceUnits }, order, cutoffMs) {
+  return cognitive.claimLedger.flatMap((claim) => {
+    const records = cognitive.verificationRecords.filter(({ claimId }) => claimId === claim.id);
+    const history = order.filter(({ stage, reviewClaim, finishMs }) => recordedReviewStep[stage] && reviewClaim?.id === claim.id && finishMs <= cutoffMs)
+      .map(({ stage }) => records.find(({ attempt }) => attempt === recordedReviewStep[stage]));
+    const adjudicated = createAdjudicatedClaim(claim, history, sourceUnits, knowledge);
+    const { finding } = lockAdjudicatedClaim(claim, adjudicated, sourceUnits);
+    return finding ? [finding] : [];
+  });
+}
 
 async function replayInterleavedDisputes(t, { timeoutSecondClaim = false } = {}) {
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline replay cannot fetch"); });
@@ -830,7 +851,8 @@ async function replayInterleavedDisputes(t, { timeoutSecondClaim = false } = {})
 }
 
 test("reviewed budget replay measures elapsed stage spans for two interleaved disputes", async (t) => {
-  const { cognitive, timeline, chosen, knowledge, sourceUnits } = await replayInterleavedDisputes(t);
+  const replay = await replayInterleavedDisputes(t);
+  const { cognitive, timeline, chosen } = replay;
   for (const claim of cognitive.claimLedger) {
     const records = cognitive.verificationRecords.filter(({ claimId }) => claimId === claim.id);
     assert.deepEqual(records.map(({ attempt, status }) => [attempt, status]),
@@ -854,14 +876,10 @@ test("reviewed budget replay measures elapsed stage spans for two interleaved di
   // Regroup the captured attempts offline, preserving each claim's sequence and original responses.
   const review = timeline.filter(({ reviewClaim }) => reviewClaim);
   const firstReview = timeline.indexOf(review[0]);
-  let time = 0;
-  const grouped = [...timeline.slice(0, firstReview),
+  const grouped = retimeDisputeReplay([...timeline.slice(0, firstReview),
     ...disputeStages.flatMap((step) => review.filter(({ stage }) => stage === step)),
-    ...timeline.slice(firstReview + review.length)].map((attempt) => {
-    const startMs = time;
-    time += attempt.finishMs - attempt.startMs;
-    return { ...attempt, startMs, finishMs: time };
-  });
+    ...timeline.slice(firstReview + review.length)]);
+  const time = grouped.at(-1).finishMs;
   for (const claim of cognitive.claimLedger) {
     const steps = grouped.filter(({ reviewClaim }) => reviewClaim?.id === claim.id);
     assert.deepEqual(steps.map(({ stage }) => stage), disputeStages);
@@ -881,20 +899,11 @@ test("reviewed budget replay measures elapsed stage spans for two interleaved di
   assert.equal(time, cognitive.budget.elapsedMs);
   assert.equal(grouped.length, cognitive.budget.calls);
 
-  const recordedStep = { EVIDENCE_VERIFICATION: "PRIMARY", EVIDENCE_VERIFICATION_RECHECK: "TARGETED_RESCAN", ADJUDICATION: "ADJUDICATION" };
-  const findingsAt = (order, cutoffMs) => cognitive.claimLedger.flatMap((claim) => {
-    const records = cognitive.verificationRecords.filter(({ claimId }) => claimId === claim.id);
-    const history = order.filter(({ stage, reviewClaim, finishMs }) => recordedStep[stage] && reviewClaim?.id === claim.id && finishMs <= cutoffMs)
-      .map(({ stage }) => records.find(({ attempt }) => attempt === recordedStep[stage]));
-    const adjudicated = createAdjudicatedClaim(claim, history, sourceUnits, knowledge);
-    const { finding } = lockAdjudicatedClaim(claim, adjudicated, sourceUnits);
-    return finding ? [finding] : [];
-  });
-  assert.deepEqual(findingsAt(grouped, time), cognitive.lockedFindings);
+  assert.deepEqual(disputeFindingsAt(replay, grouped, time), cognitive.lockedFindings);
   assert.equal(timeline.find(({ stage }) => stage === "ADJUDICATION").finishMs, 235_000);
   assert.equal(grouped.find(({ stage }) => stage === "ADJUDICATION").finishMs, 285_000);
-  assert.deepEqual(findingsAt(timeline, secondPrimaryTimeoutMs).map(({ controlIds }) => controlIds), [["CTRL-B2"]]);
-  assert.deepEqual(findingsAt(grouped, secondPrimaryTimeoutMs), []);
+  assert.deepEqual(disputeFindingsAt(replay, timeline, secondPrimaryTimeoutMs).map(({ controlIds }) => controlIds), [["CTRL-B2"]]);
+  assert.deepEqual(disputeFindingsAt(replay, grouped, secondPrimaryTimeoutMs), []);
 
   const groupedReview = grouped.filter(({ reviewClaim }) => reviewClaim);
   const afterSecondPrimaryMs = groupedReview[1].finishMs;
@@ -917,6 +926,67 @@ test("two interleaved disputes retain the first finding when the second primary 
   assert.ok(cognitive.narrative.items.every(({ supportStatus }) => supportStatus === "DETERMINISTIC"));
   assert.deepEqual(cognitive.narrative.items.flatMap(({ findingIds }) => findingIds), cognitive.lockedFindings.map(({ id }) => id));
 });
+
+for (const timeoutSecondClaim of [false, true]) {
+  test(`early verification for two interleaved disputes ${timeoutSecondClaim ? "times out" : "completes"}`, async (t) => {
+    const replay = await replayInterleavedDisputes(t, { timeoutSecondClaim });
+    const { cognitive, timeline, chosen } = replay;
+    const firstAdjudicationIndex = timeline.findIndex(({ stage }) => stage === "ADJUDICATION");
+    const firstAdjudication = timeline[firstAdjudicationIndex];
+    const secondPrimary = timeline[firstAdjudicationIndex + 1];
+    assert.equal(firstAdjudication.reviewClaim.controlIds[0], "CTRL-B2");
+    assert.equal(secondPrimary.stage, "EVIDENCE_VERIFICATION");
+    assert.equal(secondPrimary.reviewClaim.controlIds[0], "CTRL-F5");
+    assert.notEqual(secondPrimary.provider, secondPrimary.reviewClaim.extractor.provider);
+
+    // Swap only these adjacent attempts. The other attempts keep their routes and evidence.
+    const orderWithEarlyPrimary = (durationMs) => retimeDisputeReplay([...timeline.slice(0, firstAdjudicationIndex),
+      { ...secondPrimary, finishMs: secondPrimary.startMs + durationMs }, firstAdjudication,
+      ...timeline.slice(firstAdjudicationIndex + 2)]);
+    const firstAdjudicationMs = firstAdjudication.finishMs - firstAdjudication.startMs;
+    const earlyPrimaryMs = secondPrimaryTimeoutMs - firstAdjudication.startMs - firstAdjudicationMs;
+    assert.equal(earlyPrimaryMs, 15_000);
+    assert.equal(secondPrimary.finishMs - secondPrimary.startMs, earlyPrimaryMs);
+    const order = orderWithEarlyPrimary(earlyPrimaryMs);
+    const elapsedMs = order.at(-1).finishMs;
+    const earlyFinishMs = order[firstAdjudicationIndex].finishMs;
+    assert.equal(earlyFinishMs, 230_000);
+    assert.equal(order[firstAdjudicationIndex + 1].finishMs, secondPrimaryTimeoutMs);
+    assert.equal(elapsedMs, cognitive.budget.elapsedMs);
+    assert.equal(order.length, cognitive.budget.calls);
+    assert.deepEqual(disputeFindingsAt(replay, order, elapsedMs), cognitive.lockedFindings);
+    assert.deepEqual(disputeFindingsAt(replay, order, secondPrimaryTimeoutMs), cognitive.lockedFindings.slice(0, 1));
+
+    const { run, stages } = chosen.offeredLimits;
+    const clocks = Object.fromEntries(Object.entries(stages).map(([role, cap]) => {
+      const attempts = order.filter((attempt) => attempt.role === role);
+      const startedMs = attempts[0].startMs;
+      const finishedMs = attempts.at(-1).finishMs;
+      return [role, { spanMs: finishedMs - startedMs, deadlineMs: startedMs + cap.elapsedMs,
+        remainingMs: Math.max(0, finishedMs - earlyFinishMs) }];
+    }));
+    const lastReview = order.findLast(({ reviewClaim }) => reviewClaim);
+    const remainingReviewMs = lastReview.finishMs - earlyFinishMs;
+    const remainingRunMs = elapsedMs - earlyFinishMs;
+    assert.equal(remainingReviewMs, timeoutSecondClaim ? 20_000 : 75_000);
+    assert.equal(remainingRunMs, remainingReviewMs + 90_000);
+    assert.ok(remainingRunMs <= run.elapsedMs - earlyFinishMs);
+    if (!timeoutSecondClaim) {
+      assert.equal(remainingReviewMs - remainingClaimReviewTime(1, "PRIMARY").runMs, firstAdjudicationMs);
+    }
+    const reviewStages = ["DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION"];
+    assert.deepEqual(reviewStages.map((role) => clocks[role].spanMs), timeoutSecondClaim ? [125_000, 185_000, 20_000] : [195_000, 240_000, 75_000]);
+    assert.deepEqual(reviewStages.map((role) => clocks[role].remainingMs), timeoutSecondClaim ? [0, 0, 20_000] : [40_000, 55_000, 75_000]);
+    for (const [role, clock] of Object.entries(clocks)) {
+      assert.ok(clock.spanMs <= stages[role].elapsedMs, role);
+      assert.ok(clock.remainingMs <= clock.deadlineMs - earlyFinishMs, role);
+    }
+    assert.deepEqual(disputeFindingsAt(replay, orderWithEarlyPrimary(earlyPrimaryMs + 1), secondPrimaryTimeoutMs), []);
+    assert.deepEqual(disputeFindingsAt(replay, orderWithEarlyPrimary(PROVIDER_TIMEOUT_MS), secondPrimaryTimeoutMs), []);
+    t.diagnostic(JSON.stringify({ timeoutSecondClaim, elapsedMs, earlyPrimaryMs, remainingReviewMs, remainingRunMs,
+      stageSpansMs: Object.fromEntries(reviewStages.map((role) => [role, clocks[role].spanMs])) }));
+  });
+}
 
 test("whole-run accounting includes cross-provider verification, rescan, adjudication and publication challenge", async () => {
   const { run, ...options } = await landingFixture();

@@ -43,6 +43,22 @@ The grouped simulation still needs 110 seconds of review after the second primar
 
 Full grouping shortens stage spans while delaying the first lock by 50 seconds. Keep the current execution order. A smaller scheduling experiment should prioritize completing earlier claims and verify that the budget reserves time for every open review before work begins on a later claim. The grouped order here is a timing simulation with recorded responses. Provider behavior and restart recovery under a reordered pipeline remain untested.
 
+## Moving only the second primary check
+
+The test swaps two adjacent attempts in the recorded Landing transcript. The second claim's primary check runs after the first claim's recheck and before its adjudication. Every other attempt keeps its relative order, evidence and provider. The unchanged lock code returns the same findings for the completed replay. In the timeout simulation it retains only the first claim's finding, matching the current pipeline's injected timeout result.
+
+| Measure | Current order | Early second primary check |
+|---|---:|---:|
+| Whole run with both disputes completed | 395 s | 395 s |
+| Domain assessment span | 195 s | 195 s |
+| Verification span | 240 s | 240 s |
+| Adjudication span | 90 s | 75 s |
+| First finding eligible to lock, with either primary outcome | 235 s | 250 s |
+
+After the early check at 230 seconds, the successful path still needs 75 seconds for review and another 90 for publication. The 75 seconds include 20 for the first adjudication that the serial 55-second reservation for the second claim alone would omit. The domain, verification and adjudication clocks need another 40, 55 and 75 seconds respectively. If the early check times out at 230 seconds, the first adjudication still needs 20 seconds, followed by 90 for synthesis and fact checking. Both simulated paths fit the fixture's approved run and stage ceilings.
+
+The early check gets exactly 15 seconds if the first finding must lock by 250 seconds. A one-millisecond overrun in the simulation misses the cutoff. The production per-attempt limit is 120 seconds before run, stage, or protected time can impose an earlier deadline. This ordering saves 15 seconds on the adjudication clock and delays the first lock by the same amount. Keep it offline. Next check how forecast review demand is communicated under the existing per-claim order, starting with the reduced Juniper approval preview.
+
 ## Rechecked budget scenarios
 
 | Fixture and approved test scenario | Domain span, prior → corrected | Verification span, prior → corrected | Adjudication span, prior → corrected | Default decision |

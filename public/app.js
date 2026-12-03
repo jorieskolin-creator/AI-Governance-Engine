@@ -1665,6 +1665,8 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
   const options = $("budget-review-option");
   const continueButton = $("budget-review-continue");
   let hasDeferrals = false;
+  let partialApproval;
+  const isCurrent = () => runId === activeRunId && approvedIntakeRevision?.snapshotHash === snapshotHash;
   const selectedScenario = () => preview.scenarios.find(({ id }) => id === options.value);
   const canContinue = () => !hasDeferrals && Boolean(selectedScenario()?.offeredLimits);
   const eligible = preview.scenarios.filter(({ offeredLimits }) => offeredLimits);
@@ -1682,10 +1684,14 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
     requestForecast: (deferredBatchIds) => postJson(`/api/v2/runs/${encodeURIComponent(runId)}/partial-budget-review`, {
       expectedSnapshotHash: snapshotHash, expectedWorkPlanHash: preview.workPlanHash, deferredBatchIds
     }),
-    isCurrent: () => dialog.open && runId === activeRunId && approvedIntakeRevision?.snapshotHash === snapshotHash,
+    isCurrent: () => dialog.open && isCurrent(),
     onSelectionChange: (selected) => {
       hasDeferrals = selected;
       continueButton.disabled = !canContinue();
+    },
+    onApprove: (approval) => {
+      partialApproval = approval;
+      dialog.close("partial");
     }
   });
   $("budget-review-partial-scope").replaceChildren(...(partial ? [partial] : []));
@@ -1704,7 +1710,8 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
   dialog.returnValue = "";
   dialog.showModal();
   return new Promise((resolve) => dialog.addEventListener("close", () => {
-    if (dialog.returnValue === "continue" && canContinue()) resolve({ expectedBudgetPreviewHash: preview.previewHash, budgetScenarioId: options.value });
+    if (dialog.returnValue === "partial" && partialApproval && isCurrent()) resolve({ partialApproval });
+    else if (dialog.returnValue === "continue" && canContinue()) resolve({ expectedBudgetPreviewHash: preview.previewHash, budgetScenarioId: options.value });
     else resolve(dialog.returnValue === "edit" ? "edit" : "");
   }, { once: true }));
 }
@@ -1740,7 +1747,8 @@ async function runAssessment() {
           }
           if (!selection || typeof selection !== "object" || runId !== activeRunId || approvedIntakeRevision?.snapshotHash !== snapshotHash) return;
         }
-        await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash, ...selection });
+        if (selection.partialApproval) await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute-partial`, selection.partialApproval);
+        else await postJson(`/api/v2/runs/${encodeURIComponent(runId)}/execute`, { expectedSnapshotHash: snapshotHash, ...selection });
         if (runId !== activeRunId) return;
       }
       setIntakeFlow("ASSESSMENT");

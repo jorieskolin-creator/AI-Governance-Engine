@@ -63,6 +63,8 @@ test("HTTP workflow exposes readiness and fails closed before unconfigured provi
     const health = await waitUntilHealthy(baseUrl, child);
     assert.equal(health.body.status, "ok");
     assert.equal(health.body.runStore, "MEMORY");
+    const disabledPartial = await request(baseUrl, "/api/v2/runs/test/partial-budget-review", { method: "POST", body: "{}" });
+    assert.equal(disabledPartial.status, 404);
     assert.deepEqual(health.body.cognitiveReadiness, {
       status: "CONFIGURATION_REQUIRED",
       issueCodes: ["MODEL_CREDENTIALS_MISSING"],
@@ -529,6 +531,88 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     await exited;
   }
 });
+
+test("HTTP partial budget review binds exact deferrals and leaves execution unapproved", async () => {
+  const port = await availablePort();
+  const baseUrl = new URL(`http://127.0.0.1:${port}`);
+  const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
+  const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
+    cwd: repositoryRoot, stdio: ["ignore", "pipe", "ignore"],
+    env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+      COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
+      OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
+  });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+  const exited = once(child, "exit");
+  const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
+  try {
+    await waitUntilHealthy(baseUrl, child);
+    const preflight = await post("/api/v2/runs/preflight", {
+      sources: [{ path: "src/runtime.js", mimeType: "application/javascript", content: "export function purge(pool) { return pool.query('DELETE FROM session_records WHERE expires_at <= NOW()'); }" }]
+    });
+    assert.equal(preflight.status, 201);
+    const runPath = `/api/v2/runs/${preflight.body.runId}`;
+    const partialPath = `${runPath}/partial-budget-review`;
+    assert.equal((await post(partialPath, { expectedSnapshotHash: "unconfirmed" })).status, 409);
+    const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+    const confirmed = await post(`${runPath}/confirm`, { dossier, resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true } });
+    assert.equal(confirmed.status, 200);
+    const intake = { expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash };
+    const before = (await request(baseUrl, runPath)).body;
+    const full = await post(`${runPath}/budget-review`, intake);
+    assert.equal(full.status, 200);
+    const batches = full.body.domainWork.domains.flatMap(({ domain, batches }) => batches.map((batch) => ({ domain, ...batch })));
+    const planned = batches.find(({ status }) => status === "PLANNED");
+    assert.ok(planned);
+    const selection = { ...intake, expectedWorkPlanHash: full.body.workPlanHash, deferredBatchIds: [planned.id] };
+    const review = await post(partialPath, selection);
+    assert.equal(review.status, 200);
+    assert.equal(review.body.version, "partial-budget-forecast-1.0.0");
+    assert.equal(review.body.authorizesExecution, false);
+    assert.match(review.body.forecastHash, /^[a-f0-9]{64}$/);
+    assert.match(review.body.proposalHash, /^[a-f0-9]{64}$/);
+    assert.equal(review.body.fullWorkPlanHash, full.body.workPlanHash);
+    assert.equal(review.body.snapshotHash, full.body.snapshotHash);
+    assert.equal(review.body.packetManifestHash, full.body.packetManifestHash);
+    assert.deepEqual(review.body.deferredBatches, [{ id: planned.id, domain: planned.domain, status: "PROPOSED_DEFERRAL",
+      reason: "DEFERRED_BY_SCOPE", workItemIds: planned.workItemIds, sourceUnitIds: planned.sourceUnitIds }]);
+    assert.equal(review.body.claimBound, full.body.claimBound - 1);
+    assert.equal(review.body.scenarios[0].required.run.calls, full.body.scenarios[0].required.run.calls - 5);
+    assert.doesNotMatch(JSON.stringify(review.body), /session_records|src\/runtime\.js|SOURCE_PACKET|fixture-openai|bodyHash|profileId|offeredLimits/);
+    assert.deepEqual((await post(partialPath, selection)).body, review.body);
+
+    const staleSnapshot = await post(partialPath, { ...selection, expectedSnapshotHash: "stale" });
+    assert.equal(staleSnapshot.status, 409);
+    assert.match(staleSnapshot.body.error, /approved Intake revision has changed/);
+    const stalePlan = await post(partialPath, { ...selection, expectedWorkPlanHash: "stale" });
+    assert.equal(stalePlan.status, 409);
+    assert.equal(stalePlan.body.failureCode, "EXECUTION_PLAN_ATTEMPT_MISMATCH");
+    const unrouted = batches.find(({ status }) => status === "NO_ROUTED_EVIDENCE");
+    for (const deferredBatchIds of [undefined, [], [planned.id, planned.id], [unrouted.id], ["missing-batch"]]) {
+      const rejected = await post(partialPath, { ...selection, deferredBatchIds });
+      assert.equal(rejected.status, 422);
+      assert.equal(rejected.body.failureCode, "PARTIAL_SCOPE_SELECTION_INVALID");
+    }
+    for (const input of [{ expectedBudgetPreviewHash: review.body.forecastHash },
+      { expectedBudgetPreviewHash: full.body.previewHash, deferredBatchIds: selection.deferredBatchIds },
+      { expectedBudgetPreviewHash: full.body.previewHash, forecastHash: review.body.forecastHash },
+      { expectedBudgetPreviewHash: full.body.previewHash, proposalHash: review.body.proposalHash }]) {
+      const rejected = await post(`${runPath}/execute`, { ...intake, budgetScenarioId: "NONE", ...input });
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.body.failureCode, "EXECUTION_PLAN_ATTEMPT_MISMATCH");
+    }
+    assert.deepEqual((await request(baseUrl, runPath)).body, before);
+    assert.equal(before.queueAttempt, 0);
+    assert.equal(before.approvedBudget, undefined);
+    assert.deepEqual((await post(`${runPath}/budget-review`, intake)).body, full.body);
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
+  assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|cognitive_execution_(?:queued|started)|src\/runtime\.js|session_records/);
+});
+
 test("HTTP adaptive execution rejects a shortfall with protected review capacity before queueing or fetching", () => assertHttpReviewShortfall(true));
 
 test("production HTTP process starts on local unpublished knowledge when the manifest URL is unset", async () => {
@@ -619,6 +703,9 @@ test("ADMIN_SECRET keeps the dashboard readable and requires a password before w
     });
     assert.equal(blocked.status, 401);
     assert.equal(blocked.body.failureCode, "WRITE_ACCESS_REQUIRED");
+    const blockedPartial = await request(baseUrl, "/api/v2/runs/test/partial-budget-review", { method: "POST", body: "{}" });
+    assert.equal(blockedPartial.status, 401);
+    assert.equal(blockedPartial.body.failureCode, "WRITE_ACCESS_REQUIRED");
     const denied = await request(baseUrl, "/api/v2/session", { method: "POST", body: JSON.stringify({ secret: "wrong-password" }) });
     assert.equal(denied.status, 401);
     assert.equal(denied.body.failureCode, "WRITE_ACCESS_DENIED");

@@ -1,5 +1,31 @@
 # Step D4 domain request sizing
 
+## Remeasurement on executable bindings
+
+**Baseline** `main` at `104840f`, after PR #77. The same offline command below now measures the executable adaptive plan for both full-scope fixtures and repeats the earlier criterion-targeted trial alongside it. Each comparison freezes the batches, work items, selected evidence and eligible LEGACY routes. The renderer experiment changes only the work-item section. It does not replan the batches.
+
+| Fixture and bindings | Primary batches | Primary reserved tokens, current → compact | Input p95 / max, current → compact | Compact all-eligible attempts |
+|---|---:|---:|---:|---:|
+| Pinned Juniper, executable | 18 | 490,505 → 481,500 | 8,400 / 8,400 → 8,003 / 8,003 | 72 calls / 1,928,399 reserved tokens |
+| Juniper with F5 exemption and controls, executable | 20 | 546,518 → 537,513 | 8,115 / 9,553 → 7,807 / 9,156 | 80 calls / 2,152,719 reserved tokens |
+| Pinned Juniper, criterion-targeted trial | 13 | 353,187 → 347,698 | 8,400 / 8,400 → 8,003 / 8,003 | 52 calls / 1,392,524 reserved tokens |
+| Juniper with F5 exemption and controls, criterion-targeted trial | 13 | 356,867 → 351,377 | 9,252 / 9,252 → 8,856 / 8,856 | 52 calls / 1,407,243 reserved tokens |
+
+The engine computes p95 from the worst eligible repair estimate in each batch. P95 is the maximum for 18 batches and the second-highest for 20 batches. With compaction, F5 is the only batch over 8,000 in each of the four samples. The augmented executable sample therefore meets the aggregate input target while every F5 attempt still exceeds 8,000.
+
+| Executable F5 attempt | Pinned, current → compact | With exemption and controls, current → compact |
+|---|---:|---:|
+| Moonshot normal | 8,333 → 7,937 | 9,486 → 9,090 |
+| Moonshot repair | 8,383 → 7,987 | 9,536 → 9,140 |
+| OpenAI normal | 8,349 → 7,953 | 9,502 → 9,106 |
+| OpenAI repair | 8,400 → 8,003 | 9,553 → 9,156 |
+
+The test reconstructs every question and work item, matches the original serialized request hashes to the plan, and checks byte-identical criteria, packet content, citations and repair text. It verifies the original F5 obligation and exemption excerpts against their approved units at the `DECLARED` ceiling. All requests fit the 12,000 hard input ceiling, and output reserves stay intact. The test makes no transport calls. The separate pinned Juniper reviewed replays still match the approved work plan and complete independent verification and fact-checked publication through injected transport.
+
+Keep the renderer trial offline. The pinned sample still misses the p95 target, and the augmented executable sample exceeds the 525,000 primary reservation target by 12,513 tokens even with compaction. All four all-eligible envelopes exceed the default domain hard caps of 48 calls and 700,000 reserved tokens. The augmented executable OpenAI repair would need another 3,468 serialized bytes of savings to reach 8,000 with the current estimator. Isolate that request in the next sizing experiment and preserve the original question text, evidence payload and citations. Measure the effect on both the per-batch tail and the stage reservation before proposing adoption.
+
+## Original experiment
+
 **Baseline** `main` at `b88d04e`, after PR #57. This offline experiment uses the full pinned Juniper fixture and the variant with a monitoring-review obligation, its exemption, and negative controls. It renders all planned D3 batches through the existing LEGACY primary and fallback adapters, with normal and schema-repair attempts. Both variants use the same approved Intake, Knowledge Base, criterion selection, claim bound, routes and budgets as D3.
 
 ```bash

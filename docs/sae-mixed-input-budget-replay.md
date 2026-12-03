@@ -23,6 +23,18 @@ The fixture fits within the 25 MiB JSON-body, 15 MiB per-source and 500-page per
 
 The 106 assessment-bound files reflect sources with claim-eligible packets. The seven sources selected for primary domain batches are a narrower measure of planned use. This fixture verifies the designated evidence and selection counts. Coverage across arbitrary repositories remains open.
 
+## Repeated offline preview timing
+
+Each local run prepares Alder once and measures the first `buildBudgetReview` invocation separately from 20 sequential repeats with the same confirmed Intake, packets, policy and default budget. Each timed invocation rebuilds the plan and all three scenarios. Fixture generation, upload encoding, acquisition, parsing, OCR, transport and the equality checks fall outside the timed interval. The test asserts equality of the scenario payloads, preview hash and work-plan hash on every repeat. It reports timing as a diagnostic so host load cannot invalidate the correctness assertions.
+
+| Local run on Node v24.22.3, x86_64 | First preview | Repeat median | Repeat p95 | Repeat maximum |
+|---|---:|---:|---:|---:|
+| 1 | 88 ms | 72 ms | 79 ms | 81 ms |
+| 2 | 98 ms | 68 ms | 77 ms | 83 ms |
+| 3 | 88 ms | 75 ms | 87 ms | 96 ms |
+
+All three repeat samples meet the 2,000 ms offline planning p95 target. Each p95 is the 19th value of 20 measurements sorted from fastest to slowest. These figures describe in-process preview generation on the prepared fixture. HTTP upload and live provider latency need separate measurements.
+
 ## Budget outcome
 
 | Extra attempts | Forecast calls | Forecast reserved tokens | Forecast elapsed | Default decision |

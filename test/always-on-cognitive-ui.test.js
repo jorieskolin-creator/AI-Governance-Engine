@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { renderBudgetDomainWork } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -72,6 +73,37 @@ test("GenAI Intake proposals are optional and require an explicit safe-summary r
 
 const node = (tagName, className, text = "") => ({ tagName, className, children: [], append(...children) { this.children.push(...children); },
   get textContent() { return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join("\n"); } });
+
+test("budget review presents server batch dispositions, token estimates and omission reasons", () => {
+  const work = { version: "reviewed-domain-work-1.0.0", mode: "ADAPTIVE", domains: [
+    { domain: "A", batches: [] },
+    { domain: "B", batches: [
+      { status: "PLANNED", reason: null, workItemIds: ["CTRL-B2", "B2-Q1"], sourceUnitIds: ["unit-1", "unit-2"],
+        primaryAttempt: { estimatedInputTokens: 480, reservedOutputTokens: 620 }, maxRepairInputTokens: 520 },
+      { status: "BLOCKED", reason: "DOMAIN_REQUEST_TOO_LARGE", workItemIds: ["AP-B4"], sourceUnitIds: ["unit-3"],
+        primaryAttempt: null, maxRepairInputTokens: 12345 },
+      { status: "NO_ROUTED_EVIDENCE", reason: null, workItemIds: ["CTRL-B1"], sourceUnitIds: [],
+        primaryAttempt: null, maxRepairInputTokens: null }
+    ] }
+  ], omissions: [
+    { sourceUnitId: "unit-3", reason: "IN_BLOCKED_BATCH" },
+    { sourceUnitId: "unit-4", reason: "NO_LOCAL_DOMAIN_BINDING" },
+    { sourceUnitId: "unit-5", reason: "NO_LOCAL_DOMAIN_BINDING" }
+  ] };
+  assert.equal(renderBudgetDomainWork(node, undefined), null);
+  assert.equal(renderBudgetDomainWork(node, { ...work, version: "unrecognized" }), null);
+  const view = renderBudgetDomainWork(node, work);
+  const content = view.textContent;
+  assert.equal(view.tagName, "details");
+  assert.match(content, /Adaptive batching/);
+  assert.match(content, /Domain A · No work items/);
+  assert.match(content, /Domain B · 1 planned · 1 blocked · 1 unrouted/);
+  assert.match(content, /Planned\nCTRL-B2, B2-Q1\n2 evidence units · Primary 480 input \+ 620 reserved output tokens · Largest repair 520 input tokens/);
+  assert.match(content, /Blocked\n · Request exceeds the hard input limit\nAP-B4\n1 evidence unit · Largest repair \S+ input tokens/);
+  assert.match(content, /Unrouted\n · No local evidence binding\nCTRL-B1\n0 evidence units/);
+  assert.match(content, /3 omitted evidence units\nSelected only by blocked batches · 1 unit\nunit-3\nNo local domain binding · 2 units\nunit-4, unit-5/);
+  assert.match(renderBudgetDomainWork(node, { ...work, omissions: [] }).textContent, /0 omitted evidence units/);
+});
 
 test("Intake shows a scoped project-root review action when a root README competes with a nested project", async () => {
   const view = publicPreflightView(await createPreflight({ sources: [

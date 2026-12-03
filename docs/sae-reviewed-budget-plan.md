@@ -23,7 +23,7 @@ Show the estimate between approved Intake and execution. Mark blocked batches an
 
 The budget-review response includes a read-only `domainWork` view of the same adaptive plan. It lists domains A–F in order and includes each batch's criterion and opaque source-unit IDs, status, and block reason where applicable. Planned batches show the estimated input and reserved output tokens for the primary attempt. `maxRepairInputTokens` is the largest modeled repair input on the batch's eligible routes, including measured batches blocked for size. A blocked batch can still list its selected units. `NO_ROUTED_EVIDENCE` means the planner found no local binding for those items. The `omissions` list accounts for eligible evidence omitted from all executable batches and gives the planner's reason.
 
-The view contains IDs, statuses and estimates. The existing `planHash` binds its source data, and `workPlanHash` ties the viewed batches to the plan the worker checks against approval. The additive response preserves preview hashes and previously queued approvals. Browser presentation and explicit scope deferrals are subsequent changes.
+The view contains IDs, statuses and estimates. The existing `planHash` binds its source data, and `workPlanHash` ties the viewed batches to the plan the worker checks against approval. The additive response preserves preview hashes and previously queued approvals. In the budget dialog, expand **Domain work** to inspect batch statuses, criterion IDs, evidence counts, primary and repair sizes, and recorded omissions. This view describes the work shared by all three recovery scenarios. Explicit scope deferrals are a subsequent change.
 
 ## 3. Enforce the approved limits
 

@@ -1,4 +1,5 @@
 import { assessmentStatusRows, criterionOutcomesMarkup, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
+import { renderBudgetDomainWork } from "/budget-review-work.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1683,6 +1684,8 @@ function requestBudgetChoice(preview) {
     scenarioList.append(el("li", "", `${budgetScenarioNames[scenario.id]} · ${calls.toLocaleString()} calls · ${tokens.toLocaleString()} reserved tokens · ${displayBudgetValue("elapsedMs", elapsedMs)} estimated · ${outcome(scenario)}`));
   }
   $("budget-review-scenarios").replaceChildren(scenarioList);
+  const domainWork = renderBudgetDomainWork(el, preview.domainWork);
+  $("budget-review-domain-work").replaceChildren(...(domainWork ? [domainWork] : []));
   function showOption() {
     const scenario = preview.scenarios.find(({ id }) => id === options.value);
     const message = [outcome(scenario), `${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`];

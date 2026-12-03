@@ -206,6 +206,18 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
     { scope: "VERIFICATION", metric: "elapsedMs", required: 635_000, limit: 600_000 },
     { scope: "ADJUDICATION", metric: "elapsedMs", required: 440_000, limit: 300_000 }
   ]);
+  if (!reduced) {
+    const [zeroExtra] = defaultPreview.scenarios;
+    assert.deepEqual(zeroExtra.defaultShortfalls.map(({ scope, metric }) => [scope, metric]),
+      ["RUN", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION"].flatMap((scope) => [[scope, "tokens"], [scope, "elapsedMs"]]));
+    for (const { id, offeredLimits } of defaultPreview.scenarios) {
+      assert.equal(offeredLimits, null, id);
+      assert.throws(() => approvedBudgetScenario(defaultPreview, defaultPreview.previewHash, id), {
+        statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE"
+      });
+    }
+    assert.equal(noFetch.mock.callCount(), 0);
+  }
   const reducedScopeCeilings = { stages: { VERIFICATION: { elapsedMs: 640_000 }, ADJUDICATION: { elapsedMs: 450_000 } } };
   const fullScopeCeilings = {
     run: { tokens: 2_010_000, elapsedMs: 1_800_000 },
@@ -305,7 +317,8 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
   t.diagnostic(JSON.stringify({ scope, batchCount: planned.length, forecast: scenario.required, observed, byStage,
     previewStatuses: defaultPreview.scenarios.map(({ id, status, defaultShortfalls }) => ({ id, status, defaultShortfalls })),
     usage: { reportedTokens: cognitive.budget.reportedTokens, estimatedTokensCharged: cognitive.budget.estimatedTokensCharged },
-    domainSizing: { p95InputTokens: plan.feasibility.p95InputTokens, maxInputTokens: plan.feasibility.maxInputTokens } }));
+    domainSizing: { primaryReservedTokens: plan.feasibility.primaryTokens,
+      p95InputTokens: plan.feasibility.p95InputTokens, maxInputTokens: plan.feasibility.maxInputTokens } }));
 });
 
 async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, mode, scope }) {

@@ -521,6 +521,7 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     assert.equal(result.status, 200);
     const budget = result.body.cognitive.budget;
     assert.deepEqual(budget.reviewed, queued.approvedBudget);
+    assert.equal(budget.reviewedPartial, undefined);
     assert.equal(budget.maxCalls, chosen.offeredLimits.run.calls);
     assert.equal(budget.executionAllowances.maxAdditionalAttempts, 0);
     assert.ok(budget.calls <= chosen.offeredLimits.run.calls);
@@ -585,7 +586,7 @@ test("HTTP partial approval queues exactly once and rebuilds the approved scope 
     return stdout;
   }
   const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
-  let runPath, queuedApproval, retainedSelections, deferredIds;
+  let runPath, queuedApproval, retainedSelections, deferredBatches, deferredIds;
   async function terminalRun() {
     let run;
     for (let attempt = 0; attempt < 80; attempt++) {
@@ -695,6 +696,7 @@ test("HTTP partial approval queues exactly once and rebuilds the approved scope 
     retainedSelections = batches.filter(({ status, id }) => status === "PLANNED" && !deferredBatchIds.includes(id))
       .map(({ domain, sourceUnitIds }) => JSON.stringify([`DOMAIN_${domain}`, sourceUnitIds])).sort();
     assert.ok(retainedSelections.length);
+    deferredBatches = review.body.deferredBatches.map(({ id, domain, workItemIds, sourceUnitIds }) => ({ id, domain, workItemIds, sourceUnitIds }));
     deferredIds = planned.workItemIds;
   });
   assert.equal((queuedLogs.match(/"event":"cognitive_execution_queued"/g) ?? []).length, 1);
@@ -708,6 +710,7 @@ test("HTTP partial approval queues exactly once and rebuilds the approved scope 
     const { status, body } = await request(baseUrl, `${runPath}/result`);
     assert.equal(status, 200);
     const { budget, transmissionManifest } = body.cognitive;
+    assert.deepEqual(budget.reviewedPartial, { approval: queuedApproval, deferredBatches });
     assert.equal(budget.maxCalls, queuedApproval.limits.run.calls);
     assert.equal(budget.executionAllowances.maxAdditionalAttempts, queuedApproval.extraAttempts);
     const sent = transmissionManifest.filter(({ stage }) => /^DOMAIN_[A-F]$/.test(stage))

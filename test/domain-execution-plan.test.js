@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import Ajv2020 from "ajv/dist/2020.js";
 import { DOMAINS } from "../src/contracts.js";
 import { evaluateHardGates } from "../src/core/hard-gates.js";
 import { sha256 } from "../src/core/hash.js";
@@ -18,6 +19,7 @@ import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOff
 import { deserializeDurableRun, serializeDurableRun } from "../src/cognitive/run-persistence.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { loadKnowledgeSnapshot } from "../src/knowledge/provider.js";
+import { readinessPackageJsonSchema, validateReadinessPackage } from "../src/readiness-package-contract.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { criterionOutcomeRows } from "../public/report.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
@@ -1085,11 +1087,14 @@ test("worker executes only approved retained batches and records deferred mandat
   assert.deepEqual(recovered.packets, evidenceSnapshot);
   assert.equal(result.cognitive.budget.maxCalls, approval.limits.run.calls);
   assert.equal(result.cognitive.budget.executionAllowances.maxAdditionalAttempts, 0);
+  assert.deepEqual(result.cognitive.budget.reviewedPartial, { approval,
+    deferredBatches: deferred.map(({ id, domain, workItemIds, sourceUnitIds }) => ({ id, domain, workItemIds, sourceUnitIds })) });
   assert.ok(result.cognitive.lockedFindings.some(({ controlIds }) => controlIds.includes("CTRL-B2")));
   const deferredIds = new Set(deferred.flatMap(({ workItemIds }) => workItemIds));
   const coverage = result.coverageMatrix.entries.filter(({ objectId }) => deferredIds.has(objectId));
   assert.equal(coverage.length, deferredIds.size);
   assert.ok(coverage.every(({ status, evidenceStatus, mandatory }) => status === "UNKNOWN" && evidenceStatus === "DEFERRED_BY_SCOPE" && mandatory));
+  assert.ok(result.coverageMatrix.entries.some(({ evidenceStatus }) => evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"));
   assert.equal(result.coverageMatrix.complete, false);
   assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
   assert.ok(["HUMAN_REVIEW_REQUIRED", "BLOCKED_IN_CURRENT_FORM"].includes(result.recommendation.outcome));
@@ -1097,6 +1102,36 @@ test("worker executes only approved retained batches and records deferred mandat
     const checkpoint = recovered.domainBatchProgress.find(({ batchId }) => batchId === id);
     assert.deepEqual(checkpoint.assessmentResults, workItemIds.map((objectId) => ({ objectId, status: "NOT_ATTEMPTED", scope: "DEFERRED_BY_SCOPE" })));
   }
+  const validateBudget = new Ajv2020().compile(readinessPackageJsonSchema("2.6.0").properties.cognitive.properties.budget);
+  const readStoredResult = (run) => deserializeDurableRun(JSON.parse(JSON.stringify(serializeDurableRun(run)))).result;
+  const restoredResult = readStoredResult(recovered);
+  assert.deepEqual(restoredResult, result);
+  assert.equal(validateBudget(restoredResult.cognitive.budget), true, JSON.stringify(validateBudget.errors));
+  assert.equal(validateReadinessPackage(restoredResult), restoredResult);
+  const unregisteredField = structuredClone(restoredResult.cognitive.budget);
+  unregisteredField.reviewedPartial.deferredBatches[0].excerpt = "Synthetic field outside the result contract";
+  assert.equal(validateBudget(unregisteredField), false);
+
+  const changedResult = (edit) => {
+    const { packageHash: _packageHash, ...payload } = structuredClone(result);
+    edit(payload);
+    return { ...payload, packageHash: sha256(payload) };
+  };
+  const legacy = changedResult(({ cognitive }) => { delete cognitive.budget.reviewedPartial; });
+  const restoredLegacy = readStoredResult({ ...recovered, result: legacy });
+  assert.equal(validateBudget(restoredLegacy.cognitive.budget), true);
+  assert.equal(validateReadinessPackage(restoredLegacy).packageHash, legacy.packageHash);
+  assert.equal(restoredLegacy.cognitive.budget.reviewedPartial, undefined);
+  assert.deepEqual(restoredLegacy.coverageMatrix, result.coverageMatrix);
+
+  const tampered = changedResult(({ cognitive }) => { cognitive.budget.reviewedPartial.approval.snapshotHash = "b".repeat(64); });
+  assert.throws(() => validateReadinessPackage(tampered), /Partial budget approval failed its integrity check/);
+  const wrongCap = changedResult(({ cognitive }) => { cognitive.budget.maxCalls += 1; });
+  assert.throws(() => validateReadinessPackage(wrongCap), /Partial budget approval caps differ from execution/);
+  const drifted = changedResult(({ coverageMatrix }) => {
+    coverageMatrix.entries.find(({ evidenceStatus }) => evidenceStatus === "DEFERRED_BY_SCOPE").evidenceStatus = "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING";
+  });
+  assert.throws(() => validateReadinessPackage(drifted), /Deferred criteria differ from the coverage matrix/);
   assert.equal(fetch.mock.callCount(), 0);
 });
 

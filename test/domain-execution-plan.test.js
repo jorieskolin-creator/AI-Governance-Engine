@@ -442,7 +442,8 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline test cannot fetch"); });
   const { run, ...fixture } = await landingFixture();
   const options = { ...fixture, adaptiveDomainBatching: true, maxDomainClaimsPerBatch: 1 };
-  const planned = buildOfflineDomainExecutionPlan(run, options).batches.filter(({ status }) => status === "PLANNED");
+  const defaultDomainPlan = buildOfflineDomainExecutionPlan(run, options);
+  const planned = defaultDomainPlan.batches.filter(({ status }) => status === "PLANNED");
   const target = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
   const retryBatch = planned.find(({ id }) => id !== target.id);
   const byPath = sourceUnitsByPath(run);
@@ -462,7 +463,22 @@ async function replayLandingWholeRun(t, { reviewed = false, verificationDeadline
     const reviewOptions = { ...options, budget: defaults, maxExtraAttempts: 8 };
     const defaultPreview = buildBudgetReview(run, { ...reviewOptions, limits: budgetReviewLimits(defaults) });
     assert.deepEqual(defaultPreview.scenarios.map(({ status }) => status), ["BLOCKED", "BLOCKED", "BLOCKED"]);
-    assert.throws(() => approvedBudgetScenario(defaultPreview, defaultPreview.previewHash, "HALF"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+    const [zeroExtra] = defaultPreview.scenarios;
+    assert.deepEqual(zeroExtra.defaultShortfalls.map(({ scope, metric }) => [scope, metric]),
+      ["RUN", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION"].map((scope) => [scope, "elapsedMs"]));
+    for (const { id, offeredLimits } of defaultPreview.scenarios) {
+      assert.equal(offeredLimits, null, id);
+      assert.throws(() => approvedBudgetScenario(defaultPreview, defaultPreview.previewHash, id), {
+        statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE"
+      });
+    }
+    assert.equal(noFetch.mock.callCount(), 0);
+    if (!verificationDeadline) {
+      const { requiredPrimaryCalls, primaryTokens, p95InputTokens, maxInputTokens } = defaultDomainPlan.feasibility;
+      t.diagnostic(JSON.stringify({ fixture: "Landing", primaryDomain: { requiredPrimaryCalls, primaryTokens, p95InputTokens, maxInputTokens },
+        defaultScenarios: defaultPreview.scenarios.map(({ id, extraAttempts, required, defaultShortfalls }) =>
+          ({ id, extraAttempts, run: required.run, defaultShortfalls })) }));
+    }
     const ceilings = budgetReviewLimits(defaults, {
       run: { elapsedMs: 1_350_000 },
       stages: { DOMAIN_ASSESSMENT: { elapsedMs: 1_150_000, tokens: 740_000 }, VERIFICATION: { elapsedMs: 1_200_000 },

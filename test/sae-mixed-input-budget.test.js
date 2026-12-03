@@ -123,10 +123,27 @@ test("mixed repository and PDF replay binds the reviewed budget through independ
   const policy = modelPolicy({ OPENAI_API_KEY: "offline-test", MOONSHOT_API_KEY: "offline-test", XAI_API_KEY: "offline-test" });
   const budget = new ModelBudget().view();
   const options = { knowledge, policy, budget, maxDomainClaimsPerBatch: 1, domainConcurrency: 3 };
-  const previewStarted = performance.now();
   const previewOptions = { ...options, maxExtraAttempts: 8 };
-  const preview = buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(budget) });
-  const previewMs = performance.now() - previewStarted;
+  const defaultReviewOptions = { ...previewOptions, limits: budgetReviewLimits(budget) };
+  const previewStarted = performance.now();
+  const preview = buildBudgetReview(run, defaultReviewOptions);
+  const firstPreviewMs = performance.now() - previewStarted;
+
+  const sampleCount = 20;
+  const samples = [];
+  for (let index = 0; index < sampleCount; index += 1) {
+    const sampleStarted = performance.now();
+    const repeated = buildBudgetReview(run, defaultReviewOptions);
+    samples.push(performance.now() - sampleStarted);
+    assert.equal(repeated.workPlanHash, preview.workPlanHash);
+    assert.equal(repeated.previewHash, preview.previewHash);
+    assert.deepEqual(repeated.scenarios, preview.scenarios);
+  }
+  samples.sort((left, right) => left - right);
+  const p95Ms = samples[Math.ceil(0.95 * sampleCount) - 1];
+  const previewTiming = { sampleCount, firstMs: Math.round(firstPreviewMs),
+    medianMs: Math.round((samples[sampleCount / 2 - 1] + samples[sampleCount / 2]) / 2),
+    p95Ms: Math.round(p95Ms), maxMs: Math.round(samples.at(-1)), targetMs: 2000, meetsTarget: p95Ms <= 2000 };
   const plan = buildOfflineDomainExecutionPlan(run, options);
   assert.equal(preview.workPlanHash, domainExecutionWorkHash(plan));
   assert.equal(plan.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
@@ -291,7 +308,7 @@ test("mixed repository and PDF replay binds the reviewed budget through independ
   assert.equal(noFetch.mock.callCount(), 0);
   t.diagnostic(JSON.stringify({ codeLines, files: sources.length, pdfPages: [...localPdfPages.values()].reduce((sum, pages) => sum + pages.size, 0),
     requestBytes, decodedBytes: inventory.reduce((sum, { size }) => sum + size, 0),
-    acquisitionMs: Math.round(acquisitionMs), previewMs: Math.round(previewMs), stageCounts,
+    acquisitionMs: Math.round(acquisitionMs), previewTiming, stageCounts,
     egress: { units: units.length, routedUnits: routed.size, routedSources,
       lateMonitoring: { bound: monitoringUnits.length, routed: monitoringUnits.filter(({ id }) => routed.has(id)).length },
       pdfUnits: pdfUnits.map(({ sourceId, locator, evidenceKind, id }) =>

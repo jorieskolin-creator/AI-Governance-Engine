@@ -1237,6 +1237,80 @@ test("an approved partial assessment preserves distinct outcomes after a retaine
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test("an approved scope with zero retained batches completes without extraction or claim review", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline worker cannot fetch"); });
+  const { run, ...fixture } = await landingFixture();
+  const budget = new ModelBudget({ maxCalls: 4 }).view();
+  const partialBudgetReviewOptions = { budget, limits: budgetReviewLimits(budget), maxExtraAttempts: 4 };
+  const execution = { ...fixture, maxDomainClaimsPerBatch: 1, adaptiveDomainBatching: true };
+  const review = { ...execution, ...partialBudgetReviewOptions };
+  const full = buildOfflineDomainExecutionPlan(run, review);
+  const deferred = full.batches.filter(({ status }) => status === "PLANNED");
+  const unrouted = full.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE");
+  assert.ok(deferred.length > 0 && unrouted.length > 0);
+  assert.equal(deferred.length + unrouted.length, full.batches.length);
+
+  const forecast = buildOfflinePartialBudgetForecast(run, review, { expectedWorkPlanHash: domainExecutionWorkHash(full),
+    deferredBatchIds: deferred.map(({ id }) => id) });
+  assert.equal(forecast.plannedBatchCount, 0);
+  assert.equal(forecast.claimBound, 0);
+  assert.deepEqual(forecast.holds, { VERIFICATION: { calls: 0, tokens: 0 }, ADJUDICATION: { calls: 0, tokens: 0 } });
+  const baseline = forecast.scenarios.find(({ id }) => id === "NONE");
+  assert.equal(baseline.status, "FITS_DEFAULT");
+  assert.deepEqual(baseline.required.stages.DOMAIN_ASSESSMENT, { calls: 0, tokens: 0, elapsedMs: 0 });
+  assert.deepEqual(baseline.required.stages.ADJUDICATION, { calls: 0, tokens: 0, elapsedMs: 0 });
+  assert.equal(baseline.required.stages.VERIFICATION.calls, 1, "forecast still reserves an opening solution-fact verification");
+  const approval = createPartialBudgetApproval(run, review, { ...forecast, confirmed: true, scenarioId: "NONE" });
+
+  releaseLocalEvidenceForCognitiveExecution(run);
+  const readCheckpoint = (state) => deserializeDurableRun(JSON.parse(JSON.stringify(state)));
+  const worker = readCheckpoint(serializeDurableRun({ ...run, approvedPartialBudget: approval, status: "QUEUED" }));
+  const responses = { solution_model: { facts: [], contradictions: [], unknowns: [] }, readiness_synthesis: { items: [] } };
+  const calls = [];
+  const result = await executeCognitiveRun(worker, { ...execution, partialBudgetReviewOptions, transport: async ({ profile, schemaName }) => {
+    calls.push(schemaName);
+    assert.ok(Object.hasOwn(responses, schemaName), `Unexpected fixture request: ${schemaName}`);
+    return { value: structuredClone(responses[schemaName]), responseModel: profile.model, usage: { totalTokens: 100 } };
+  } });
+  assert.deepEqual(calls, ["solution_model", "readiness_synthesis"]);
+  const restored = readCheckpoint(serializeDurableRun(worker));
+  assert.equal(restored.status, "COMPLETED");
+  const restoredResult = validateReadinessPackage(restored.result);
+  assert.deepEqual(restoredResult, result);
+  const { cognitive, coverageMatrix, publicationGate } = restoredResult;
+  assert.deepEqual(cognitive.budget.reviewedPartial.approval, approval);
+  assert.equal(cognitive.budget.calls, 2);
+  assert.equal(cognitive.coverage.assessedDomainCount, 0);
+  assert.deepEqual(cognitive.claimLedger, []);
+  assert.deepEqual(cognitive.lockedFindings, []);
+  const claimReview = cognitive.coverage.verificationTelemetry.branches.EVIDENCE_VERIFICATION;
+  assert.equal(claimReview.status, "SKIPPED");
+  assert.equal(claimReview.skipReason, "NO_ELIGIBLE_DOMAIN_CLAIMS");
+  assert.equal(claimReview.providerAttempts, 0);
+  assert.equal(coverageMatrix.complete, false);
+  assert.ok(restoredResult.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.ok(["HUMAN_REVIEW_REQUIRED", "BLOCKED_IN_CURRENT_FORM"].includes(restoredResult.recommendation.outcome));
+  assert.equal(publicationGate.status, "REPORT_WITH_LIMITATIONS");
+  assert.ok(publicationGate.limitations.includes("ASSESSMENT_COVERAGE_INCOMPLETE"));
+
+  const checkpoints = new Map(restored.domainBatchProgress.map((record) => [record.batchId, record]));
+  const coverage = new Map(coverageMatrix.entries.map((entry) => [entry.objectId, entry]));
+  const rows = new Map(criterionOutcomeRows(restoredResult).map(({ objectId, outcome }) => [objectId, outcome]));
+  assert.equal(restored.domainBatchProgress.length, full.batches.length);
+  for (const [batches, scope, outcome] of [[deferred, "DEFERRED_BY_SCOPE", "Deferred by approved assessment scope"],
+    [unrouted, "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING", "No local evidence binding for this item"]]) {
+    for (const { id, workItemIds } of batches) {
+      assert.deepEqual(checkpoints.get(id).assessmentResults, workItemIds.map((objectId) => ({ objectId, status: "NOT_ATTEMPTED", scope })));
+      for (const objectId of workItemIds) {
+        const { status, evidenceStatus, mandatory } = coverage.get(objectId);
+        assert.deepEqual({ status, evidenceStatus, mandatory }, { status: "UNKNOWN", evidenceStatus: scope, mandatory: true }, objectId);
+        assert.equal(rows.get(objectId), outcome, objectId);
+      }
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("rendered verification samples size primary work, protected review, and eligible contingency attempts", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Offline scenario cannot fetch"); });
   const { run, ...options } = await landingFixture();

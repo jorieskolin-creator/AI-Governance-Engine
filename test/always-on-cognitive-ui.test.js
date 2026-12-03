@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { renderBudgetDomainWork, renderBudgetScenarioDetails, renderPartialBudgetReview } from "../public/budget-review-work.js";
+import { budgetReviewWorkSummary, renderBudgetDomainWork, renderBudgetScenarioDetails, renderPartialBudgetReview } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -79,6 +79,16 @@ const interactiveNode = (...args) => Object.assign(node(...args), {
   isConnected: true, setAttribute() {}, focus() {},
   addEventListener(event, handler) { this[event] = handler; },
   replaceChildren(...children) { this.children = children; }
+});
+
+test("full budget review describes the work available without domain bindings", () => {
+  const unrouted = { plannedBatchCount: 0, claimBound: 0, unboundItemCount: 7, batchesBlocked: [] };
+  assert.match(budgetReviewWorkSummary(unrouted), /No domain batches have a local evidence binding/);
+  assert.match(budgetReviewWorkSummary(unrouted), /solution understanding, synthesis, and checks for eligible solution facts and generated narrative/);
+  assert.match(budgetReviewWorkSummary(unrouted), /remain unassessed/);
+  assert.doesNotMatch(budgetReviewWorkSummary({ ...unrouted, batchesBlocked: [{ domain: "A" }] }), /No domain batches have a local evidence binding/);
+  assert.equal(budgetReviewWorkSummary({ ...unrouted, plannedBatchCount: 1, claimBound: 2 }), "1 planned batch and up to 2 claim checks.");
+  assert.match(app, /budgetReviewWorkSummary\(preview\)/);
 });
 
 test("reviewed budget explains reduced Juniper's stage-only time shortfalls before the table", () => {

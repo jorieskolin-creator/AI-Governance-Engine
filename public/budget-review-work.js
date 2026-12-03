@@ -21,6 +21,13 @@ const count = (value, label) => `${value.toLocaleString()} ${label}${value === 1
 export const budgetScenarioNames = { NONE: "No extra attempts", HALF: "Half of extra attempts", MAXIMUM: "Maximum extra attempts" };
 export const budgetScenarioOutcome = ({ status }) => ({ FITS_DEFAULT: "Fits default caps", HIGHER_BUDGET_REQUIRED: "Fits within higher caps", BLOCKED: "Unavailable" })[status];
 
+export function budgetReviewWorkSummary({ plannedBatchCount, claimBound, unboundItemCount, batchesBlocked }) {
+  if (plannedBatchCount === 0 && unboundItemCount > 0 && batchesBlocked.length === 0) {
+    return "No domain batches have a local evidence binding. The budget includes solution understanding, synthesis, and checks for eligible solution facts and generated narrative. Domain criteria without a binding will remain unassessed.";
+  }
+  return `${count(plannedBatchCount, "planned batch")} and up to ${count(claimBound, "claim check")}.`;
+}
+
 function displayBudgetValue(metric, value) {
   return metric === "elapsedMs" ? `${Math.ceil(value / 1_000).toLocaleString()} s` : value.toLocaleString();
 }

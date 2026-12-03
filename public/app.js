@@ -1,5 +1,5 @@
 import { assessmentStatusRows, criterionOutcomesMarkup, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
-import { budgetScenarioNames, budgetScenarioOutcome, renderBudgetDomainWork, renderBudgetScenarioDetails, renderBudgetScenarioList, renderPartialBudgetReview } from "/budget-review-work.js";
+import { budgetReviewWorkSummary, budgetScenarioNames, budgetScenarioOutcome, renderBudgetDomainWork, renderBudgetScenarioDetails, renderBudgetScenarioList, renderPartialBudgetReview } from "/budget-review-work.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1705,7 +1705,7 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
       if (scenario.status === "HIGHER_BUDGET_REQUIRED") message.push("Approve the offered caps to continue.");
       if (scenario.extraAttempts < preview.scenarios.at(-1).extraAttempts) message.push("This choice limits recovery attempts. Work left open will be reported as incomplete.");
     }
-    message.push(`${preview.plannedBatchCount} planned batches and up to ${preview.claimBound} claim checks. Elapsed time and response-dependent requests are estimates.`);
+    message.push(`${budgetReviewWorkSummary(preview)} Elapsed time and response-dependent requests are estimates.`);
     if (preview.unboundItemCount) message.push(`${preview.unboundItemCount} items lack a local evidence binding.`);
     for (const { domain, reason, itemCount } of preview.batchesBlocked) message.push(`Domain ${domain}, ${itemCount} items · ${label(reason)}`);
     $("budget-review-status").textContent = message.join(" · ");

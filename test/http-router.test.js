@@ -26,6 +26,42 @@ const emptyAssessmentTransport = `data:text/javascript,${encodeURIComponent(`
     return Response.json({ model: request.model, output_text: content, choices: [{ finish_reason: "stop", message: { content } }], usage: { total_tokens: 80 } });
   };`)}`;
 
+const unroutedReviewTransport = `data:text/javascript,${encodeURIComponent(`
+  globalThis.fetch = async (_, options) => {
+    const request = JSON.parse(options.body);
+    const name = request.text?.format?.name ?? request.response_format?.json_schema?.name;
+    const prompt = request.input?.[0]?.content?.[0]?.text ?? request.messages?.[0]?.content;
+    const section = (start, end) => JSON.parse(prompt.split("\\n" + start + "\\n")[1].split("\\n" + end)[0]);
+    let value;
+    if (name === "solution_model") {
+      const quote = '"languageFamily":"JAVASCRIPT_TYPESCRIPT"';
+      const codeUnit = prompt.split("\\nSOURCE_UNIT ").slice(1).find((unit) => unit.includes(quote));
+      const sourceUnitId = codeUnit?.split("\\n")[0];
+      if (!sourceUnitId || prompt.includes("cardColor")) throw new Error("Expected a local code summary without source text");
+      value = { facts: [{ category: "architecture", factClass: "OBSERVED", statement: "The submitted artifact was classified as JavaScript or TypeScript.",
+        sourceUnitIds: [sourceUnitId], evidenceQuotes: [{ sourceUnitId, quote }] }], contradictions: [], unknowns: [] };
+    } else if (name === "solution_fact_verification") {
+      value = { factResults: section("SOLUTION_FACT_CANDIDATES", "SOURCE_PACKET").map(({ id, sourceUnitIds }) => ({
+        factId: id, status: "SUPPORTED", rationale: "The static classification is present in the cited summary.",
+        checkedSourceUnitIds: sourceUnitIds, conflictingSourceUnitIds: []
+      })) };
+    } else if (name === "readiness_synthesis") {
+      const { hardGates } = section("LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA");
+      const gate = hardGates.find(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE");
+      if (!gate) throw new Error("Expected the incomplete assessment gate");
+      value = { items: [{ id: "coverage-limitation", section: "LIMITATION", domain: null, authority: null,
+        text: "Assessment coverage is incomplete.", gateIds: [gate.id], findingIds: [], controlIds: [], evidenceIds: [], actionIds: [] }] };
+    } else if (name === "narrative_fact_check") {
+      value = { supported: true, itemResults: section("SYNTHESIS", "LOCKED_FINDINGS").items
+        .filter(({ supportStatus }) => supportStatus !== "DETERMINISTIC").map(({ id }) => ({ itemId: id, status: "SUPPORTED",
+          rationale: "The cited gate records incomplete coverage.", correctedText: "", issueType: null, affectedFindingIds: [], affectedActionIds: [] })) };
+    } else {
+      throw new Error("Unexpected offline provider request: " + name);
+    }
+    const content = JSON.stringify(value);
+    return Response.json({ model: request.model, output_text: content, choices: [{ finish_reason: "stop", message: { content } }], usage: { total_tokens: 80 } });
+  };`)}`;
+
 async function availablePort() {
   const server = createServer();
   await new Promise((resolve, reject) => server.listen(0, "127.0.0.1", resolve).once("error", reject));
@@ -536,6 +572,101 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     await exited;
   }
 });
+
+for (const withReview of [false, true]) {
+  test(`HTTP reviewed full scope without routed batches ${withReview ? "checks eligible facts and narrative" : "skips checks with no eligible items"}`, async (t) => {
+    const port = await availablePort();
+    const baseUrl = new URL(`http://127.0.0.1:${port}`);
+    const child = spawn(process.execPath, ["--import", withReview ? unroutedReviewTransport : emptyAssessmentTransport, "src/server.js"], {
+      cwd: repositoryRoot, stdio: "ignore",
+      env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin,
+        COGNITIVE_REVIEWED_BUDGETS: "true", COGNITIVE_ADAPTIVE_DOMAIN_MAX_CLAIMS_PER_BATCH: "1", COGNITIVE_QUEUE_POLL_MS: "10",
+        COGNITIVE_MAX_CALLS_PER_RUN: "4", OPENAI_API_KEY: "fixture-openai", MOONSHOT_API_KEY: "fixture-moonshot", XAI_API_KEY: "fixture-xai" }
+    });
+    const exited = once(child, "exit");
+    const post = (path, body) => request(baseUrl, path, { method: "POST", body: JSON.stringify(body) });
+    try {
+      await waitUntilHealthy(baseUrl, child);
+      const preflight = await post("/api/v2/runs/preflight", {
+        sources: [{ path: "src/card.js", mimeType: "application/javascript", content: 'export const cardColor = () => "amber";' }]
+      });
+      assert.equal(preflight.status, 201);
+      const runPath = `/api/v2/runs/${preflight.body.runId}`;
+      const dossier = structuredClone(SAMPLE_REQUEST.dossier);
+      const confirmed = await post(`${runPath}/confirm`, { dossier, resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true } });
+      assert.equal(confirmed.status, 200);
+      const intake = { expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash };
+      const preview = await post(`${runPath}/budget-review`, intake);
+      assert.equal(preview.status, 200);
+      const { plannedBatchCount, claimBound, unboundItemCount, domainWork, scenarios, holds, workPlanHash, previewHash } = preview.body;
+      assert.equal(plannedBatchCount, 0);
+      assert.equal(claimBound, 0);
+      assert.ok(unboundItemCount > 0);
+      const batches = domainWork.domains.flatMap(({ batches }) => batches);
+      assert.equal(batches.flatMap(({ workItemIds }) => workItemIds).length, unboundItemCount);
+      assert.ok(batches.every(({ status }) => status === "NO_ROUTED_EVIDENCE"));
+      assert.deepEqual(holds, { VERIFICATION: { calls: 0, tokens: 0 }, ADJUDICATION: { calls: 0, tokens: 0 } });
+      const [baseline] = scenarios;
+      assert.equal(baseline.status, "FITS_DEFAULT");
+      assert.equal(baseline.required.run.calls, 4);
+      assert.deepEqual(Object.fromEntries(Object.entries(baseline.required.stages).map(([stage, { calls }]) => [stage, calls])),
+        { SOLUTION_UNDERSTANDING: 1, DOMAIN_ASSESSMENT: 0, VERIFICATION: 1, ADJUDICATION: 0, SYNTHESIS: 1, FACT_CHECK: 1 });
+      assert.equal((await request(baseUrl, runPath)).body.queueAttempt, 0);
+      const deferral = await post(`${runPath}/partial-budget-review`, { ...intake, expectedWorkPlanHash: workPlanHash, deferredBatchIds: [batches[0].id] });
+      assert.equal(deferral.status, 422);
+      assert.equal(deferral.body.failureCode, "PARTIAL_SCOPE_SELECTION_INVALID");
+
+      const queued = await post(`${runPath}/execute`, { ...intake, expectedBudgetPreviewHash: previewHash, budgetScenarioId: "NONE" });
+      assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      assert.equal(queued.body.approvedBudget.workPlanHash, workPlanHash);
+      let state;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        state = (await request(baseUrl, runPath)).body;
+        if (["COMPLETED", "FAILED"].includes(state.status)) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(state.status, "COMPLETED", JSON.stringify({ stage: state.stage, code: state.failureCode, error: state.error }));
+      const result = await request(baseUrl, `${runPath}/result`);
+      assert.equal(result.status, 200);
+      const { cognitive, coverageMatrix, hardGates, publicationGate } = result.body;
+      const trace = cognitive.modelExecutionTrace;
+      assert.ok(trace.every(({ status }) => status === "COMPLETED"), JSON.stringify(trace.map(({ schemaName, failureCode }) => ({ schemaName, failureCode }))));
+      assert.deepEqual(trace.map(({ schemaName }) => schemaName), withReview
+        ? ["solution_model", "solution_fact_verification", "readiness_synthesis", "narrative_fact_check"]
+        : ["solution_model", "readiness_synthesis"]);
+      assert.equal(cognitive.budget.calls, trace.length);
+      assert.deepEqual(cognitive.budget.reviewed, queued.body.approvedBudget);
+      assert.equal(cognitive.budget.reviewedPartial, undefined);
+      assert.deepEqual(cognitive.claimLedger, []);
+      assert.deepEqual(cognitive.lockedFindings, []);
+      const review = cognitive.coverage.verificationTelemetry.branches;
+      assert.equal(review.EVIDENCE_VERIFICATION.skipReason, "NO_ELIGIBLE_DOMAIN_CLAIMS");
+      assert.equal(review.SOLUTION_FACT_VERIFICATION.providerAttempts, withReview ? 1 : 0);
+      assert.equal(review.FINAL_FACT_CHECK.providerAttempts, withReview ? 1 : 0);
+      if (withReview) {
+        assert.notEqual(trace[0].provider, trace[1].provider);
+        assert.notEqual(trace[2].provider, trace[3].provider);
+        assert.equal(cognitive.solutionModel.verifiedFacts[0].status, "VERIFIED");
+        assert.ok(cognitive.solutionModel.verifiedFacts[0].evidenceLinks[0].locallyVerified);
+      } else {
+        assert.equal(review.SOLUTION_FACT_VERIFICATION.skipReason, "NO_ELIGIBLE_SOLUTION_FACTS");
+        assert.equal(review.FINAL_FACT_CHECK.skipReason, "NO_ELIGIBLE_NARRATIVE_ITEMS");
+      }
+      assert.equal(publicationGate.status, "REPORT_WITH_LIMITATIONS");
+      assert.ok(hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+      const mandatory = coverageMatrix.entries.filter(({ mandatory }) => mandatory);
+      assert.ok(mandatory.length > 0 && mandatory.every(({ status, evidenceStatus }) => status === "UNKNOWN"
+        && evidenceStatus === "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"));
+      assert.ok(cognitive.transmissionManifest.every(({ containsRawEvidence }) => !containsRawEvidence));
+      const reservedTokens = trace.reduce((sum, { requestSize }) => sum + requestSize.estimatedInputTokens + requestSize.reservedOutputTokens, 0);
+      assert.ok(reservedTokens <= baseline.required.run.tokens);
+      t.diagnostic(JSON.stringify({ withReview, forecast: baseline.required.run, calls: trace.length, reservedTokens }));
+    } finally {
+      child.kill("SIGTERM");
+      await exited;
+    }
+  });
+}
 
 test("HTTP partial approval queues exactly once and rebuilds the approved scope after restart", async (t) => {
   const port = await availablePort();

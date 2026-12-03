@@ -125,9 +125,20 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
   const previewMs = performance.now() - previewStarted;
   const plan = buildOfflineDomainExecutionPlan(run, options);
   assert.equal(preview.workPlanHash, domainExecutionWorkHash(plan));
+  assert.equal(plan.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
+  assert.deepEqual(preview.scenarios.map(({ id, extraAttempts }) => [id, extraAttempts]),
+    [["NONE", 0], ["HALF", 4], ["MAXIMUM", 8]]);
   assert.deepEqual(preview.scenarios.map(({ status }) => status), ["BLOCKED", "BLOCKED", "BLOCKED"]);
-  assert.ok(preview.scenarios.every(({ defaultShortfalls }) => ["tokens", "elapsedMs"].every((metric) =>
-    defaultShortfalls.some((item) => item.scope === "RUN" && item.metric === metric))));
+  const [zeroExtra] = preview.scenarios;
+  assert.deepEqual(zeroExtra.defaultShortfalls.map(({ scope, metric }) => [scope, metric]),
+    ["RUN", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION"].flatMap((scope) => [[scope, "tokens"], [scope, "elapsedMs"]]));
+  for (const { id, offeredLimits } of preview.scenarios) {
+    assert.equal(offeredLimits, null, id);
+    assert.throws(() => approvedBudgetScenario(preview, preview.previewHash, id), {
+      statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE"
+    });
+  }
+  assert.equal(noFetch.mock.callCount(), 0);
   const units = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
   const planned = plan.batches.filter(({ status }) => status === "PLANNED");
   const routed = new Set(planned.flatMap(({ sourceUnitIds }) => sourceUnitIds));
@@ -152,7 +163,6 @@ test("mixed repository and PDF Intake retains evidence and previews the reviewed
   assert.doesNotMatch(JSON.stringify(units), markers);
   assert.doesNotMatch(JSON.stringify(preview), markers);
   assert.ok(units.every(({ media, derivation }) => !media && derivation?.rawContentIncluded === false));
-  assert.throws(() => approvedBudgetScenario(preview, preview.previewHash, "NONE"), { failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
   const testLimits = budgetReviewLimits(budget, { run: { tokens: 2_025_000, elapsedMs: 1_800_000 },
     stages: { DOMAIN_ASSESSMENT: { tokens: 1_010_000, elapsedMs: 1_600_000 },
       VERIFICATION: { tokens: 550_000, elapsedMs: 1_650_000 }, ADJUDICATION: { tokens: 325_000, elapsedMs: 1_220_000 } } });

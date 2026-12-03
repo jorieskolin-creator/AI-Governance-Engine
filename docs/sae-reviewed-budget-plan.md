@@ -21,6 +21,10 @@ Measure each base stage span from its first attempt through its last. The disput
 
 Show the estimate between approved Intake and execution. Mark blocked batches and name the stage and resource that drives each shortfall. Provide an Intake editing path and an explicit budget choice. Use default caps for scenarios that fit. Offer higher caps only when a configured operator ceiling covers the modeled work. Show limited recovery explicitly when the user selects a smaller scenario.
 
+The budget-review response includes a read-only `domainWork` view of the same adaptive plan. It lists domains A–F in order and includes each batch's criterion and opaque source-unit IDs, status, and block reason where applicable. Planned batches show the estimated input and reserved output tokens for the primary attempt. `maxRepairInputTokens` is the largest modeled repair input on the batch's eligible routes, including measured batches blocked for size. A blocked batch can still list its selected units. `NO_ROUTED_EVIDENCE` means the planner found no local binding for those items. The `omissions` list accounts for eligible evidence omitted from all executable batches and gives the planner's reason.
+
+The view contains IDs, statuses and estimates. The existing `planHash` binds its source data, and `workPlanHash` ties the viewed batches to the plan the worker checks against approval. The additive response preserves preview hashes and previously queued approvals. Browser presentation and explicit scope deferrals are subsequent changes.
+
 ## 3. Enforce the approved limits
 
 Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve capacity for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.

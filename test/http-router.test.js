@@ -478,14 +478,19 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     const confirmed = await post(`${runPath}/confirm`, { dossier, resolutions: createIntakeResolutionDraft(dossier, preflight.body.solutionProfile), approval: { confirmed: true } });
     assert.equal(confirmed.status, 200);
     const intake = { expectedSnapshotHash: confirmed.body.approvedIntake.snapshotHash };
+    const beforePreview = (await request(baseUrl, runPath)).body;
     const preview = await post(`${runPath}/budget-review`, intake);
     assert.equal(preview.status, 200);
     assert.deepEqual((await post(`${runPath}/budget-review`, intake)).body, preview.body);
+    assert.deepEqual((await request(baseUrl, runPath)).body, beforePreview);
+    assert.equal(preview.body.domainWork.version, "reviewed-domain-work-1.0.0");
+    assert.equal(preview.body.domainWork.mode, "ADAPTIVE");
+    assert.deepEqual(preview.body.domainWork.domains.map(({ domain }) => domain), ["A", "B", "C", "D", "E", "F"]);
     assert.deepEqual(preview.body.scenarios.map(({ extraAttempts }) => extraAttempts), [0, 2, 5]);
     const [chosen] = preview.body.scenarios;
     assert.equal(chosen.status, "HIGHER_BUDGET_REQUIRED");
     assert.ok(chosen.defaultShortfalls.some(({ scope, metric, limit }) => scope === "RUN" && metric === "calls" && limit === 3));
-    assert.doesNotMatch(JSON.stringify(preview.body), /session_records|SOURCE_PACKET|fixture-openai/);
+    assert.doesNotMatch(JSON.stringify(preview.body), /session_records|src\/runtime\.js|SOURCE_PACKET|fixture-openai|bodyHash|profileId/);
     for (const expectedBudgetPreviewHash of [undefined, "stale"]) {
       const rejected = await post(`${runPath}/execute`, { ...intake, expectedBudgetPreviewHash, budgetScenarioId: "NONE" });
       assert.equal(rejected.status, 409);
@@ -513,6 +518,12 @@ test("HTTP reviewed budgets reject stale approvals and enforce the approved scen
     assert.equal(budget.maxCalls, chosen.offeredLimits.run.calls);
     assert.equal(budget.executionAllowances.maxAdditionalAttempts, 0);
     assert.ok(budget.calls <= chosen.offeredLimits.run.calls);
+    const plannedSelections = preview.body.domainWork.domains.flatMap(({ domain, batches }) => batches
+      .filter(({ status }) => status === "PLANNED").map(({ sourceUnitIds }) => JSON.stringify([`DOMAIN_${domain}`, sourceUnitIds])));
+    const sentSelections = result.body.cognitive.transmissionManifest.filter(({ stage }) => /^DOMAIN_[A-F]$/.test(stage))
+      .map(({ stage, sourceUnitIds }) => JSON.stringify([stage, [...sourceUnitIds].sort()]));
+    assert.ok(plannedSelections.length > 0);
+    assert.deepEqual(sentSelections.sort(), plannedSelections.sort());
   } finally {
     child.kill("SIGTERM");
     await exited;

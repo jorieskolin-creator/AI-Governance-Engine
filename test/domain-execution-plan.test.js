@@ -288,7 +288,9 @@ test("an oversized material evidence group is blocked, not trimmed to fit", asyn
     path: `src/warehouse-${index}.js`, mimeType: "application/javascript",
     content: `export function save(pool, input) { return pool.query('INSERT INTO audit_bucket_${index} VALUES ($1)', [input]); }`
   }));
-  const { run, ...options } = await landingFixture(sources);
+  const { run, ...fixture } = await landingFixture(sources);
+  const budget = new ModelBudget().view();
+  const options = { ...fixture, maxDomainClaimsPerBatch: 1, budget };
   const plan = buildOfflineDomainExecutionPlan(run, options);
   const byPath = sourceUnitsByPath(run);
   const linked = sources.map(({ path }) => byPath.get(path).find(({ evidenceKind }) => evidenceKind === "IMPLEMENTATION_GOVERNANCE_EVIDENCE").id);
@@ -298,6 +300,15 @@ test("an oversized material evidence group is blocked, not trimmed to fit", asyn
   assert.ok(linked.every((id) => batch.sourceUnitIds.includes(id)));
   assert.ok(plan.feasibility.maxInputTokens > 12_000);
   assert.equal(plan.feasibility.status, "DOES_NOT_FIT_DOMAIN_TARGETS");
+  const preview = buildBudgetReview(run, { ...options, limits: budgetReviewLimits(budget), maxExtraAttempts: 0 });
+  const projected = preview.domainWork.domains.find(({ domain }) => domain === "B").batches.find(({ id }) => id === batch.id);
+  assert.deepEqual(projected, {
+    id: batch.id, status: "BLOCKED", reason: "DOMAIN_REQUEST_TOO_LARGE", workItemIds: batch.workItemIds,
+    sourceUnitIds: batch.sourceUnitIds, primaryAttempt: null,
+    maxRepairInputTokens: Math.max(...batch.routes.map(({ repair }) => repair.estimatedInputTokens))
+  });
+  assert.ok(preview.domainWork.omissions.some(({ sourceUnitId, reason }) => linked.includes(sourceUnitId) && reason === "IN_BLOCKED_BATCH"));
+  assert.ok(preview.scenarios.every(({ status, offeredLimits }) => status === "BLOCKED" && offeredLimits === null));
 });
 
 test("lack of three authorized independent providers blocks batches without hiding evidence", async () => {
@@ -626,7 +637,7 @@ test("reviewed budget replay measures elapsed stage spans for two interleaved di
   const defaults = new ModelBudget().view();
   const preview = buildBudgetReview(run, { ...options, budget: defaults, limits: budgetReviewLimits(defaults), maxExtraAttempts: 0 });
   assert.equal(preview.claimBound, 2);
-  const { previewHash, workPlanHash, ...priorPreview } = structuredClone(preview);
+  const { previewHash, workPlanHash, domainWork, ...priorPreview } = structuredClone(preview);
   for (const { required } of priorPreview.scenarios) {
     required.stages.DOMAIN_ASSESSMENT.elapsedMs = 160_000;
     required.stages.VERIFICATION.elapsedMs = 220_000;
@@ -807,11 +818,22 @@ test("reviewed scenarios price the costliest attempts, offer bounded caps, and b
   assert.deepEqual(buildBudgetReview(recovered, options), preview);
   assert.notEqual(buildBudgetReview(recovered, { ...options, maxExtraAttempts: 8 }).previewHash, preview.previewHash);
   assert.doesNotMatch(JSON.stringify(preview), /INSERT INTO|session-store\.js|SOURCE_PACKET/);
-  const { previewHash, workPlanHash, ...priorPreview } = preview;
+  const { previewHash, workPlanHash, domainWork, ...priorPreview } = preview;
   assert.equal(sha256(priorPreview), previewHash, "queued approvals from the previous release can revalidate");
   const executionPlan = buildOfflineDomainExecutionPlan(recovered, { ...options, budget: workerBudget.view() });
   assert.notEqual(executionPlan.manifestHash, preview.planHash, "the plan diagnostics include approved cap changes");
   assert.equal(domainExecutionWorkHash(executionPlan), workPlanHash);
+  const projectedBatches = domainWork.domains.flatMap(({ domain, batches }) => batches.map((batch) => ({ domain, ...batch })));
+  assert.deepEqual(projectedBatches.map(({ primaryAttempt, maxRepairInputTokens, ...batch }) => batch),
+    executionPlan.batches.map(({ routes, reason = null, ...batch }) => ({ ...batch, reason })));
+  assert.deepEqual(domainWork.omissions, executionPlan.omissions);
+  const unrouted = projectedBatches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE");
+  assert.equal(unrouted.reduce((count, batch) => count + batch.workItemIds.length, 0), preview.unboundItemCount);
+  assert.ok(unrouted.length && unrouted.every(({ sourceUnitIds, primaryAttempt }) => !sourceUnitIds.length && primaryAttempt === null));
+  const primaryAttempts = projectedBatches.filter(({ status }) => status === "PLANNED").map(({ primaryAttempt }) => primaryAttempt);
+  assert.equal(primaryAttempts.length, preview.plannedBatchCount);
+  assert.equal(primaryAttempts.reduce((sum, { estimatedInputTokens, reservedOutputTokens }) => sum + estimatedInputTokens + reservedOutputTokens, 0),
+    executionPlan.feasibility.primaryTokens);
   let transportCalls = 0;
   await assert.rejects(executeCognitiveRun(recovered, { ...options, adaptiveDomainBatching: true, budget: workerBudget,
     domainConcurrency: 1, expectedWorkPlanHash: workPlanHash, transport: () => { transportCalls++; }

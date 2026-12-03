@@ -39,6 +39,8 @@ With reviewed budgets enabled, `POST /api/v2/runs/{runId}/partial-budget-review`
 
 Partial review is read-only and prospective. It makes no provider calls and creates no queue or approval state. The execute endpoint rejects partial review fields and forecast hashes as approval inputs. Full-scope review and execution continue to use their existing preview hash and recovery scenario.
 
+In the budget dialog, expand **Review a partial scope**, select whole planned batches and choose **Preview partial budget**. The forecast lists the deferred criteria and evidence counts, the three recovery scenarios, stage costs and independent review reserves. The dialog clears the forecast when the selection changes. Use **Clear deferrals** to return to full-scope approval with the original preview.
+
 In the offline Landing fixture, retaining two batches and a bound of four claims reduced the zero-extra estimate from 103 to 22 calls, from 2,074,403 to 460,977 reserved tokens and from 1,930 to 490 seconds. These are modeled costs for one explicit selection.
 
 The coverage fixture records proposed deferrals as `NOT_ATTEMPTED` with `DEFERRED_BY_SCOPE` to test the outcome of an approved deferral. Mandatory items retain `UNKNOWN` coverage. The existing incomplete-assessment gate requires human review for earlier stages and blocks a deployment recommendation.

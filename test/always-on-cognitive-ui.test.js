@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { renderBudgetDomainWork } from "../public/budget-review-work.js";
+import { renderBudgetDomainWork, renderPartialBudgetReview } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -72,6 +72,7 @@ test("GenAI Intake proposals are optional and require an explicit safe-summary r
 });
 
 const node = (tagName, className, text = "") => ({ tagName, className, children: [], append(...children) { this.children.push(...children); },
+  set textContent(value) { text = value; this.children = []; },
   get textContent() { return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join("\n"); } });
 
 test("budget review presents server batch dispositions, token estimates and omission reasons", () => {
@@ -103,6 +104,44 @@ test("budget review presents server batch dispositions, token estimates and omis
   assert.match(content, /Unrouted\n · No local evidence binding\nCTRL-B1\n0 evidence units/);
   assert.match(content, /3 omitted evidence units\nSelected only by blocked batches · 1 unit\nunit-3\nNo local domain binding · 2 units\nunit-4, unit-5/);
   assert.match(renderBudgetDomainWork(node, { ...work, omissions: [] }).textContent, /0 omitted evidence units/);
+});
+
+test("partial budget review selects only planned batches and discards a cleared request", async () => {
+  const preview = { workPlanHash: "full-plan", domainWork: { version: "reviewed-domain-work-1.0.0", domains: [{ domain: "B", batches: [
+    { id: "planned", status: "PLANNED", workItemIds: ["CTRL-B2"], sourceUnitIds: ["unit-1"] },
+    { id: "blocked", status: "BLOCKED", workItemIds: ["CTRL-B4"], sourceUnitIds: ["unit-2"] },
+    { id: "unrouted", status: "NO_ROUTED_EVIDENCE", workItemIds: ["CTRL-B1"], sourceUnitIds: [] }
+  ] }] } };
+  const domNode = (...args) => Object.assign(node(...args), {
+    isConnected: true, setAttribute() {}, focus() {},
+    addEventListener(event, handler) { this[event] = handler; },
+    replaceChildren(...children) { this.children = children; }
+  });
+  let resolve;
+  const promise = new Promise((complete) => { resolve = complete; });
+  const requests = [];
+  const selections = [];
+  const callbacks = { isCurrent: () => true, onSelectionChange: (selected) => selections.push(selected),
+    requestForecast: (ids) => { requests.push(ids); return promise; } };
+  assert.equal(renderPartialBudgetReview(domNode, { ...preview, workPlanHash: undefined }, callbacks), null);
+  const section = renderPartialBudgetReview(domNode, preview, callbacks);
+  const input = section.children.find(({ tagName }) => tagName === "fieldset").children[1].children[0];
+  const [estimate, clear] = section.children.find(({ className }) => className === "budget-partial-actions").children;
+  assert.match(section.textContent, /CTRL-B2/);
+  assert.doesNotMatch(section.textContent, /CTRL-B4|CTRL-B1/);
+  assert.equal(estimate.disabled, true);
+  input.checked = true;
+  input.change();
+  const pendingRequest = estimate.click();
+  assert.deepEqual(requests, [["planned"]]);
+  assert.equal(estimate.disabled, true);
+  clear.click();
+  resolve({ version: "partial-budget-forecast-1.0.0", authorizesExecution: false, fullWorkPlanHash: "full-plan", deferredBatchIds: ["planned"] });
+  await pendingRequest;
+  assert.deepEqual(selections, [true, false]);
+  assert.equal(input.checked, false);
+  assert.equal(estimate.disabled, true);
+  assert.doesNotMatch(section.textContent, /Estimating|forecast ready|partial forecast changed|Partial budget estimate/i);
 });
 
 test("Intake shows a scoped project-root review action when a root README competes with a nested project", async () => {

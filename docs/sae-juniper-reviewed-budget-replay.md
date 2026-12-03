@@ -1,6 +1,29 @@
 # Juniper reviewed budget replay
 
-The tables below record the original forecast. Corrected stage spans require higher verification and adjudication ceilings for reduced scope, even with zero extra attempts. [Current forecast](sae-interleaved-dispute-timing.md#rechecked-budget-scenarios)
+## Full-scope default-cap recheck
+
+The 3 December 2026 recheck used `main` at `5d6e436`, the pinned nested Juniper fixture and the default reviewed budget. All three scenarios returned `BLOCKED` with no offered limits. The approval check rejected each scenario with `COGNITIVE_PLAN_INFEASIBLE` before transport. The zero-extra forecast identified these shortfalls.
+
+| Scope | Required reserved tokens | Default token cap | Required elapsed seconds | Default seconds cap |
+|---|---:|---:|---:|---:|
+| Whole run | 2,005,263 | 1,500,000 | 1,785 | 900 |
+| Domain assessment | 1,018,499 | 700,000 | 1,585 | 600 |
+| Verification | 534,429 | 500,000 | 1,630 | 600 |
+| Adjudication | 329,994 | 200,000 | 1,210 | 300 |
+
+The 94 whole-run and 36 domain calls fit the default caps of 180 and 48 calls, respectively. Half and maximum extra attempts also exceed the final fact-check call and token caps. Stage elapsed time is measured from the first to the last call in that stage, including time spent in other stages between those calls.
+
+The 18 primary domain batches reserve 490,505 tokens and meet the primary targets of 36 calls and 525,000 reserved tokens. The p95 and maximum input estimates are both 8,400 tokens, which exceeds the 8,000 p95 target and remains inside the 12,000 hard input ceiling.
+
+With explicit test ceilings, the one-dispute transcript completed 26 injected calls totaling 637,902 reserved tokens and 26 seconds on the simulated clock. The full forecast allows for a dispute from each primary batch. The replay verifies evidence routing, independent review and publication for this transcript. Live latency and broader response workloads remain unverified.
+
+```bash
+node --test --test-name-pattern='Juniper reviewed budget.*full scope' test/sae-step-a-planning.test.js
+```
+
+## Original paired replay
+
+The following tables record the original forecast. Corrected stage spans require higher verification and adjudication ceilings for reduced scope, even with zero extra attempts. [Corrected stage-span forecast](sae-interleaved-dispute-timing.md#rechecked-budget-scenarios)
 
 The pinned nested Juniper fixture was replayed at full and reduced scope with the same scripted disputed claim and zero extra attempts. Both runs completed independent solution-fact verification, claim verification and recheck, adjudication, synthesis, and the final fact check. The worker matched the work-plan hash and rendered batches. Reduced scope deliberately excludes the DOCX brief, contradictory addendum, counterevidence store, and executed test record. Its incomplete source coverage remains visible in the outcome.
 

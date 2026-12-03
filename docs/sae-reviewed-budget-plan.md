@@ -47,6 +47,10 @@ The coverage fixture records proposed deferrals as `NOT_ATTEMPTED` with `DEFERRE
 
 Require the reviewed preview hash and selected budget on queue admission. Bind the approved Intake, packet manifest, Knowledge Base version, routes, planning configuration, workload and ceilings. Store the safe approval for the worker and recompute it before model transport. Count repair and fallback attempts, preserve independent provider routes, reserve capacity for review and enforce elapsed deadlines. Require a reviewed plan for a new attempt after a reviewed execution is interrupted.
 
+The partial approval contract requires an explicit confirmation, the confirmed `snapshotHash`, `fullWorkPlanHash`, `forecastHash`, selected `scenarioId`, and exact `deferredBatchIds`. The server-side builder recomputes the proposal and forecast and derives the limits and attempt allowance from the selected eligible scenario. The resulting `approvalHash` binds those fields to the run and its execution packet manifest.
+
+Worker-side revalidation takes the trusted approval record, rebuilds the exact partial proposal and budget, and requires the entire approval record to match. It reconstructs the approved caps and independent review reserves from the current forecast. The round-trip is covered by offline checkpoint tests. Connecting this contract to admission and worker execution is a later step.
+
 A corrected stage span changes the reviewed preview hash. Any affected approval must be reviewed again against the new forecast before dispatch.
 
 Reviewed execution protects the modeled time for pending claim reviews. The forecast and worker share the durations for primary verification, rescan, recheck and adjudication. Earlier attempts, including repairs and fallbacks, use the cutoff that leaves time for that sequence under the run clock and the domain, verification and adjudication stage clocks once they start. Opening solution-fact verification can start the verification clock. Time spent in other stages still counts against a started clock.

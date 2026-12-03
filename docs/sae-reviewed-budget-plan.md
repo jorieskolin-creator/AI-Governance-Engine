@@ -49,7 +49,7 @@ Require the reviewed preview hash and selected budget on queue admission. Bind t
 
 The partial approval contract requires an explicit confirmation, the confirmed `snapshotHash`, `fullWorkPlanHash`, `forecastHash`, selected `scenarioId`, and exact `deferredBatchIds`. The server-side builder recomputes the proposal and forecast and derives the limits and attempt allowance from the selected eligible scenario. The resulting `approvalHash` binds those fields to the run and its execution packet manifest.
 
-Worker-side revalidation takes the trusted approval record, rebuilds the exact partial proposal and budget, and requires the entire approval record to match. It reconstructs the approved caps and independent review reserves from the current forecast. The round-trip is covered by offline checkpoint tests. Connecting this contract to admission and worker execution is a later step.
+Before extraction, the worker takes the trusted approval record, rebuilds the exact partial proposal and budget, and requires the entire approval record to match. It reconstructs the approved caps and independent review reserves from the current forecast. Offline execution after a checkpoint round-trip sends only retained extraction batches with their original approved evidence. Deferred criteria are checkpointed as `NOT_ATTEMPTED` with `DEFERRED_BY_SCOPE`, so mandatory criteria remain `UNKNOWN` and trigger the incomplete-assessment gate. Operator approval and queue admission still need to supply this trusted record.
 
 A corrected stage span changes the reviewed preview hash. Any affected approval must be reviewed again against the new forecast before dispatch.
 

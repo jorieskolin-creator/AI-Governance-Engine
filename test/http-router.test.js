@@ -7,12 +7,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import PDFDocument from "pdfkit";
 import { validateDossier } from "../src/contracts.js";
 import { createIntakeResolutionDraft } from "../src/intake/contracts.js";
 import { SAMPLE_REQUEST } from "../src/sample.js";
 import { describeAnalysisAdmissionRejection } from "../public/intake-controls.js";
 import { assessmentStatusRows } from "../public/report.js";
-import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
+import { MAX_SOURCE_BYTES, previewRepositorySelection, readReviewedRepositoryFiles, repositoryFileSelection,
+  REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const emptyAssessmentTransport = `data:text/javascript,${encodeURIComponent(`
@@ -91,6 +93,98 @@ async function waitUntilHealthy(baseUrl, child) {
   }
   throw new Error("Test server did not become healthy");
 }
+
+function paddedIntakePdf(attachmentBytes) {
+  return new Promise((resolve, reject) => {
+    const pdf = new PDFDocument({ compress: false });
+    const chunks = [];
+    pdf.on("data", (chunk) => chunks.push(chunk));
+    pdf.once("error", reject);
+    pdf.once("end", () => resolve(Buffer.concat(chunks)));
+    pdf.text("BoundaryPdfSentinel. These notes describe the sample portfolio and the monthly review of the inventory. The notes provide text for the offline repository Intake check.");
+    pdf.file(Buffer.alloc(attachmentBytes), { name: "synthetic-padding.bin" });
+    pdf.end();
+  });
+}
+
+test("HTTP Intake enforces the request body boundary after JSON and PDF Base64 overhead", async (t) => {
+  const maxBodyBytes = 25 * 1024 * 1024;
+  const firstAttachmentBytes = 12 * 1024 * 1024;
+  const firstPdf = await paddedIntakePdf(firstAttachmentBytes);
+  const secondPdf = await paddedIntakePdf(maxBodyBytes * 3 / 4 - firstAttachmentBytes - 8192);
+  const code = "export const fixtureName = 'BoundaryCodeSentinel';\n";
+  const codeFile = new File([code], "fixture.js", { type: "application/javascript" });
+  Object.defineProperty(codeFile, "webkitRelativePath", { value: "Boundary/src/fixture.js" });
+  const { assessedRoot, files } = repositoryFileSelection([codeFile], [
+    new File([firstPdf], "portfolio.pdf", { type: "application/pdf" }),
+    new File([secondPdf], "operations.pdf", { type: "application/pdf" })
+  ]);
+  const selection = previewRepositorySelection(files, [], new Map());
+  assert.ok(selection.entries.every(({ preview }) => preview.disposition === "ACCEPTED"));
+  const { sources, inventory } = await readReviewedRepositoryFiles(selection.entries, async (file, path, mimeType) => {
+    const binary = mimeType === "application/pdf";
+    return { path, mimeType, encoding: binary ? "base64" : "utf8",
+      content: binary ? Buffer.from(await file.arrayBuffer()).toString("base64") : await file.text() };
+  }, () => {});
+  const input = { sources, repositoryScope: { version: REPOSITORY_SCOPE_VERSION, reviewed: true,
+    assessedRoot, selectionMode: "FOLDER_AND_FILES", exclusions: selection.exclusions, inventory } };
+  const base64Overhead = sources.slice(1).reduce((sum, { content }, index) => sum + content.length - inventory[index + 1].size, 0);
+  assert.ok(base64Overhead > 0);
+
+  // Reserve four digits for the padded code file's inventory size before measuring the envelope.
+  inventory[0].size = 1000;
+  const bodyBytesBeforePadding = Buffer.byteLength(JSON.stringify(input));
+  function bodyAtSize(targetBytes) {
+    const paddingBytes = targetBytes - bodyBytesBeforePadding;
+    assert.ok(paddingBytes >= 0);
+    sources[0].content = code + " ".repeat(paddingBytes);
+    inventory[0].size = Buffer.byteLength(sources[0].content);
+    const body = JSON.stringify(input);
+    assert.equal(Buffer.byteLength(body), targetBytes);
+    assert.ok(inventory.every(({ size }) => size <= MAX_SOURCE_BYTES));
+    assert.ok(inventory.reduce((sum, { size }) => sum + size, 0) < maxBodyBytes);
+    return body;
+  }
+
+  const port = await availablePort();
+  const baseUrl = new URL(`http://127.0.0.1:${port}`);
+  const forbidFetch = "data:text/javascript,globalThis.fetch=()=>{console.log('UNEXPECTED_TEST_TRANSPORT');throw new Error('Offline test cannot fetch')};";
+  const child = spawn(process.execPath, ["--import", forbidFetch, "src/server.js"], {
+    cwd: repositoryRoot, stdio: ["ignore", "pipe", "ignore"],
+    env: { PATH: process.env.PATH, PORT: String(port), NODE_ENV: "development", ALLOWED_ORIGIN: baseUrl.origin }
+  });
+  const exited = once(child, "exit");
+  let stdout = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+  const preflight = (body) => request(baseUrl, "/api/v2/runs/preflight", { method: "POST", body });
+  try {
+    await waitUntilHealthy(baseUrl, child);
+    const under = await preflight(bodyAtSize(maxBodyBytes - 1));
+    assert.equal(under.status, 201);
+    assert.equal(under.body.status, "AWAITING_INTAKE_CONFIRMATION");
+    assert.equal(under.body.sourceIngestion.selectionMode, "FOLDER_AND_FILES");
+    assert.equal(under.body.acquisitionDiagnostics.counts.PARSED, 3);
+    assert.equal(under.body.acquisitionDiagnostics.counts.CONTENT_EXTRACTED, 3);
+    assert.equal(under.body.acquisitionDiagnostics.technicalLoss.count, 0);
+    assert.equal(under.body.acquisitionDiagnostics.genAi.status, "NOT_REQUESTED");
+    const over = await preflight(bodyAtSize(maxBodyBytes + 1));
+    assert.equal(over.status, 413);
+    assert.match(over.body.error, /Request exceeds 25 MB/);
+    assert.equal(over.body.runId, undefined);
+    const retained = await request(baseUrl, `/api/v2/runs/${under.body.runId}`);
+    assert.equal(retained.body.status, "AWAITING_INTAKE_CONFIRMATION");
+    assert.equal(retained.body.queueAttempt, 0);
+    t.diagnostic(JSON.stringify({ belowBytes: maxBodyBytes - 1, aboveBytes: maxBodyBytes + 1, base64Overhead,
+      decodedBytes: inventory.reduce((sum, { size }) => sum + size, 0), statuses: [under.status, over.status] }));
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
+  const logs = stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(logs.filter(({ event }) => event === "intake_preflight_completed").length, 1);
+  assert.ok(logs.some(({ event, statusCode, route }) => event === "request_failed_safely" && statusCode === 413 && route === "/api/v2/runs/preflight"));
+  assert.doesNotMatch(stdout, /UNEXPECTED_TEST_TRANSPORT|BoundaryPdfSentinel|BoundaryCodeSentinel/);
+});
 
 test("HTTP workflow exposes readiness and fails closed before unconfigured provider execution", async () => {
   const port = await availablePort();

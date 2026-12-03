@@ -72,4 +72,15 @@ B2 locks at `IMPLEMENTED` after independent verification of the expiry-cleanup i
 
 The earlier empty-response replay completed 20 injected calls and reserved 561,610 tokens. This two-claim transcript measures one response-dependent path. Maximum claim volume and live provider usage and latency remain open.
 
-This fixture covers deterministic acquisition at the stated volume. It uses text-native PDFs and checks the serialized request size locally. OCR, upload limits at the HTTP boundary, near-deadline independent review and live provider latency remain open measurements.
+This fixture covers deterministic acquisition at the stated volume with text-native PDFs. Mixed-input OCR, near-deadline independent review and live provider latency remain open measurements.
+
+## HTTP Intake body boundary
+
+A separate local HTTP fixture sends a folder JavaScript file and two text-native PDFs to `POST /api/v2/runs/preflight`. It uses the browser's selection and inventory helpers, its JSON payload shape, and Base64 for the PDFs. Inert embedded PDF data controls file size while keeping the page text small. Each file stays within the 15 MiB per-source cap. [HTTP fixture and assertions](../test/http-router.test.js)
+
+| Request | Decoded files | PDF Base64 overhead | JSON and inventory overhead | Result |
+|---|---:|---:|---:|---|
+| 26,214,399 bytes, one below 25 MiB | 19,661,412 bytes | 6,552,329 bytes | 658 bytes | HTTP 201, all three sources parsed and text extracted |
+| 26,214,401 bytes, one above 25 MiB | 19,661,414 bytes | 6,552,329 bytes | 658 bytes | HTTP 413, no Intake run created |
+
+The accepted run awaits Intake confirmation. The rejected request leaves that run intact. Both requests are offline, with provider transport disabled. The measurement covers the Engine's HTTP handler and current limits.

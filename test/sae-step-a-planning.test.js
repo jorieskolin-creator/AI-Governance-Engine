@@ -791,7 +791,7 @@ function domainAttemptComponents(attempt, normalPrompt, intakeUnitId) {
   return components;
 }
 
-function renderDomainSizingTrial(run, batch, workItems, options) {
+function renderDomainSizingTrial(run, batch, workItems, options, includeF5Rows) {
   const { packets, request } = adaptiveDomainBatchRequest(run, batch, workItems, options);
   const units = packets.flatMap(({ sourceUnits }) => sourceUnits);
   const intakeUnitId = units.find(({ evidenceKind }) => evidenceKind === "DECLARATION").id;
@@ -807,6 +807,12 @@ function renderDomainSizingTrial(run, batch, workItems, options) {
   const expandItems = (items) => items.map((item) => ({
     ...item, id: item.objectId, domain: batch.domain, title: item.title ?? item.question
   }));
+  const columns = ["objectId", "parentId", "kind", "title", "question", "dimension"];
+  const rowPrompt = includeF5Rows ? request.prompt.replace(workItemSection, () => stableStringify({
+    columns,
+    rows: compact.map((item) => columns.map((key) => item[key] ?? null)),
+    instructions: "Read each row in column order. A null title repeats the exact question. The task gives the shared domain. Each objectId is also the id."
+  })) : null;
   assert.deepEqual(readItems(request.prompt), workItems);
   assert.deepEqual(expandItems(readItems(candidatePrompt)), workItems);
   const render = (prompt, profile) => {
@@ -816,6 +822,7 @@ function renderDomainSizingTrial(run, batch, workItems, options) {
   const measurements = [request.profile, ...request.fallbackProfiles].map((profile, index) => {
     const baseline = render(request.prompt, profile);
     const candidate = render(candidatePrompt, profile);
+    const rowLayout = rowPrompt ? render(rowPrompt, profile) : null;
     const row = { provider: profile.provider };
     for (const attempt of ["normal", "repair"]) {
       assert.deepEqual(describeRenderedAttempt(baseline[attempt]), batch.routes[index][attempt]);
@@ -830,6 +837,22 @@ function renderDomainSizingTrial(run, batch, workItems, options) {
       const { workItems: compactBytes, ...compactRest } = row[attempt].candidateBytes;
       assert.ok(compactBytes < originalBytes);
       assert.deepEqual(compactRest, originalRest);
+      if (rowLayout) {
+        const { body, prompt, size } = rowLayout[attempt];
+        const { columns: renderedColumns, rows } = readItems(prompt);
+        const expanded = rows.map(([objectId, parentId, kind, title, question, dimension]) => ({
+          objectId, parentId, kind, ...(title === null ? {} : { title }),
+          ...(question === null ? {} : { question }), ...(dimension === null ? {} : { dimension })
+        }));
+        assert.deepEqual(renderedColumns, columns);
+        assert.deepEqual(expandItems(expanded), workItems);
+        assert.equal(prompt.replace(workItemSection, ""), baseline[attempt].prompt.replace(workItemSection, ""));
+        assert.equal(body.replace(JSON.stringify(prompt), () => JSON.stringify(baseline[attempt].prompt)), baseline[attempt].body);
+        assert.equal(size.reservedOutputTokens, baseline[attempt].size.reservedOutputTokens);
+        assert.ok(size.serializedBytes < candidate[attempt].size.serializedBytes);
+        row[attempt].f5Rows = size;
+        row[attempt].f5RowsBytes = domainAttemptComponents(rowLayout[attempt], rowLayout.normal.prompt, intakeUnitId);
+      }
     }
     return row;
   });
@@ -848,20 +871,23 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
     const executable = buildOfflineDomainExecutionPlan(run, options);
     const { trial, f5ExcerptIds, authorizesExecution } = compareOfflineBroadHintReview(run, options, { reviewF5Excerpts: true });
     assert.equal(authorizesExecution, false);
-    await t.test(`${scenario}: executable bindings`, (sample) => measureSizing(sample, executable, run, unitLabels, f5ExcerptIds, exactLabels));
+    await t.test(`${scenario}: executable bindings`, (sample) => measureSizing(sample, executable, run, unitLabels, f5ExcerptIds, exactLabels, true));
     await t.test(`${scenario}: criterion-targeted trial`, (sample) => measureSizing(sample, trial, run, unitLabels, f5ExcerptIds, exactLabels));
   }
   assert.equal(fetch.mock.callCount(), 0);
 
-  function measureSizing(sample, plan, run, unitLabels, f5ExcerptIds, exactLabels) {
+  function measureSizing(sample, plan, run, unitLabels, f5ExcerptIds, exactLabels, measureF5Rows = false) {
     const planned = plan.batches.filter(({ status }) => status === "PLANNED");
     assert.equal(planned.length, plan.feasibility.requiredPrimaryCalls);
     assert.equal(planned.filter(({ workItemIds }) => workItemIds.includes("CTRL-F5")).length, 1);
     const rows = planned.map((batch) => {
       const work = new Map(assessmentWorkItems(knowledge, run.dossier, batch.domain).map((item) => [item.objectId, item]));
-      const { measurements, units } = renderDomainSizingTrial(run, batch, batch.workItemIds.map((id) => work.get(id)), options);
+      const isF5 = batch.workItemIds.includes("CTRL-F5");
+      const { measurements, units } = renderDomainSizingTrial(
+        run, batch, batch.workItemIds.map((id) => work.get(id)), options, measureF5Rows && isF5
+      );
       assert.deepEqual(sorted(units.map(({ id }) => id)), batch.sourceUnitIds);
-      if (batch.workItemIds.includes("CTRL-F5")) {
+      if (isF5) {
         const excerpts = units.filter(({ id }) => f5ExcerptIds.includes(id));
         assert.deepEqual(sorted(excerpts.map(({ id }) => unitLabels.get(id))), exactLabels);
         const approvedUnits = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
@@ -876,9 +902,12 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
       }
       return { domain: batch.domain, workItemIds: batch.workItemIds, measurements };
     });
-    const summarize = (version) => evaluateDomainFeasibility(rows.map(({ domain, measurements }) => ({
-      domain, status: "PLANNED", routes: measurements.map(({ normal, repair }) => ({ normal: normal[version], repair: repair[version] }))
-    })), options.budget, { domainConcurrency });
+    const summarize = (version) => {
+      const size = (attempt) => version === "f5Rows" ? attempt.f5Rows ?? attempt.candidate : attempt[version];
+      return evaluateDomainFeasibility(rows.map(({ domain, measurements }) => ({
+        domain, status: "PLANNED", routes: measurements.map(({ normal, repair }) => ({ normal: size(normal), repair: size(repair) }))
+      })), options.budget, { domainConcurrency });
+    };
     const baseline = summarize("baseline");
     const candidate = summarize("candidate");
     assert.deepEqual(baseline, plan.feasibility);
@@ -896,7 +925,9 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
       return [domain, { calls: domainSizes.length, baseline: domainSizes.length ? Math.max(...domainSizes.map((row) => row.baseline)) : null,
         candidate: domainSizes.length ? Math.max(...domainSizes.map((row) => row.candidate)) : null }];
     }));
+    const f5Rows = measureF5Rows ? summarize("f5Rows") : null;
     sample.diagnostic(JSON.stringify({ scenario: sample.name, baseline, candidate, byDomain, overTarget,
+      ...(f5Rows ? { f5Rows } : {}),
       ...(process.env.SAE_STEP_D4_DETAILS === "1" ? { rows } : {}) }));
   }
 });

@@ -1,5 +1,30 @@
 # Step D4 domain request sizing
 
+## F5 work-item row layout
+
+**Baseline** `main` at `c3e8488`, after PR #78. This offline experiment layers a shared column list and a short decoding instruction onto the previous work-item compaction, only for the F5 family in the two executable plans. The test reconstructs every original object, including the exact question, ID, parent, and dimension. It checks that all surrounding prompt text and byte counts remain identical, including scoped criteria, source units and citations, the response schema, and repair instructions. The obligation and exemption retain their approved `DECLARED` ceiling. Both eligible LEGACY adapters use their original output reserve.
+
+| Estimated input tokens for F5 | Pinned, compact → rows | With exemption and controls, compact → rows |
+|---|---:|---:|
+| Moonshot normal | 7,937 → 7,872 | 9,090 → 9,025 |
+| Moonshot repair | 7,987 → 7,923 | 9,140 → 9,076 |
+| OpenAI normal | 7,953 → 7,889 | 9,106 → 9,042 |
+| OpenAI repair | 8,003 → 7,939 | 9,156 → 9,092 |
+
+| Executable plan | Primary batches | Input p95 / max, compact → rows | Primary reserved tokens, compact → rows | All-eligible attempts with rows |
+|---|---:|---:|---:|---:|
+| Pinned Juniper | 18 | 8,003 / 8,003 → 7,939 / 7,939 | 481,500 → 481,435 | 72 calls / 1,928,142 reserved tokens |
+| Juniper with F5 exemption and controls | 20 | 7,807 / 9,156 → 7,807 / 9,092 | 537,513 → 537,448 | 80 calls / 2,152,462 reserved tokens |
+
+The OpenAI repair saves another 193 serialized bytes. Pinned Juniper meets the 8,000 offline p95 target. The augmented sample still has an F5 outlier, and the stage remains 12,448 tokens above the 525,000 primary reservation target. Both samples fit the 12,000 hard input ceiling and exceed the all-eligible domain caps of 48 calls and 700,000 reserved tokens.
+
+The remaining gap has two measurable bounds.
+
+- The augmented OpenAI repair weighs 27,083 serialized bytes. Its work items and scoped criteria account for 1,806 and 1,372 bytes. Even subtracting both sections in full leaves 23,905 bytes, equivalent to 8,033 estimated tokens with the current estimator. Those sections are required by the assessment.
+- Giving the augmented F5 primary request a theoretical input charge of zero, with its output reserve and all other batches intact, leaves 528,423 primary reserved tokens. F5-only input sizing cannot close the stage gap.
+
+Keep both renderer variants offline. The test verifies byte and work-item equivalence with zero transport. Output quality with the row layout needs separate validation. Carry the remaining sizing and stage gaps forward. The next plan step is to expose the selected work and evidence by domain so the remaining reservation can be traced to its specific batches and dispositions before evaluating wider changes.
+
 ## Remeasurement on executable bindings
 
 **Baseline** `main` at `104840f`, after PR #77. The same offline command below now measures the executable adaptive plan for both full-scope fixtures and repeats the earlier criterion-targeted trial alongside it. Each comparison freezes the batches, work items, selected evidence and eligible LEGACY routes. The renderer experiment changes only the work-item section. It does not replan the batches.

@@ -7,6 +7,7 @@ import {
   SYNTHESIS_SCHEMA, validateExecutionApproval, VERIFICATION_SCHEMA
 } from "./contracts.js";
 import { adaptiveDomainBatchRequest, buildOfflineDomainExecutionPlan, domainExecutionWorkHash } from "./domain-execution-plan.js";
+import { revalidatePartialBudgetApproval } from "./budget-review.js";
 import { COGNITIVE_PROVIDERS } from "./provider-adapters.js";
 import { describeRenderedAttempt, ModelBudget, renderProviderAttempt, StructuredModelClient } from "./provider-client.js";
 import { modelPolicy } from "./model-policy.js";
@@ -900,13 +901,13 @@ function fixedDomainCallCount(run, knowledge, sourceUnits) {
 
 // Check the applicable primary plan before transport. Contingencies, review request sizes, and
 // elapsed time may depend on responses; admission is not a runtime reservation or a guarantee.
-function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDomainBatching = false, domainConcurrency, maxDomainClaimsPerBatch }) {
+function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDomainBatching = false, domainConcurrency, maxDomainClaimsPerBatch }, partialPlan) {
   validateExecutionPacketManifest(run);
   const sourceUnits = allUnits(run.packets);
   if (adaptiveDomainBatching) invariant(maxDomainClaimsPerBatch !== undefined, "Adaptive domain batching requires a domain batch claim bound");
-  const adaptivePlan = adaptiveDomainBatching ? buildOfflineDomainExecutionPlan(run, {
+  const adaptivePlan = partialPlan ?? (adaptiveDomainBatching ? buildOfflineDomainExecutionPlan(run, {
     knowledge, policy, budget: budget.view(), domainConcurrency, maxDomainClaimsPerBatch
-  }) : null;
+  }) : null);
   const domainBatches = adaptivePlan ? adaptivePlan.feasibility.requiredPrimaryCalls : fixedDomainCallCount(run, knowledge, sourceUnits);
   const blockedPlanReasons = adaptivePlan ? unique(adaptivePlan.batches.filter(({ status }) => status === "BLOCKED").map(({ reason }) => reason)) : [];
   // The adaptive plan uses local bindings only; fixed-mode semantic routing can degrade to local routing.
@@ -948,7 +949,7 @@ function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDom
     }
   }
   const adaptiveDomain = adaptivePlan ? {
-    manifestHash: adaptivePlan.manifestHash, candidateClaimBound, blockedPlanReasons,
+    manifestHash: adaptivePlan.manifestHash ?? adaptivePlan.proposalHash, candidateClaimBound, blockedPlanReasons,
     noEvidenceWorkItems: adaptivePlan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE")
       .reduce((count, { workItemIds }) => count + workItemIds.length, 0),
     primaryReservedTokens: adaptivePlan.feasibility.primaryTokens, allEligibleAttempts: adaptivePlan.feasibility.allEligibleAttempts
@@ -960,8 +961,8 @@ function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDom
   return { feasibility, adaptivePlan };
 }
 
-export function checkCognitiveAdmission(run, options) {
-  return prepareCognitiveAdmission(run, options).feasibility;
+export function checkCognitiveAdmission(run, options, partialPlan) {
+  return prepareCognitiveAdmission(run, options, partialPlan).feasibility;
 }
 
 export function assertCognitiveFeasibility(feasibility) {
@@ -988,13 +989,24 @@ export async function executeCognitiveRun(run, options = {}) {
   if (maxDomainClaimsPerBatch !== undefined && (!Number.isSafeInteger(maxDomainClaimsPerBatch) || maxDomainClaimsPerBatch < 1 || maxDomainClaimsPerBatch === Number.MAX_SAFE_INTEGER)) {
     throw new Error("Invalid domain batch claim bound");
   }
-  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const budget = options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
-  const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal }); const knowledge = options.knowledge;
+  const now = new Date(); const policy = options.policy ?? modelPolicy(options.env); const knowledge = options.knowledge;
+  let partial;
+  if (run.approvedPartialBudget !== undefined || options.partialBudgetReviewOptions !== undefined) {
+    if (!options.adaptiveDomainBatching || !options.partialBudgetReviewOptions || run.approvedBudget || options.expectedWorkPlanHash !== undefined
+      || options.budget || options.budgets || options.client) {
+      throw Object.assign(new Error("Partial execution requires its own reviewed scope and budget."), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+    }
+    partial = revalidatePartialBudgetApproval(run, {
+      ...options.partialBudgetReviewOptions, knowledge, policy, maxDomainClaimsPerBatch, domainConcurrency: options.domainConcurrency
+    }, run.approvedPartialBudget);
+  }
+  const budget = partial?.budget ?? options.budget ?? options.client?.budget ?? new ModelBudget(options.budgets);
+  const client = options.client ?? new StructuredModelClient({ policy, budget, transport: options.transport, signal: options.signal });
   const verificationTelemetry = createVerificationTelemetry(client);
   let adaptivePlan = null;
   if (options.adaptiveDomainBatching) {
     invariant(client.budget === budget, "Adaptive domain batching requires the admitted execution budget");
-    const admission = prepareCognitiveAdmission(run, { ...options, knowledge, policy, budget });
+    const admission = prepareCognitiveAdmission(run, { ...options, knowledge, policy, budget }, partial?.proposal);
     if (options.expectedWorkPlanHash !== undefined && domainExecutionWorkHash(admission.adaptivePlan) !== options.expectedWorkPlanHash) {
       throw Object.assign(new Error("The assessment work differs from the reviewed plan."), { failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
     }
@@ -1072,7 +1084,7 @@ export async function executeCognitiveRun(run, options = {}) {
     for (const unit of routing.ambiguous) if (!routing.routes.has(unit.id)) routing.routes.set(unit.id, Object.keys(DOMAINS));
   }
   const routingDetail = { ambiguousCount: routing.ambiguous.length, stagePacketManifestHash: stagePacketManifest.manifestHash,
-    ...(adaptivePlan ? { adaptivePlanHash: adaptivePlan.manifestHash, reason: "DETERMINISTIC_WORK_ITEM_ROUTING" } : {}) };
+    ...(adaptivePlan ? { adaptivePlanHash: adaptivePlan.manifestHash ?? adaptivePlan.proposalHash, reason: "DETERMINISTIC_WORK_ITEM_ROUTING" } : {}) };
   stage(run, "PACKET_ROUTING", "COMPLETED", routingDetail);
   await finishOrchestrationStep(run, "PACKET_ROUTING", "COMPLETED", routingDetail, onCheckpoint);
 
@@ -1113,8 +1125,9 @@ export async function executeCognitiveRun(run, options = {}) {
     const workBatches = adaptivePlan ? adaptivePlan.batches.filter((batch) => batch.domain === domain)
       .map((plan) => ({ plan, items: plan.workItemIds.map((id) => workItemById.get(id)) }))
       : batches(workItems).map((items) => ({ items }));
+    const skippedScope = { NO_ROUTED_EVIDENCE: "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING", PROPOSED_DEFERRAL: "DEFERRED_BY_SCOPE" };
     const notAttempted = ({ plan, items }) => items.map(({ objectId }) => ({ objectId, status: "NOT_ATTEMPTED",
-      scope: plan?.status === "NO_ROUTED_EVIDENCE" ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NOT_ATTEMPTED_AFTER_BATCH_FAILURE" }));
+      scope: skippedScope[plan?.status] ?? "NOT_ATTEMPTED_AFTER_BATCH_FAILURE" }));
     const created = []; const assessmentResults = []; let lastProfile = fixedProfiles[0];
     for (const [index, workBatch] of workBatches.entries()) {
       checkActive();
@@ -1122,7 +1135,7 @@ export async function executeCognitiveRun(run, options = {}) {
       checkActive();
       const { plan, items: batch } = workBatch;
       const batchId = plan?.id ?? stableId("domain-result-batch", { domain, workItemIds: batch.map(({ objectId }) => objectId) });
-      if (plan?.status === "NO_ROUTED_EVIDENCE") {
+      if (skippedScope[plan?.status]) {
         const outcomes = notAttempted(workBatch);
         await checkpointBatch({ batchId, domain, status: "COMPLETED", assessmentResults: outcomes, provisionalClaims: [] });
         assessmentResults.push(...outcomes);

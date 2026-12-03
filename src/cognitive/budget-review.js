@@ -170,7 +170,7 @@ export function buildBudgetReview(run, options) {
   return { ...preview, previewHash: sha256(preview), workPlanHash: domainExecutionWorkHash(plan), domainWork: reviewedDomainWork(plan) };
 }
 
-export function buildOfflinePartialBudgetForecast(run, options, selection) {
+function buildPartialBudgetReview(run, options, selection) {
   const proposal = buildOfflinePartialDomainProposal(run, options, selection);
   const { scenarios, ...estimates } = forecastPlanBudget(run, proposal, options);
   const forecast = {
@@ -184,7 +184,61 @@ export function buildOfflinePartialBudgetForecast(run, options, selection) {
     ...estimates,
     scenarios: scenarios.map(({ offeredLimits, ...scenario }) => ({ ...scenario, candidateLimits: offeredLimits }))
   };
-  return { ...forecast, forecastHash: sha256(forecast) };
+  return { proposal, forecast: { ...forecast, forecastHash: sha256(forecast) } };
+}
+
+export function buildOfflinePartialBudgetForecast(run, options, selection) {
+  return buildPartialBudgetReview(run, options, selection).forecast;
+}
+
+const partialApprovalVersion = "partial-budget-approval-1.0.0";
+
+function partialApprovalMismatch(message) {
+  return Object.assign(new Error(message), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
+}
+
+function resolvePartialApproval(run, options, { snapshotHash, fullWorkPlanHash, forecastHash, scenarioId, deferredBatchIds }) {
+  if (!snapshotHash || snapshotHash !== run.approvedIntake?.snapshotHash) {
+    throw partialApprovalMismatch("Review the current confirmed Intake before approving a partial assessment.");
+  }
+  const { proposal, forecast } = buildPartialBudgetReview(run, options, { expectedWorkPlanHash: fullWorkPlanHash, deferredBatchIds });
+  if (forecastHash !== forecast.forecastHash) {
+    throw partialApprovalMismatch("The partial budget forecast changed. Review it again before continuing.");
+  }
+  const scenario = forecast.scenarios.find(({ id }) => id === scenarioId);
+  if (!scenario?.candidateLimits) {
+    throw Object.assign(new Error("This budget is unavailable for the proposed partial scope."), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  }
+  const binding = {
+    version: partialApprovalVersion, confirmed: true, runId: forecast.runId, snapshotHash: forecast.snapshotHash,
+    packetManifestHash: forecast.packetManifestHash, fullWorkPlanHash: forecast.fullWorkPlanHash,
+    proposalHash: forecast.proposalHash, forecastHash: forecast.forecastHash, deferredBatchIds: forecast.deferredBatchIds,
+    scenarioId: scenario.id, limits: scenario.candidateLimits, extraAttempts: scenario.extraAttempts
+  };
+  return { approval: { ...binding, approvalHash: sha256(binding) }, proposal,
+    budget: reviewedModelBudget(binding.limits, forecast.holds, binding.extraAttempts) };
+}
+
+export function preparePartialBudgetApproval(run, options, input) {
+  if (input?.confirmed !== true) {
+    throw Object.assign(new Error("Confirm the exact partial scope and budget before approving them."), { statusCode: 422, failureCode: "PARTIAL_SCOPE_APPROVAL_REQUIRED" });
+  }
+  return resolvePartialApproval(run, options, input);
+}
+
+export function createPartialBudgetApproval(run, options, input) {
+  return preparePartialBudgetApproval(run, options, input).approval;
+}
+
+export function revalidatePartialBudgetApproval(run, options, approval) {
+  if (approval?.version !== partialApprovalVersion || approval.confirmed !== true || approval.runId !== run.id) {
+    throw partialApprovalMismatch("The stored partial budget approval requires a new review.");
+  }
+  const current = resolvePartialApproval(run, options, approval);
+  if (sha256(current.approval) !== sha256(approval)) {
+    throw partialApprovalMismatch("The stored partial budget approval differs from the current reviewed plan.");
+  }
+  return { proposal: current.proposal, budget: current.budget };
 }
 
 export function approvedBudgetScenario(preview, hash, scenarioId) {
@@ -195,10 +249,13 @@ export function approvedBudgetScenario(preview, hash, scenarioId) {
 }
 
 export function modelBudgetForReview(preview, scenario) {
-  const { run, stages } = scenario.offeredLimits;
+  return reviewedModelBudget(scenario.offeredLimits, preview.holds, scenario.extraAttempts);
+}
+
+function reviewedModelBudget({ run, stages }, holds, extraAttempts) {
   const byStage = (metric) => Object.fromEntries(Object.entries(stages).map(([stage, cap]) => [stage, cap[metric]]));
   return new ModelBudget({ maxCalls: run.calls, maxTokens: run.tokens, maxMs: run.elapsedMs,
     maxCallsByStage: byStage("calls"), maxTokensByStage: byStage("tokens"), maxMsByStage: byStage("elapsedMs"),
-    protectedHeadroomByStage: preview.holds, protectedReviewClaims: preview.holds.VERIFICATION.calls,
-    maxAdditionalAttempts: scenario.extraAttempts, reviewedAttemptPolicy: true });
+    protectedHeadroomByStage: holds, protectedReviewClaims: holds.VERIFICATION.calls,
+    maxAdditionalAttempts: extraAttempts, reviewedAttemptPolicy: true });
 }

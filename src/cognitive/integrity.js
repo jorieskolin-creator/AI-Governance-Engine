@@ -421,22 +421,28 @@ export function buildAssessmentCoverageMatrix(knowledge, dossier, claims, domain
   const entries = coverageObjects(knowledge, dossier).map((item) => {
     const { lifecycleApplicable, humanInterpretationRequired, ...publicItem } = item;
     const outcome = outcomes.get(item.objectId);
+    const outcomeStatus = outcome?.status;
     const hasClaim = claimed[item.kind.toLowerCase()]?.has(item.objectId);
     let status = "UNKNOWN";
     if (!lifecycleApplicable) status = "NOT_APPLICABLE";
     else if (humanInterpretationRequired) status = "HUMAN_INTERPRETATION_REQUIRED";
-    else if (outcome?.status === "FAILED") status = "FAILED";
-    else if (outcome?.status !== "NOT_ATTEMPTED") {
-      if (outcome?.status === "ASSESSED" || outcome?.status === "NO_EVIDENCE_FOUND") status = "ASSESSED";
+    else if (outcomeStatus === "FAILED") status = "FAILED";
+    else if (outcomeStatus !== "NOT_ATTEMPTED") {
+      // A completed search accounts for coverage only when a claim is mapped to this object's kind.
+      if (hasClaim && (outcomeStatus === "ASSESSED" || outcomeStatus === "NO_EVIDENCE_FOUND" || outcomeStatus == null)) {
+        status = outcomeStatus == null && domainStatus.get(item.domain) === "FAILED" ? "FAILED" : "ASSESSED";
+      } else if (outcomeStatus === "NO_EVIDENCE_FOUND" || outcomeStatus === "ASSESSED") status = "UNKNOWN";
       else if (domainStatus.get(item.domain) === "FAILED") status = "FAILED";
       else if (hasClaim) status = "ASSESSED";
     }
-    const evidenceStatus = status === "ASSESSED" ? (hasClaim ? "CLAIM_PROPOSED" : "NO_EVIDENCE_FOUND")
+    const searchedEmpty = status === "UNKNOWN" && !hasClaim && (outcomeStatus === "NO_EVIDENCE_FOUND" || outcomeStatus === "ASSESSED");
+    const evidenceStatus = searchedEmpty ? "NO_EVIDENCE_FOUND"
+      : status === "ASSESSED" ? "CLAIM_PROPOSED"
       : outcome && (status === "FAILED" || status === "UNKNOWN") ? outcome.scope : null;
     return { ...publicItem, status, mandatory: lifecycleApplicable, evidenceStatus };
   });
   const mandatory = entries.filter((item) => item.mandatory && item.status !== "NOT_APPLICABLE");
-  const complete = mandatory.every((item) => ["ASSESSED", "HUMAN_INTERPRETATION_REQUIRED"].includes(item.status));
+  const complete = mandatory.every((item) => item.status === "HUMAN_INTERPRETATION_REQUIRED" || (item.status === "ASSESSED" && item.evidenceStatus === "CLAIM_PROPOSED"));
   return {
     version: "assessment-coverage-1.0.0",
     complete,

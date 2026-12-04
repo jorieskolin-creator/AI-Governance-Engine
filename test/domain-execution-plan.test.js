@@ -133,13 +133,26 @@ test("offline partial proposal binds exact batches while retaining the approved 
   }
   assert.throws(() => buildOfflinePartialDomainProposal(run, { ...options, domainConcurrency: 1 }, input), /work plan changed/);
 
-  // Hold all remaining item outcomes complete to isolate the effect of deferral on readiness.
-  const makeCoverage = (batches) => buildAssessmentCoverageMatrix(fixture.knowledge, run.dossier, [], Object.keys(DOMAINS).map((domain) => ({
-    domain, status: "COMPLETED", assessmentResults: batches.filter((batch) => batch.domain === domain).flatMap(({ status, reason, workItemIds }) =>
-      workItemIds.map((objectId) => status === "PROPOSED_DEFERRAL"
-        ? { objectId, status: "NOT_ATTEMPTED", scope: reason }
-        : { objectId, status: "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" }))
-  })));
+  // Hold every non-deferred item with a kind-matched claim so only deferral makes coverage incomplete.
+  const makeCoverage = (batches) => {
+    const domainResults = Object.keys(DOMAINS).map((domain) => ({
+      domain, status: "COMPLETED", assessmentResults: batches.filter((batch) => batch.domain === domain).flatMap(({ status, reason, workItemIds }) =>
+        workItemIds.map((objectId) => status === "PROPOSED_DEFERRAL"
+          ? { objectId, status: "NOT_ATTEMPTED", scope: reason }
+          : { objectId, status: "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" }))
+    }));
+    const deferredIds = new Set(batches.filter((batch) => batch.status === "PROPOSED_DEFERRAL").flatMap(({ workItemIds }) => workItemIds));
+    const kinds = new Map(buildAssessmentCoverageMatrix(fixture.knowledge, run.dossier, [], []).entries.map((entry) => [entry.objectId, entry.kind]));
+    const fields = { REQUIREMENT: "requirementIds", CONTROL: "controlIds", ANTIPATTERN: "antiPatternIds", ASSESSMENT: "assessmentObjectIds", FINDING: "findingDefinitionIds" };
+    const claims = [...new Set(batches.flatMap(({ workItemIds }) => workItemIds))].filter((objectId) => !deferredIds.has(objectId)).map((objectId) => {
+      const claim = { requirementIds: [], controlIds: [], antiPatternIds: [], assessmentObjectIds: [], findingDefinitionIds: [] };
+      const field = fields[kinds.get(objectId)];
+      if (!field) throw new Error(`No coverage kind for ${objectId}`);
+      claim[field] = [objectId];
+      return claim;
+    });
+    return buildAssessmentCoverageMatrix(fixture.knowledge, run.dossier, claims, domainResults);
+  };
   assert.equal(makeCoverage(full.batches).complete, true);
   const coverage = makeCoverage(proposal.batches);
   assert.equal(coverage.complete, false);

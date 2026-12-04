@@ -506,7 +506,10 @@ async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, 
     assert.equal(listed.length, new Set(listed).size);
     assert.ok(listed.every((id) => expected.includes(id)));
     const absent = expected.filter((id) => !listed.includes(id));
-    for (const id of listed) assert.equal(coverageById.get(id)?.evidenceStatus, "NO_EVIDENCE_FOUND", id);
+    for (const id of listed) {
+      assert.equal(coverageById.get(id)?.status, "UNKNOWN", id);
+      assert.equal(coverageById.get(id)?.evidenceStatus, "NO_EVIDENCE_FOUND", id);
+    }
     for (const id of absent) assert.equal(coverageById.get(id)?.evidenceStatus,
       plan ? "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING" : "NO_RELEVANT_EVIDENCE_PACKET", id);
     if (plan) assert.deepEqual(sorted(absent), sorted(plan.batches.filter((batch) => batch.domain === domain && batch.status === "NO_ROUTED_EVIDENCE").flatMap(({ workItemIds }) => workItemIds)));
@@ -524,7 +527,8 @@ async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, 
   const unknown = Object.entries(unknownCriteria).map(([id, reason]) => {
     const requested = requests.some(({ workItemIds }) => workItemIds.includes(id));
     const { status, evidenceStatus } = coverageById.get(id);
-    assert.ok(status === "UNKNOWN" || status === "ASSESSED" && evidenceStatus === "NO_EVIDENCE_FOUND");
+    assert.equal(status, "UNKNOWN");
+    assert.notEqual(evidenceStatus, "CLAIM_PROPOSED");
     return { id, reason, work: requested ? "REQUESTED_NO_CLAIM" : "NO_REQUEST", status, evidenceStatus };
   });
   const reserve = ({ routes: [{ normal }] }) => normal.estimatedInputTokens + normal.reservedOutputTokens;

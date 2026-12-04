@@ -886,9 +886,18 @@ function renderDomainSizingTrial(run, batch, workItems, options, includeF5Rows) 
     const baseline = render(request.prompt, profile);
     const candidate = render(candidatePrompt, profile);
     const rowLayout = rowPrompt ? render(rowPrompt, profile) : null;
-    const row = { provider: profile.provider };
+    const row = { provider: profile.provider, reasoningEffort: profile.effort };
+    assert.ok(["MOONSHOT", "OPENAI"].includes(profile.provider));
+    const moonshot = profile.provider === "MOONSHOT";
     for (const attempt of ["normal", "repair"]) {
       assert.deepEqual(describeRenderedAttempt(baseline[attempt]), batch.routes[index][attempt]);
+      for (const rendered of [baseline[attempt], candidate[attempt]]) {
+        const body = JSON.parse(rendered.body);
+        const outputLimit = moonshot ? body.max_completion_tokens : body.max_output_tokens;
+        const effort = moonshot ? body.reasoning_effort : body.reasoning?.effort;
+        assert.equal(outputLimit, rendered.size.reservedOutputTokens);
+        assert.equal(effort, profile.effort);
+      }
       assert.deepEqual(expandItems(readItems(candidate[attempt].prompt)), readItems(baseline[attempt].prompt));
       assert.equal(candidate[attempt].prompt.replace(workItemSection, ""), baseline[attempt].prompt.replace(workItemSection, ""));
       assert.equal(candidate[attempt].size.reservedOutputTokens, baseline[attempt].size.reservedOutputTokens);
@@ -920,6 +929,46 @@ function renderDomainSizingTrial(run, batch, workItems, options, includeF5Rows) 
     return row;
   });
   return { measurements, units };
+}
+
+function sizingAttempt(attempt, version) {
+  return version === "f5Rows" ? attempt.f5Rows ?? attempt.candidate : attempt[version];
+}
+
+function sumReservations(attempts) {
+  const estimatedInputTokens = attempts.reduce((sum, size) => sum + size.estimatedInputTokens, 0);
+  const reservedOutputTokens = attempts.reduce((sum, size) => sum + size.reservedOutputTokens, 0);
+  return { calls: attempts.length, estimatedInputTokens, reservedOutputTokens,
+    totalTokens: estimatedInputTokens + reservedOutputTokens };
+}
+
+function sizingReservations(rows, version, feasibility) {
+  const firstAttempts = (batches) => batches.map(({ measurements: [primary] }) => sizingAttempt(primary.normal, version));
+  const f5 = rows.find(({ workItemIds }) => workItemIds.includes("CTRL-F5"));
+  const otherBatches = rows.filter((row) => row !== f5);
+  const primary = sumReservations(firstAttempts(rows));
+  const primaryF5 = sumReservations(firstAttempts([f5]));
+  const primaryOther = sumReservations(firstAttempts(otherBatches));
+  const eligible = rows.flatMap(({ measurements }) => measurements);
+  const allEligible = sumReservations(eligible.flatMap(({ normal, repair }) =>
+    [sizingAttempt(normal, version), sizingAttempt(repair, version)]));
+  assert.equal(primary.totalTokens, feasibility.primaryTokens);
+  assert.equal(primaryF5.totalTokens + primaryOther.totalTokens, primary.totalTokens);
+  assert.equal(allEligible.calls, feasibility.allEligibleAttempts.calls);
+  assert.equal(allEligible.totalTokens, feasibility.allEligibleAttempts.tokens);
+  const byRoute = [...new Set(eligible.map(({ provider }) => provider))].map((provider) => {
+    const attempts = eligible.filter((route) => route.provider === provider);
+    const forF5 = f5.measurements.find((route) => route.provider === provider);
+    return {
+      provider, reasoningEffort: [...new Set(attempts.map(({ reasoningEffort }) => reasoningEffort))],
+      normal: sumReservations(attempts.map(({ normal }) => sizingAttempt(normal, version))),
+      repair: sumReservations(attempts.map(({ repair }) => sizingAttempt(repair, version))),
+      f5Normal: forF5 ? sizingAttempt(forF5.normal, version) : null,
+      f5Repair: forF5 ? sizingAttempt(forF5.repair, version) : null
+    };
+  });
+  return { primary, primaryF5, primaryOther, allEligible, byRoute,
+    primaryTargetShortfall: Math.max(0, primary.totalTokens - feasibility.limits.tokenTarget) };
 }
 
 test("Step D4: size lossless work-item rendering with unchanged F5 evidence and reservations", async (t) => {
@@ -966,9 +1015,9 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
       return { domain: batch.domain, workItemIds: batch.workItemIds, measurements };
     });
     const summarize = (version) => {
-      const size = (attempt) => version === "f5Rows" ? attempt.f5Rows ?? attempt.candidate : attempt[version];
       return evaluateDomainFeasibility(rows.map(({ domain, measurements }) => ({
-        domain, status: "PLANNED", routes: measurements.map(({ normal, repair }) => ({ normal: size(normal), repair: size(repair) }))
+        domain, status: "PLANNED", routes: measurements.map(({ normal, repair }) =>
+          ({ normal: sizingAttempt(normal, version), repair: sizingAttempt(repair, version) }))
       })), options.budget, { domainConcurrency });
     };
     const baseline = summarize("baseline");
@@ -989,8 +1038,13 @@ test("Step D4: size lossless work-item rendering with unchanged F5 evidence and 
         candidate: domainSizes.length ? Math.max(...domainSizes.map((row) => row.candidate)) : null }];
     }));
     const f5Rows = measureF5Rows ? summarize("f5Rows") : null;
+    const reservations = f5Rows ? {
+      executable: sizingReservations(rows, "baseline", baseline),
+      compact: sizingReservations(rows, "candidate", candidate),
+      f5Rows: sizingReservations(rows, "f5Rows", f5Rows)
+    } : null;
     sample.diagnostic(JSON.stringify({ scenario: sample.name, baseline, candidate, byDomain, overTarget,
-      ...(f5Rows ? { f5Rows } : {}),
+      ...(f5Rows ? { f5Rows, reservations } : {}),
       ...(process.env.SAE_STEP_D4_DETAILS === "1" ? { rows } : {}) }));
   }
 });

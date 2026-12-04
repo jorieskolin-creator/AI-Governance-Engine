@@ -132,30 +132,47 @@ export function serializeProviderRequest(profile, prompt, schemaName, schema, me
   };
 }
 
+const tokenCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+export function normalizeUsageCounts(usage) {
+  const inputTokens = tokenCount(usage?.inputTokens);
+  const outputTokens = tokenCount(usage?.outputTokens);
+  const totalTokens = tokenCount(usage?.totalTokens) ??
+    (inputTokens !== null && outputTokens !== null ? tokenCount(inputTokens + outputTokens) : null);
+  if (inputTokens === null && outputTokens === null && totalTokens === null) return null;
+  const reasoningTokens = tokenCount(usage?.reasoningTokens);
+  const counts = { inputTokens, outputTokens, totalTokens };
+  if (outputTokens !== null && reasoningTokens !== null && reasoningTokens <= outputTokens) {
+    // Reasoning is a subset of the generated total. Only expose a split supported by both counts.
+    counts.reasoningTokens = reasoningTokens;
+    counts.visibleOutputTokens = outputTokens - reasoningTokens;
+  }
+  return counts;
+}
+
 // Usage can accompany refusals, incomplete output or unsuccessful HTTP responses.
 export function readProviderUsage(provider, body) {
   const protocol = providerAdapter(provider).protocol;
   const raw = protocol === "GENERATE_CONTENT" ? body.usageMetadata : body.usage;
   if (!raw || typeof raw !== "object") return null;
-  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
-  let inputTokens; let outputTokens; let totalTokens;
+  let inputTokens; let outputTokens; let totalTokens; let reasoningTokens;
   if (protocol === "GENERATE_CONTENT") {
-    inputTokens = count(raw.promptTokenCount);
-    const candidates = count(raw.candidatesTokenCount); const thoughts = count(raw.thoughtsTokenCount);
+    inputTokens = tokenCount(raw.promptTokenCount);
+    const candidates = tokenCount(raw.candidatesTokenCount); const thoughts = tokenCount(raw.thoughtsTokenCount);
     outputTokens = candidates === null && thoughts === null ? null : (candidates ?? 0) + (thoughts ?? 0);
-    totalTokens = count(raw.totalTokenCount);
+    totalTokens = raw.totalTokenCount;
   } else if (protocol === "MESSAGES") {
-    const input = count(raw.input_tokens);
-    inputTokens = input === null ? null : input + (count(raw.cache_creation_input_tokens) ?? 0) + (count(raw.cache_read_input_tokens) ?? 0);
-    outputTokens = count(raw.output_tokens);
-    totalTokens = null;
+    const input = tokenCount(raw.input_tokens);
+    inputTokens = input === null ? null : input + (tokenCount(raw.cache_creation_input_tokens) ?? 0) + (tokenCount(raw.cache_read_input_tokens) ?? 0);
+    outputTokens = raw.output_tokens;
   } else {
-    inputTokens = count(protocol === "RESPONSES" ? raw.input_tokens : raw.prompt_tokens);
-    outputTokens = count(protocol === "RESPONSES" ? raw.output_tokens : raw.completion_tokens);
-    totalTokens = count(raw.total_tokens);
+    inputTokens = protocol === "RESPONSES" ? raw.input_tokens : raw.prompt_tokens;
+    outputTokens = protocol === "RESPONSES" ? raw.output_tokens : raw.completion_tokens;
+    totalTokens = raw.total_tokens;
+    if (provider === "OPENAI") reasoningTokens = raw.output_tokens_details?.reasoning_tokens;
+    if (provider === "MOONSHOT") reasoningTokens = raw.completion_tokens_details?.reasoning_tokens;
   }
-  if (totalTokens === null && inputTokens !== null && outputTokens !== null) totalTokens = count(inputTokens + outputTokens);
-  return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
+  return normalizeUsageCounts({ inputTokens, outputTokens, totalTokens, reasoningTokens });
 }
 
 export function readProviderResponseModel(provider, body) {

@@ -140,6 +140,8 @@ function forecastPlanBudget(run, plan, { policy, knowledge, limits, maxDomainCla
     const last = rows.at(-1);
     return [stage, { ...addMany(rows), elapsedMs: last ? last.finishMs - rows[0].startMs : 0 }];
   }));
+  const inputTargetExceeded = plan.feasibility?.issues?.includes("DOMAIN_INPUT_TARGET_EXCEEDED") === true;
+  const planBlocked = batchesBlocked.length > 0 || inputTargetExceeded;
   const scenarios = [["NONE", 0], ["HALF", Math.floor(maxExtraAttempts / 2)], ["MAXIMUM", maxExtraAttempts]].map(([id, extraAttempts]) => {
     const run = withExtra(baseRun, extras, extraAttempts);
     const required = { run, stages: Object.fromEntries(stages.map((stage) => {
@@ -151,8 +153,8 @@ function forecastPlanBudget(run, plan, { policy, knowledge, limits, maxDomainCla
     const defaultShortfalls = shortfalls(required, limits.defaults);
     const maximumShortfalls = shortfalls(required, limits.maxima);
     return { id, extraAttempts, required, defaultShortfalls, maximumShortfalls,
-      status: batchesBlocked.length || maximumShortfalls.length ? "BLOCKED" : defaultShortfalls.length ? "HIGHER_BUDGET_REQUIRED" : "FITS_DEFAULT",
-      offeredLimits: batchesBlocked.length || maximumShortfalls.length ? null : raisedLimits(limits.defaults, required) };
+      status: planBlocked || maximumShortfalls.length ? "BLOCKED" : defaultShortfalls.length ? "HIGHER_BUDGET_REQUIRED" : "FITS_DEFAULT",
+      offeredLimits: planBlocked || maximumShortfalls.length ? null : raisedLimits(limits.defaults, required) };
   });
   return {
     runId: run.id, snapshotHash: run.approvedIntake.snapshotHash,
@@ -160,7 +162,11 @@ function forecastPlanBudget(run, plan, { policy, knowledge, limits, maxDomainCla
     routeHash: sha256(policy.profiles), knowledgeHash: knowledge.manifestHash,
     limits, scenarios, holds, batchesBlocked, claimBound, plannedBatchCount: planned.length,
     unboundItemCount: plan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE").reduce((n, batch) => n + batch.workItemIds.length, 0),
-    estimatedResponseDependentWork: true
+    estimatedResponseDependentWork: true,
+    ...(inputTargetExceeded ? {
+      planBlocks: ["DOMAIN_INPUT_TARGET_EXCEEDED"],
+      domainInput: { p95InputTokens: plan.feasibility.p95InputTokens, inputTarget: plan.feasibility.limits.inputTarget }
+    } : {})
   };
 }
 
@@ -205,9 +211,7 @@ function resolvePartialApproval(run, options, { snapshotHash, fullWorkPlanHash, 
     throw partialApprovalMismatch("The partial budget forecast changed. Review it again before continuing.");
   }
   const scenario = forecast.scenarios.find(({ id }) => id === scenarioId);
-  if (!scenario?.candidateLimits) {
-    throw Object.assign(new Error("This budget is unavailable for the proposed partial scope."), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
-  }
+  if (!scenario?.candidateLimits) throw unavailableBudget(forecast, "This budget is unavailable for the proposed partial scope.");
   const binding = {
     version: PARTIAL_BUDGET_APPROVAL_VERSION, confirmed: true, runId: forecast.runId, snapshotHash: forecast.snapshotHash,
     packetManifestHash: forecast.packetManifestHash, fullWorkPlanHash: forecast.fullWorkPlanHash,
@@ -243,8 +247,18 @@ export function revalidatePartialBudgetApproval(run, options, approval) {
 export function approvedBudgetScenario(preview, hash, scenarioId) {
   if (preview.previewHash !== hash) throw Object.assign(new Error("The budget preview changed. Review the current limits before continuing."), { statusCode: 409, failureCode: "EXECUTION_PLAN_ATTEMPT_MISMATCH" });
   const scenario = preview.scenarios.find(({ id }) => id === scenarioId);
-  if (!scenario?.offeredLimits) throw Object.assign(new Error("This budget is unavailable for the reviewed scope. Edit Intake or review another allowance."), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
+  if (!scenario?.offeredLimits) throw unavailableBudget(preview, "This budget is unavailable for the reviewed scope. Edit Intake or review another allowance.");
   return scenario;
+}
+
+function unavailableBudget(preview, fallback) {
+  const blocked = preview?.planBlocks?.includes("DOMAIN_INPUT_TARGET_EXCEEDED") === true;
+  const measured = preview?.domainInput?.p95InputTokens;
+  const target = preview?.domainInput?.inputTarget;
+  const message = blocked && Number.isSafeInteger(measured) && Number.isSafeInteger(target)
+    ? `This budget is unavailable because the domain request p95 is ${measured} estimated input tokens, above the ${target} target. Raising call, token, or time caps does not clear this block.`
+    : fallback;
+  return Object.assign(new Error(message), { statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE" });
 }
 
 export function modelBudgetForReview(preview, scenario) {

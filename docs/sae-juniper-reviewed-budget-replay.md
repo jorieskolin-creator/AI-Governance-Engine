@@ -15,10 +15,10 @@ The 94 whole-run and 36 domain calls fit the default caps of 180 and 48 calls, r
 
 The 18 primary domain batches reserve 490,505 tokens and meet the primary targets of 36 calls and 525,000 reserved tokens. The p95 and maximum input estimates are both 8,400 tokens, which exceeds the 8,000 p95 target and remains inside the 12,000 hard input ceiling.
 
-With explicit test ceilings, the one-dispute transcript completed 26 injected calls totaling 637,902 reserved tokens and 26 seconds on the simulated clock. The full forecast allows for a dispute from each primary batch. The replay verifies evidence routing, independent review and publication for this transcript. Live latency and broader response workloads remain unverified.
+Raising the test ceilings for calls, reserved tokens, and elapsed time does not make this plan approvable. Queue admission and every budget scenario stay blocked because the domain request p95 is 8,400 estimated input tokens, above the 8,000 target. Approval returns `COGNITIVE_PLAN_INFEASIBLE` before transport. The 12,000 hard input ceiling and the 48-call domain guardrail are unchanged. The reduced-scope replay below is the fixture at or under 8,000. Its p95 is 7,178, so this rule does not block it.
 
 ```bash
-node --test --test-name-pattern='Juniper reviewed budget.*full scope' test/sae-step-a-planning.test.js
+node --test --test-name-pattern='Juniper full scope cannot be queued' test/sae-step-a-planning.test.js
 ```
 
 ## Reduced-scope stage timing
@@ -87,6 +87,6 @@ Full scope exceeds default caps for all three scenarios. The zero-extra scenario
 
 In the original forecast, reduced scope fit defaults with zero extra attempts. Its half scenario exceeded the elapsed-time caps for the run, verification and adjudication, and the call and token caps for fact checking. Maximum added shortfalls in domain elapsed time and adjudication tokens.
 
-The full replay preserves the labeled A1 declarations, B2 implementation and counterevidence, D2 executed-test evidence, and exact F5 obligation at the declared ceiling. B2 storage evidence is absent from B4 routing. The executable domain request p95 and maximum were 8,400 estimated input tokens for full scope and 7,178 for reduced scope. Full scope still exceeds the 8,000 p95 target.
+The reduced replay preserves the labeled evidence that remains in that scope. The executable domain request p95 and maximum were 8,400 estimated input tokens for full scope and 7,178 for reduced scope. Full scope cannot be queued or approved while its p95 exceeds the 8,000 target. Reduced scope is not blocked by this rule.
 
 These are paired measurements for one synthetic response path. Near-deadline capacity for independent review, broader response shapes and live timing remain open validation work.

@@ -28,7 +28,7 @@ import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 const policy = modelPolicy({ OPENAI_API_KEY: "test", XAI_API_KEY: "test", MOONSHOT_API_KEY: "test" });
 const allProviders = ["OPENAI", "XAI", "MOONSHOT"];
 
-async function landingFixture(extraSources = []) {
+async function landingFixture(extraSources = [], { omitPaths = [] } = {}) {
   const code = (path, content) => ({ path, content, mimeType: "application/javascript" });
   const sources = [
     { path: "README.md", mimeType: "text/markdown", content: "# Landing Service\n\nAccountable owner: Runtime team\n\nReview the local inventory for operational follow-up." },
@@ -38,7 +38,7 @@ async function landingFixture(extraSources = []) {
     code("src/unbounded-store.js", "export function save(pool, input) { return pool.query('INSERT INTO audit_transcripts VALUES ($1)', [input]); }"),
     { path: "examples/demo-inventory.json", mimeType: "application/json", content: '{"environment":"DefiniteDemoOnlyProduction"}' },
     ...extraSources
-  ];
+  ].filter(({ path }) => !omitPaths.includes(path));
   const now = new Date("2026-08-05T08:00:00Z");
   const dossier = structuredClone(SAMPLE_REQUEST.dossier);
   const run = await createPreflight({ sources, repositoryScope: {
@@ -346,6 +346,27 @@ test("adaptive admission rejects blocked batches or insufficient review capacity
   await reject({ protectedHeadroomByStage }, ({ adaptiveDomain }) => adaptiveDomain.blockedPlanReasons.includes("DOMAIN_INDEPENDENT_ROUTE_UNAVAILABLE"));
   assert.equal(calls, 0);
   assert.equal(run.transmissionManifest?.length ?? 0, 0);
+});
+
+test("domain input target blocks at 8001 and does not block at 8000, independent of raised caps", () => {
+  const sized = (tokens) => {
+    const attempt = { estimatedInputTokens: tokens, reservedOutputTokens: 1 };
+    return { status: "PLANNED", domain: "A", routes: [{ normal: attempt, repair: attempt }] };
+  };
+  const raised = new ModelBudget({ maxCalls: 500, maxTokens: 20_000_000, maxMs: 3_600_000,
+    maxCallsByStage: { DOMAIN_ASSESSMENT: 500 }, maxTokensByStage: { DOMAIN_ASSESSMENT: 10_000_000 },
+    maxMsByStage: { DOMAIN_ASSESSMENT: 3_600_000 } }).view();
+  const atTarget = evaluateDomainFeasibility([sized(8_000)], raised);
+  assert.equal(atTarget.p95InputTokens, 8_000);
+  assert.equal(atTarget.limits.inputTarget, 8_000);
+  assert.equal(atTarget.limits.inputHardLimit, 12_000);
+  assert.equal(atTarget.limits.hardCalls, 500);
+  assert.ok(!atTarget.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED"));
+  const overTarget = evaluateDomainFeasibility([sized(8_001)], raised);
+  assert.equal(overTarget.p95InputTokens, 8_001);
+  assert.ok(overTarget.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED"));
+  assert.ok(overTarget.maxInputTokens <= 12_000);
+  assert.equal(new ModelBudget().view().maxCallsByStage.DOMAIN_ASSESSMENT, 48);
 });
 
 test("historical 62-call shape is infeasible before transport; tighter limits also fail closed", async () => {
@@ -755,9 +776,10 @@ function disputeFindingsAt({ cognitive, knowledge, sourceUnits }, order, cutoffM
 async function replayInterleavedDisputes(t, { timeoutSecondClaim = false } = {}) {
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline replay cannot fetch"); });
   const obligation = "A monitoring review is required for the assessed solution.";
+  // The full Landing set puts this declaration over the input target. These tests prove dispute timing, not request size.
   const { run, knowledge: snapshot, policy } = await landingFixture([
-    { path: "governance/governance-review.md", mimeType: "text/markdown", content: `# Landing Service\n\nSolution name: ${SAMPLE_REQUEST.dossier.name}\n\n${obligation}` }
-  ]);
+    { path: "governance/governance-review.md", mimeType: "text/markdown", content: obligation }
+  ], { omitPaths: ["src/session-store.js", "src/unbounded-store.js"] });
   // Limit the fixture to two real criterion families so both planned claims are exercised.
   const inFixture = ({ id }) => /-(?:B2|F5)$/.test(id);
   const selected = { controls: snapshot.controls.filter(inFixture), requirements: snapshot.requirements.filter(inFixture),
@@ -768,6 +790,8 @@ async function replayInterleavedDisputes(t, { timeoutSecondClaim = false } = {})
   const options = { knowledge, policy, maxDomainClaimsPerBatch: 1, domainConcurrency: 1, adaptiveDomainBatching: true };
   const defaults = new ModelBudget().view();
   const preview = buildBudgetReview(run, { ...options, budget: defaults, limits: budgetReviewLimits(defaults), maxExtraAttempts: 0 });
+  const sized = buildOfflineDomainExecutionPlan(run, { ...options, budget: defaults });
+  assert.ok(sized.feasibility.p95InputTokens <= sized.feasibility.limits.inputTarget);
   assert.equal(preview.claimBound, 2);
   const { previewHash, workPlanHash, domainWork, ...priorPreview } = structuredClone(preview);
   for (const { required } of priorPreview.scenarios) {

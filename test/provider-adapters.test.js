@@ -645,6 +645,65 @@ test("provider response shapes normalize to the same usage contract", () => {
   assert.throws(() => normalizeProviderResponse("MOONSHOT", { ...chatBody, choices: [{ finish_reason: "length", message: { content: "{" } }] }), /incomplete structured output/i);
 });
 
+test("OpenAI and Moonshot trace reasoning counts without charging them twice", async (t) => {
+  const policy = candidatePolicy(credentials);
+  const cases = [
+    { name: "complete with breakdown", input: 100, generated: 31, total: 131, reasoning: 24,
+      expected: { inputTokens: 100, outputTokens: 31, totalTokens: 131, reasoningTokens: 24, visibleOutputTokens: 7 } },
+    { name: "incomplete with reasoning only", input: 59, generated: 36, reasoning: 36, incomplete: true,
+      expected: { inputTokens: 59, outputTokens: 36, totalTokens: 95, reasoningTokens: 36, visibleOutputTokens: 0 } },
+    { name: "explicit zero reasoning", input: 24, generated: 9, total: 33, reasoning: 0,
+      expected: { inputTokens: 24, outputTokens: 9, totalTokens: 33, reasoningTokens: 0, visibleOutputTokens: 9 } },
+    { name: "aggregate only", input: 15, generated: 8, total: 23,
+      expected: { inputTokens: 15, outputTokens: 8, totalTokens: 23 } },
+    { name: "inconsistent reasoning detail", input: 15, generated: 8, total: 23, reasoning: 9,
+      expected: { inputTokens: 15, outputTokens: 8, totalTokens: 23 } },
+    { name: "incomplete with missing generation", input: 59, reasoning: 36, incomplete: true,
+      expected: { inputTokens: 59, outputTokens: null, totalTokens: null } },
+    { name: "missing usage", noUsage: true, expected: null }
+  ];
+  let response;
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(response));
+  for (const profile of policy.candidates("DOMAIN_ASSESSMENT")) {
+    const client = new StructuredModelClient({ policy });
+    const request = { profile, prompt: "Offline usage fixture", schemaName: "result", schema, packetHash: "hash", promptVersion: "1" };
+    for (const fixture of cases) {
+      const { name, input, generated, total, reasoning, incomplete, noUsage, expected } = fixture;
+      const context = `${profile.provider}: ${name}`;
+      const details = reasoning === undefined ? undefined : { reasoning_tokens: reasoning };
+      const content = incomplete ? "opaque-incomplete-output" : '{"ok":true}';
+      response = profile.provider === "OPENAI" ? {
+        model: profile.model, status: incomplete ? "incomplete" : "completed", output_text: content,
+        incomplete_details: incomplete ? { reason: "max_output_tokens" } : undefined,
+        usage: noUsage ? undefined : { input_tokens: input, output_tokens: generated, total_tokens: total, output_tokens_details: details }
+      } : {
+        model: profile.model, choices: [{ finish_reason: incomplete ? "length" : "stop",
+          message: { content, reasoning_content: "opaque-reasoning-text" } }],
+        usage: noUsage ? undefined : { prompt_tokens: input, completion_tokens: generated, total_tokens: total, completion_tokens_details: details }
+      };
+      const before = client.budget.view();
+      if (incomplete) await assert.rejects(client.generate(request), /incomplete structured output/);
+      else assert.deepEqual((await client.generate(request)).value, { ok: true }, context);
+      const trace = client.traces.at(-1);
+      assert.deepEqual(trace.usage, expected, context);
+      assert.equal(trace.failureCode, incomplete ? "PROVIDER_OUTPUT_INCOMPLETE" : null, context);
+      assert.doesNotMatch(JSON.stringify(trace), /opaque-reasoning-text|opaque-incomplete-output/);
+      const after = client.budget.view();
+      const reported = expected?.totalTokens ?? null;
+      const { estimatedInputTokens, reservedOutputTokens } = trace.requestSize;
+      const charged = reported ?? estimatedInputTokens + reservedOutputTokens;
+      assert.equal(after.calls - before.calls, 1, context);
+      assert.equal(after.tokens - before.tokens, charged, context);
+      assert.equal(after.tokensByStage.DOMAIN_ASSESSMENT - (before.tokensByStage.DOMAIN_ASSESSMENT ?? 0), charged, context);
+      assert.equal(after.reportedTokens - before.reportedTokens, reported ?? 0, context);
+      assert.equal(after.estimatedTokensCharged - before.estimatedTokensCharged, reported === null ? charged : 0, context);
+      assert.equal(after.unknownUsageAttempts - before.unknownUsageAttempts, Number(reported === null), context);
+      assert.equal(after.inFlightTokens, 0, context);
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 2 * cases.length);
+});
+
 test("strict schema and provider HTTP failures fail closed without exposing response bodies", async () => {
   const profile = candidatePolicy(credentials).choose("VERIFICATION");
   assert.throws(() => serializeProviderRequest(profile, "safe packet", "invalid", {

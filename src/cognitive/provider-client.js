@@ -2,7 +2,7 @@ import { sha256, stableStringify } from "../core/hash.js";
 import { redactText, screenSensitiveValue } from "../core/privacy.js";
 import { CLAIM_REVIEW_STEPS, remainingClaimReviewTime } from "./claim-review-timing.js";
 import { classifyCognitiveFailure } from "./failure-policy.js";
-import { assertStrictSchema, normalizeProviderResponse, providerHeaders, readProviderResponseModel, readProviderUsage, serializeProviderRequest } from "./provider-adapters.js";
+import { assertStrictSchema, normalizeProviderResponse, normalizeUsageCounts, providerHeaders, readProviderResponseModel, readProviderUsage, serializeProviderRequest } from "./provider-adapters.js";
 
 function parseJson(value, label) {
   try { return JSON.parse(value); }
@@ -71,13 +71,6 @@ async function providerRequest(profile, credential, request, signal) {
     const responseModel = readProviderResponseModel(profile.provider, body);
     throw Object.assign(error, { usage, responseModel: responseModelMatches(profile.model, responseModel) ? responseModel : null });
   }
-}
-
-function normalizedUsage(usage) {
-  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const inputTokens = count(usage?.inputTokens); const outputTokens = count(usage?.outputTokens);
-  const totalTokens = count(usage?.totalTokens) ?? (inputTokens !== null && outputTokens !== null ? count(inputTokens + outputTokens) : null);
-  return inputTokens === null && outputTokens === null && totalTokens === null ? null : { inputTokens, outputTokens, totalTokens };
 }
 
 const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
@@ -241,7 +234,7 @@ export class ModelBudget {
       settled = true;
       this.inFlightTokens -= reserved;
       this.inFlightTokensByStage.set(stage, this.inFlightTokensByStage.get(stage) - reserved);
-      const measured = normalizedUsage(usage);
+      const measured = normalizeUsageCounts(usage);
       const reported = measured?.totalTokens ?? null;
       const charged = reported ?? Math.max(reserved, measured?.inputTokens ?? 0, measured?.outputTokens ?? 0);
       // Return unspent protected tokens, or debit excess reported use. An additional attempt never debits a protected pool.
@@ -383,7 +376,7 @@ export class StructuredModelClient {
       responseModel: responseModelMatches(profile.model, response?.responseModel) ? response.responseModel : null,
       parameters: { effort: profile.effort, maxOutputTokens: profile.maxOutputTokens, timeoutMs: deadline.timeoutMs, timeoutSource: deadline.source },
       promptVersion, schemaName, schemaVersion: "3.1.0", packetHash, requestHash, requestSize,
-      usage: normalizedUsage(response?.usage), latencyMs: Math.floor(this.budget.now() - started.tick),
+      usage: normalizeUsageCounts(response?.usage), latencyMs: Math.floor(this.budget.now() - started.tick),
       retry, routeAttempt, routePriority: profile.routePriority, refusal: Boolean(error?.refusal), status: error ? "FAILED" : "COMPLETED", error: failure?.code ?? null,
       failureCode: failure?.code ?? null,
       retryDisposition: failure?.code === "STRUCTURED_OUTPUT_INVALID" && retry > 0 ? "REVIEW_REQUIRED" : failure?.retryDisposition ?? null,

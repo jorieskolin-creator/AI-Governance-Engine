@@ -1,5 +1,19 @@
 # Step D4 domain request sizing
 
+## Provider usage attribution
+
+The offline adapter test feeds seven response cases per provider through the structured client, including completed responses, generation-limit stops, inconsistent reasoning counts, missing generation totals and missing usage. OpenAI provides reasoning under `output_tokens_details`. Moonshot uses `completion_tokens_details`. [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Kimi Chat Completions API](https://platform.kimi.ai/docs/api/chat)
+
+| Counter | What an authorized canary can compare |
+|---|---|
+| `usage.outputTokens` | Total generated tokens reported by the provider, including reasoning. Compare with `parameters.maxOutputTokens` for the same attempt. |
+| `usage.reasoningTokens` | Reported reasoning count when the generation and reasoning counts are both valid and consistent. |
+| `usage.visibleOutputTokens` | Generated tokens minus reasoning tokens. An explicit zero is a measured value. The field is absent when the split is unavailable. |
+| `usage.totalTokens` | Provider total or the existing input-plus-generation sum when both counts are available. This is the single amount charged to the stage and run. |
+| `failureCode`, `retry` and `routeAttempt` | Separate completed attempts from generation-limit stops, repairs and fallbacks. Count each transmitted attempt once. |
+
+A branch with incomplete structured output retains its numeric usage when the provider supplies it. With no determinable total, the existing conservative estimate settles the charge and increments `unknownUsageAttempts`. The two optional counters add no separate budget charge, and traces contain no reasoning text. Compare each route with its own generation allowance and report how many attempts have usable breakdowns. Live usage and output quality at lower limits remain unmeasured.
+
 ## Augmented Juniper reservation breakdown
 
 **Baseline** `main` at `960860c`, after PR #111. The measurement uses the same 20 planned batches, one-claim bound, approved Intake, paired F5 evidence and LEGACY routes as the sizing trial below. A primary reservation counts the first route's normal attempt per batch. The all-eligible envelope counts every normal and schema-repair attempt on both routes. The offline test reconciles the component totals to the planner and preserves the existing request-hash, work-item, evidence and citation checks.

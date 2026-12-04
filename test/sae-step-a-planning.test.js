@@ -193,7 +193,60 @@ function juniperReviewResponse(schemaName, prompt, evidenceQuotes, {
     })) };
 }
 
-for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays independent review and publication at ${scope} scope`, async (t) => {
+async function assertFullJuniperInputTargetBlock({ run, options, preview, defaults, noFetch }) {
+  const plan = buildOfflineDomainExecutionPlan(run, { ...options, budget: defaults });
+  assert.equal(plan.feasibility.p95InputTokens, 8_400);
+  assert.equal(plan.feasibility.maxInputTokens, 8_400);
+  assert.ok(plan.feasibility.maxInputTokens <= 12_000);
+  assert.equal(plan.feasibility.limits.inputTarget, 8_000);
+  assert.equal(plan.feasibility.limits.inputHardLimit, 12_000);
+  assert.equal(plan.feasibility.limits.hardCalls, 48);
+  assert.ok(plan.feasibility.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED"));
+  assert.deepEqual(preview.planBlocks, ["DOMAIN_INPUT_TARGET_EXCEEDED"]);
+  assert.deepEqual(preview.domainInput, { p95InputTokens: 8_400, inputTarget: 8_000 });
+  assert.ok(preview.scenarios.every(({ status, offeredLimits }) => status === "BLOCKED" && offeredLimits === null));
+  for (const { id } of preview.scenarios) {
+    assert.throws(() => approvedBudgetScenario(preview, preview.previewHash, id), (error) => {
+      assert.equal(error.statusCode, 409);
+      assert.equal(error.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
+      assert.match(error.message, /8400 estimated input tokens, above the 8000 target/);
+      assert.match(error.message, /Raising call, token, or time caps does not clear this block/);
+      return true;
+    });
+  }
+  const stages = ["SOLUTION_UNDERSTANDING", "DOMAIN_ASSESSMENT", "VERIFICATION", "ADJUDICATION", "SYNTHESIS", "FACT_CHECK"];
+  const raisedBudget = {
+    maxCalls: 500, maxTokens: 20_000_000, maxMs: 3_600_000,
+    maxCallsByStage: Object.fromEntries(stages.map((stage) => [stage, 500])),
+    maxTokensByStage: Object.fromEntries(stages.map((stage) => [stage, 10_000_000])),
+    maxMsByStage: Object.fromEntries(stages.map((stage) => [stage, 3_600_000])),
+    protectedHeadroomByStage: { VERIFICATION: { calls: 40, tokens: 1_000_000 }, ADJUDICATION: { calls: 40, tokens: 1_000_000 } }
+  };
+  const admission = checkCognitiveAdmission(run, { ...options, budget: new ModelBudget(raisedBudget) });
+  assert.equal(admission.status, "DOES_NOT_FIT");
+  assert.deepEqual(admission.violations, []);
+  assert.deepEqual(admission.adaptiveDomain.blockedPlanReasons, ["DOMAIN_INPUT_TARGET_EXCEEDED"]);
+  assert.equal(admission.adaptiveDomain.p95InputTokens, 8_400);
+  assert.equal(admission.adaptiveDomain.inputTarget, 8_000);
+  let transportCalls = 0;
+  await assert.rejects(executeCognitiveRun(run, {
+    ...options, budgets: raisedBudget, transport: () => { transportCalls += 1; throw new Error("Admission must precede transport"); }
+  }), (error) => {
+    assert.equal(error.statusCode, 409);
+    assert.equal(error.failureCode, "COGNITIVE_PLAN_INFEASIBLE");
+    assert.equal(error.feasibility.adaptiveDomain.p95InputTokens, 8_400);
+    assert.match(error.message, /above the 8000 target/);
+    assert.match(error.message, /Raising call, token, or time caps does not clear this block/);
+    assert.doesNotMatch(error.message, /separately approved allowance/);
+    return true;
+  });
+  assert.equal(transportCalls, 0);
+  assert.equal(noFetch.mock.callCount(), 0);
+}
+
+for (const scope of ["full", "reduced"]) test(scope === "reduced"
+  ? "Juniper reviewed budget replays independent review and publication at reduced scope"
+  : "Juniper full scope cannot be queued when the domain input target is exceeded", async (t) => {
   const reduced = scope === "reduced";
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline replay cannot fetch"); });
   const acquired = await acquire(false, reduced);
@@ -230,6 +283,10 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
       VERIFICATION: { tokens: 540_000, elapsedMs: 1_650_000 }, ADJUDICATION: { tokens: 335_000, elapsedMs: 1_220_000 } }
   };
   const preview = buildBudgetReview(run, { ...previewOptions, limits: budgetReviewLimits(defaults, reduced ? reducedScopeCeilings : fullScopeCeilings) });
+  if (!reduced) {
+    await assertFullJuniperInputTargetBlock({ run, options, preview, defaults, noFetch });
+    return;
+  }
   const scenario = approvedBudgetScenario(preview, preview.previewHash, "NONE");
   assert.equal(scenario.status, "HIGHER_BUDGET_REQUIRED");
   if (reduced) assert.deepEqual(scenario.offeredLimits.run, defaultPreview.limits.defaults.run);
@@ -238,6 +295,10 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
   run.approvedBudget = { previewHash: preview.previewHash, workPlanHash: preview.workPlanHash, scenarioId: scenario.id,
     extraAttempts: scenario.extraAttempts, limits: scenario.offeredLimits };
   const plan = buildOfflineDomainExecutionPlan(run, { ...options, budget: budget.view() });
+  assert.equal(plan.feasibility.p95InputTokens, 7_178);
+  assert.ok(plan.feasibility.p95InputTokens <= plan.feasibility.limits.inputTarget);
+  assert.ok(!plan.feasibility.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED"));
+  assert.equal(preview.planBlocks, undefined);
   assert.equal(domainExecutionWorkHash(plan), preview.workPlanHash);
   const planned = plan.batches.filter(({ status }) => status === "PLANNED");
   const b2 = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-B2"));
@@ -476,8 +537,34 @@ async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, 
   const admission = checkCognitiveAdmission(run, options);
   const plan = adaptiveDomainBatching ? buildOfflineDomainExecutionPlan(run, { ...options, budget: budget.view() }) : null;
   const whole = plan ? buildOfflineWholeRunExecutionPlan(run, { ...options, budget: budget.view(), workload: { maxDomainClaimsPerBatch, ambiguousRouting: false } }) : null;
+  const inputTargetBlocked = admission.status === "DOES_NOT_FIT"
+    && admission.adaptiveDomain?.blockedPlanReasons?.includes("DOMAIN_INPUT_TARGET_EXCEEDED") === true;
+  if (inputTargetBlocked) {
+    assert.equal(scope, "full");
+    assert.equal(mode, "adaptive");
+    assert.equal(plan.feasibility.p95InputTokens, 8_400);
+    assert.equal(plan.feasibility.limits.hardCalls, 48);
+    assert.equal(plan.feasibility.limits.inputHardLimit, 12_000);
+    assert.deepEqual(admission.violations, []);
+    let transportCalls = 0;
+    await assert.rejects(executeCognitiveRun(structuredClone(run), {
+      ...options, transport: () => { transportCalls += 1; throw new Error("Admission must precede transport"); }
+    }), (error) => error.statusCode === 409 && error.failureCode === "COGNITIVE_PLAN_INFEASIBLE" && error.feasibility.adaptiveDomain.p95InputTokens === 8_400);
+    assert.equal(transportCalls, 0);
+    const requests = plan.batches.filter(({ status }) => status === "PLANNED");
+    const byLabel = (ids) => sorted(ids.map((id) => unitLabels.get(id)));
+    const eligible = sorted(claimLabels);
+    const compare = (pairs) => pairs.map(([label, id]) => ({ label, id,
+      status: requests.some(({ workItemIds, sourceUnitIds }) => workItemIds.includes(id) && byLabel(sourceUnitIds).includes(label)) ? "CO_SELECTED"
+        : eligible.includes(label) ? "NOT_CO_SELECTED" : "NO_ELIGIBLE_PACKET" }));
+    const calls = Object.keys(DOMAINS).map((domain) => requests.filter((batch) => batch.domain === domain).length);
+    t.diagnostic(JSON.stringify({ scope, mode, queued: false, admissionStatus: admission.status,
+      blockedPlanReasons: admission.adaptiveDomain.blockedPlanReasons, p95InputTokens: plan.feasibility.p95InputTokens, calls }));
+    return { material: compare(materialPairs), unrelated: compare(unrelatedPairs), calls };
+  }
   const client = new PlanningClient({ policy, budget, transport: emptyTransport });
   assert.equal(admission.status, "NOT_RULED_OUT");
+  if (plan) assert.ok(!plan.feasibility.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED"));
   const result = await executeCognitiveRun(structuredClone(run), { ...options, client });
   const requests = client.requests.filter(({ domain }) => domain);
   assert.equal(requests.length, admission.minimumCalls.DOMAIN_ASSESSMENT);

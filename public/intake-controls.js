@@ -117,6 +117,16 @@ const blockedBatchReasons = {
   DOMAIN_REQUEST_TOO_LARGE: "At least one batch exceeds the request-size limit."
 };
 
+function domainInputTargetSentence(adaptiveDomain) {
+  if (!adaptiveDomain?.blockedPlanReasons?.includes("DOMAIN_INPUT_TARGET_EXCEEDED")) return "";
+  const measured = adaptiveDomain.p95InputTokens;
+  const target = adaptiveDomain.inputTarget;
+  const measuredText = Number.isSafeInteger(measured) && Number.isSafeInteger(target) && measured > target
+    ? `Domain request p95 is ${measured} estimated input tokens, above the ${target} target.`
+    : "The domain request p95 exceeds the input target.";
+  return `${measuredText} Raising call, token, or time caps does not clear this block.`;
+}
+
 export function describeAnalysisAdmissionRejection(value, httpStatus) {
   if (httpStatus !== 409 || value?.failureCode !== "COGNITIVE_PLAN_INFEASIBLE") return null;
   const details = new Set();
@@ -144,6 +154,8 @@ export function describeAnalysisAdmissionRejection(value, httpStatus) {
     for (const reason of Array.isArray(reasons) ? reasons : []) {
       if (typeof reason === "string" && Object.hasOwn(blockedBatchReasons, reason)) details.add(blockedBatchReasons[reason]);
     }
+    const inputTarget = domainInputTargetSentence(feasibility.adaptiveDomain);
+    if (inputTarget) details.add(inputTarget);
   }
   return [
     "Analysis was not queued. This request did not send assessment evidence to providers or produce a readiness recommendation.",

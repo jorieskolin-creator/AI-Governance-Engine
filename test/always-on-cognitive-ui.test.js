@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { budgetReviewWorkSummary, renderBudgetDomainWork, renderBudgetScenarioDetails, renderPartialBudgetReview } from "../public/budget-review-work.js";
+import { budgetInputTargetNotice, budgetReviewWorkSummary, renderBudgetDomainWork, renderBudgetScenarioDetails, renderPartialBudgetReview } from "../public/budget-review-work.js";
 import { describeAnalysisAdmissionRejection, describeAssessmentBoundFiles, intakeSourceReferences, renderIntakeAcquisitionSummary, renderProjectRootReview, renderProposalPreview } from "../public/intake-controls.js";
 import { REPOSITORY_SCOPE_VERSION } from "../public/upload-types.js";
 import { createPreflight, publicPreflightView } from "../src/cognitive/preflight.js";
@@ -49,6 +49,20 @@ test("prequeue wording distinguishes planned limits from attempts, preserves sco
   assert.match(describeAnalysisAdmissionRejection({ failureCode: value.failureCode, detail: value.detail }, 409), /did not pass the admission check/);
   assert.equal(describeAnalysisAdmissionRejection({ ...value, failureCode: "OTHER_CONFLICT" }, 409), null);
   assert.equal(describeAnalysisAdmissionRejection(value, 503), null);
+  const inputTarget = describeAnalysisAdmissionRejection({
+    failureCode: "COGNITIVE_PLAN_INFEASIBLE",
+    feasibility: { status: "DOES_NOT_FIT", violations: [], adaptiveDomain: {
+      blockedPlanReasons: ["DOMAIN_INPUT_TARGET_EXCEEDED"], p95InputTokens: 8400, inputTarget: 8000
+    } }
+  }, 409);
+  assert.match(inputTarget, /Domain request p95 is 8400 estimated input tokens, above the 8000 target/);
+  assert.match(inputTarget, /Raising call, token, or time caps does not clear this block/);
+  assert.match(inputTarget, /Keep relevant evidence in scope/);
+  assert.equal(budgetInputTargetNotice({
+    planBlocks: ["DOMAIN_INPUT_TARGET_EXCEEDED"], domainInput: { p95InputTokens: 8400, inputTarget: 8000 }
+  }), "Domain request p95 is 8400 estimated input tokens, above the 8000 target. Raising call, token, or time caps does not clear this block.");
+  assert.equal(budgetInputTargetNotice({ planBlocks: [] }), "");
+  assert.match(app, /budgetInputTargetNotice\(preview\)/);
 });
 
 test("GenAI Intake proposals are optional and require an explicit safe-summary request", () => {

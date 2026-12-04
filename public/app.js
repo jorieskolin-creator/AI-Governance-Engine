@@ -1,5 +1,5 @@
 import { assessmentStatusRows, criterionOutcomesMarkup, playbookAvailabilityMessage, renderAssuranceSummary, standaloneReportHtml } from "/report.js";
-import { budgetReviewWorkSummary, budgetScenarioNames, budgetScenarioOutcome, renderBudgetDomainWork, renderBudgetScenarioDetails, renderBudgetScenarioList, renderPartialBudgetReview } from "/budget-review-work.js";
+import { budgetInputTargetNotice, budgetReviewWorkSummary, budgetScenarioNames, budgetScenarioOutcome, renderBudgetDomainWork, renderBudgetScenarioDetails, renderBudgetScenarioList, renderPartialBudgetReview } from "/budget-review-work.js";
 import {
   binaryMimeTypes, MACOS_METADATA_REASON, previewRepositorySelection, readReviewedRepositoryFiles,
   REPOSITORY_SCOPE_VERSION, repositoryFileSelection
@@ -1708,6 +1708,8 @@ function requestBudgetChoice(preview, runId, snapshotHash) {
     message.push(`${budgetReviewWorkSummary(preview)} Elapsed time and response-dependent requests are estimates.`);
     if (preview.unboundItemCount) message.push(`${preview.unboundItemCount} items lack a local evidence binding.`);
     for (const { domain, reason, itemCount } of preview.batchesBlocked) message.push(`Domain ${domain}, ${itemCount} items · ${label(reason)}`);
+    const inputTarget = budgetInputTargetNotice(preview);
+    if (inputTarget) message.push(inputTarget);
     $("budget-review-status").textContent = message.join(" · ");
     $("budget-review-details").replaceChildren(...renderBudgetScenarioDetails(el, scenario, preview.limits));
     continueButton.disabled = !canContinue();

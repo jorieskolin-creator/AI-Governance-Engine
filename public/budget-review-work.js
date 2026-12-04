@@ -18,6 +18,16 @@ const omissionReasons = {
 
 const count = (value, label) => `${value.toLocaleString()} ${label}${value === 1 ? "" : "s"}`;
 
+export function budgetInputTargetNotice(preview) {
+  if (!preview?.planBlocks?.includes("DOMAIN_INPUT_TARGET_EXCEEDED")) return "";
+  const measured = preview.domainInput?.p95InputTokens;
+  const target = preview.domainInput?.inputTarget;
+  const measuredText = Number.isSafeInteger(measured) && Number.isSafeInteger(target) && measured > target
+    ? `Domain request p95 is ${measured} estimated input tokens, above the ${target} target.`
+    : "The domain request p95 exceeds the input target.";
+  return `${measuredText} Raising call, token, or time caps does not clear this block.`;
+}
+
 export const budgetScenarioNames = { NONE: "No extra attempts", HALF: "Half of extra attempts", MAXIMUM: "Maximum extra attempts" };
 export const budgetScenarioOutcome = ({ status }) => ({ FITS_DEFAULT: "Fits default caps", HIGHER_BUDGET_REQUIRED: "Fits within higher caps", BLOCKED: "Unavailable" })[status];
 
@@ -155,6 +165,8 @@ function renderPartialForecast(el, forecast, onApprove) {
   for (const { domain, reason, itemCount } of forecast.batchesBlocked) {
     result.append(el("p", "field-hint", `Domain ${domain} remains blocked · ${count(itemCount, "item")} · ${blockReasons[reason] ?? reason}`));
   }
+  const inputTarget = budgetInputTargetNotice(forecast);
+  if (inputTarget) result.append(el("p", "field-hint", inputTarget));
   for (const [stage, { calls, tokens }] of Object.entries(forecast.holds)) {
     result.append(el("p", "field-hint", `${budgetScopeLabel(stage)} reserve · ${count(calls, "call")} · ${tokens.toLocaleString()} tokens`));
   }
@@ -273,9 +285,10 @@ export function renderPartialBudgetReview(el, preview, { requestForecast, isCurr
       result.append(renderPartialForecast(el, forecast, (approval) => {
         if (awaiting()) onApprove(approval);
       }));
+      const inputTarget = budgetInputTargetNotice(forecast);
       status.textContent = forecast.scenarios.some(({ candidateLimits }) => candidateLimits)
         ? "Review the deferrals and select a partial budget scenario."
-        : "No budget scenario is available for this scope.";
+        : inputTarget || "No budget scenario is available for this scope.";
     } catch (error) {
       if (awaiting()) status.textContent = error.message;
     } finally {

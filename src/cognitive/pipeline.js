@@ -909,7 +909,11 @@ function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDom
     knowledge, policy, budget: budget.view(), domainConcurrency, maxDomainClaimsPerBatch
   }) : null);
   const domainBatches = adaptivePlan ? adaptivePlan.feasibility.requiredPrimaryCalls : fixedDomainCallCount(run, knowledge, sourceUnits);
-  const blockedPlanReasons = adaptivePlan ? unique(adaptivePlan.batches.filter(({ status }) => status === "BLOCKED").map(({ reason }) => reason)) : [];
+  const inputTargetExceeded = adaptivePlan?.feasibility.issues.includes("DOMAIN_INPUT_TARGET_EXCEEDED") === true;
+  const blockedPlanReasons = adaptivePlan ? unique([
+    ...adaptivePlan.batches.filter(({ status }) => status === "BLOCKED").map(({ reason }) => reason),
+    ...(inputTargetExceeded ? ["DOMAIN_INPUT_TARGET_EXCEEDED"] : [])
+  ]) : [];
   // The adaptive plan uses local bindings only; fixed-mode semantic routing can degrade to local routing.
   const minimumCalls = { SOLUTION_UNDERSTANDING: 1, DOMAIN_ASSESSMENT: domainBatches, SYNTHESIS: 1, FACT_CHECK: 1 };
   const violations = [];
@@ -952,7 +956,8 @@ function prepareCognitiveAdmission(run, { knowledge, policy, budget, adaptiveDom
     manifestHash: adaptivePlan.manifestHash ?? adaptivePlan.proposalHash, candidateClaimBound, blockedPlanReasons,
     noEvidenceWorkItems: adaptivePlan.batches.filter(({ status }) => status === "NO_ROUTED_EVIDENCE")
       .reduce((count, { workItemIds }) => count + workItemIds.length, 0),
-    primaryReservedTokens: adaptivePlan.feasibility.primaryTokens, allEligibleAttempts: adaptivePlan.feasibility.allEligibleAttempts
+    primaryReservedTokens: adaptivePlan.feasibility.primaryTokens, allEligibleAttempts: adaptivePlan.feasibility.allEligibleAttempts,
+    p95InputTokens: adaptivePlan.feasibility.p95InputTokens, inputTarget: adaptivePlan.feasibility.limits.inputTarget
   } : null;
   const feasibility = { status: violations.length || blockedPlanReasons.length ? "DOES_NOT_FIT" : "NOT_RULED_OUT",
     minimumCalls: { RUN: total, ...minimumCalls },
@@ -965,9 +970,18 @@ export function checkCognitiveAdmission(run, options, partialPlan) {
   return prepareCognitiveAdmission(run, options, partialPlan).feasibility;
 }
 
+function domainInputTargetDetail(adaptiveDomain) {
+  const measured = Number.isSafeInteger(adaptiveDomain?.p95InputTokens) ? String(adaptiveDomain.p95InputTokens) : "the measured";
+  const target = Number.isSafeInteger(adaptiveDomain?.inputTarget) ? String(adaptiveDomain.inputTarget) : "8000";
+  return `Domain request p95 is ${measured} estimated input tokens, above the ${target} target.`;
+}
+
 export function assertCognitiveFeasibility(feasibility) {
   if (feasibility.status === "NOT_RULED_OUT") return;
   const violation = feasibility.violations[0];
+  const reasons = feasibility.adaptiveDomain?.blockedPlanReasons ?? [];
+  const inputTargetExceeded = reasons.includes("DOMAIN_INPUT_TARGET_EXCEEDED");
+  const onlyInputTarget = inputTargetExceeded && !violation && reasons.every((reason) => reason === "DOMAIN_INPUT_TARGET_EXCEEDED");
   let detail = "A required batch cannot be rendered with its evidence and independent provider routes.";
   if (violation) {
     const { stage, metric, required, limit } = violation;
@@ -979,7 +993,12 @@ export function assertCognitiveFeasibility(feasibility) {
     }[metric] ?? "reserved request tokens";
     detail = `${scope}: requires at least ${required} ${resource}; limit ${limit}.`;
   }
-  throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${detail} Review a narrower assessment scope or request a separately approved allowance.`), {
+  if (onlyInputTarget) detail = domainInputTargetDetail(feasibility.adaptiveDomain);
+  else if (inputTargetExceeded) detail = `${detail} ${domainInputTargetDetail(feasibility.adaptiveDomain)}`;
+  const scopeRemedy = "Review a narrower assessment scope or request a separately approved allowance.";
+  const inputRemedy = "Raising call, token, or time caps does not clear this block.";
+  const remedy = onlyInputTarget ? inputRemedy : inputTargetExceeded ? `${scopeRemedy} ${inputRemedy}` : scopeRemedy;
+  throw Object.assign(new Error(`Analysis cannot fit the configured budget. ${detail} ${remedy}`), {
     statusCode: 409, failureCode: "COGNITIVE_PLAN_INFEASIBLE", feasibility
   });
 }

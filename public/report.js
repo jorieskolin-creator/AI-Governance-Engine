@@ -89,11 +89,17 @@ function criterionCoverage(pkg) {
     || searchScopes.get(itemSearchKey(domain, objectId)) === "NO_RELEVANT_EVIDENCE_PACKET")) {
     return "No eligible evidence was routed for domain assessment. This does not establish absence or a pass.";
   }
-  const unknown = mandatory.filter(({ status }) => status === "UNKNOWN").length;
+  const searchedEmpty = ({ status, evidenceStatus }) => evidenceStatus === "NO_EVIDENCE_FOUND" && (status === "UNKNOWN" || status === "ASSESSED");
+  const unknown = mandatory.filter((item) => item.status === "UNKNOWN" || (item.status === "ASSESSED" && item.evidenceStatus === "NO_EVIDENCE_FOUND")).length;
   const failed = mandatory.filter(({ status }) => status === "FAILED").length;
   const humanReview = mandatory.length - machine.length;
-  const deferrals = deferred ? ` (${deferred} deferred by approved scope)` : "";
-  return `${mandatory.length} mandatory item(s): ${unknown} unknown${deferrals}, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
+  const searched = mandatory.filter(searchedEmpty).length;
+  const notes = [
+    searched ? `${searched} searched with no retained result` : "",
+    deferred ? `${deferred} deferred by approved scope` : ""
+  ].filter(Boolean);
+  const note = notes.length ? ` (${notes.join("; ")})` : "";
+  return `${mandatory.length} mandatory item(s): ${unknown} unknown${note}, ${failed} failed, ${humanReview} require human interpretation. Coverage does not establish assurance.`;
 }
 
 const criterionMappings = {
@@ -138,7 +144,7 @@ export function criterionOutcomeRows(pkg) {
     else if (status === "ASSESSED" && evidenceStatus === "CLAIM_PROPOSED") {
       if (locked.has(criterionKey(domain, kind, objectId))) outcome = "Independently verified work recorded";
       else outcome = Array.isArray(cognitive.lockedFindings) ? "Provisional claim — no locked finding" : "Claim proposed — lock outcome not recorded";
-    } else if (status === "ASSESSED" && evidenceStatus === "NO_EVIDENCE_FOUND") {
+    } else if (evidenceStatus === "NO_EVIDENCE_FOUND" && (status === "UNKNOWN" || status === "ASSESSED")) {
       outcome = scope === "BOUNDED_EVIDENCE_BATCH" ? "Searched in a bounded batch — no supported result retained"
         : "No supported result recorded — search not established";
     }

@@ -7,6 +7,8 @@ import {
 } from "../src/cognitive/integrity.js";
 import { buildActionGroundingRecords, selectPlaybookActions } from "../src/core/playbook-engine.js";
 import { assessAntiPatterns } from "../src/core/assessment.js";
+import { evaluateHardGates } from "../src/core/hard-gates.js";
+import { calculateReadiness } from "../src/core/readiness.js";
 import { ModelBudget, StructuredModelClient } from "../src/cognitive/provider-client.js";
 import { modelPolicy as createModelPolicy, requiredGovernanceProviders } from "../src/cognitive/model-policy.js";
 import { cancellationError } from "../src/cognitive/failure-policy.js";
@@ -68,13 +70,28 @@ test("coverage is object-level and cannot be satisfied by one parent claim", () 
   assert.equal(complete.complete, true);
 });
 
-test("a searched object with no evidence is assessed but cannot become control support", () => {
-  const dossier = { currentStage: "DESIGN_AND_DEVELOPMENT", targetStage: "DESIGN_AND_DEVELOPMENT" };
+test("a searched object with no retained claim stays unknown and does not clear the incomplete assessment", () => {
+  const base = { currentStage: "DESIGN_AND_DEVELOPMENT", classification: {}, agent: {}, data: {} };
   const objectIds = ["REQ-D3", "FND-D3-REQ", "CTRL-D3", "Q-D3", "SC-D3", "FND-D3-001", "AP-D3", "AT-D3", "FND-AP-D3-001"];
-  const matrix = buildAssessmentCoverageMatrix(knowledge, dossier, [], [{ domain: "D", status: "COMPLETED", assessmentResults: objectIds.map((objectId) => ({ objectId, status: "NO_EVIDENCE_FOUND" })) }]);
-  assert.equal(matrix.complete, true);
-  assert.ok(matrix.entries.every((item) => item.status === "ASSESSED"));
-  assert.ok(matrix.entries.every((item) => item.evidenceStatus === "NO_EVIDENCE_FOUND"));
+  const matrix = buildAssessmentCoverageMatrix(knowledge, { ...base, targetStage: "DESIGN_AND_DEVELOPMENT" }, [], [{ domain: "D", status: "COMPLETED", assessmentResults: objectIds.map((objectId) => ({ objectId, status: "NO_EVIDENCE_FOUND", scope: "BOUNDED_EVIDENCE_BATCH" })) }]);
+  assert.equal(matrix.complete, false);
+  assert.equal(matrix.counts.ASSESSED, 0);
+  assert.ok(matrix.entries.every((item) => item.status === "UNKNOWN" && item.evidenceStatus === "NO_EVIDENCE_FOUND"));
+  const claimed = buildAssessmentCoverageMatrix(knowledge, { ...base, targetStage: "DESIGN_AND_DEVELOPMENT" }, [claim()], [{ domain: "D", status: "COMPLETED", assessmentResults: objectIds.map((objectId) => ({ objectId, status: "NO_EVIDENCE_FOUND" })) }]);
+  assert.equal(claimed.entries.find((item) => item.objectId === "CTRL-D3").status, "ASSESSED");
+  assert.equal(claimed.entries.find((item) => item.objectId === "CTRL-D3").evidenceStatus, "CLAIM_PROPOSED");
+  assert.equal(claimed.complete, false);
+  const publication = evaluatePublicationGate({ coverageMatrix: matrix, findingLockRecords: [], unresolvedClaims: [], factCheckIntegrity: { valid: true }, narrative: { items: [] }, actionGroundingRecords: [], integrityIncidents: [], reanalysisTrace: [] });
+  assert.equal(publication.status, "REPORT_WITH_LIMITATIONS");
+  assert.deepEqual(publication.limitations, ["ASSESSMENT_COVERAGE_INCOMPLETE"]);
+  const input = { registryFindings: [], controlAssessments: [], applicability: [], evidence: [], cognitiveCoverage: { required: true, complete: false, failedStages: ["ASSESSMENT_COVERAGE_INCOMPLETE"] } };
+  for (const [targetStage, outcome] of [["DESIGN_AND_DEVELOPMENT", "HUMAN_REVIEW_REQUIRED"], ["DEPLOYMENT", "BLOCKED_IN_CURRENT_FORM"]]) {
+    const gates = evaluateHardGates({ ...input, dossier: { ...base, targetStage } });
+    assert.equal(gates.filter(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE").length, 1);
+    const readiness = calculateReadiness([], [], gates);
+    assert.equal(readiness.outcome, outcome);
+    assert.equal(readiness.dimensions.controlAssurance, 0);
+  }
 });
 
 test("the governance route requires all three server-side provider credentials", () => {

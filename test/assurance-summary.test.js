@@ -102,6 +102,28 @@ test("the Workspace and reports distinguish approved deferrals from stopped or u
   }
 });
 
+test("searched-empty results stay in the headline and are not shown as a successful assessment", () => {
+  const entry = (objectId, status, evidenceStatus) => ({ objectId, domain: "D", kind: "CONTROL", mandatory: true, title: objectId, status, evidenceStatus });
+  const coverageMatrix = { entries: [
+    entry("new-empty", "UNKNOWN", "NO_EVIDENCE_FOUND"),
+    entry("old-empty", "ASSESSED", "NO_EVIDENCE_FOUND"),
+    entry("unrouted", "UNKNOWN", "NO_LOCAL_WORK_ITEM_EVIDENCE_BINDING"),
+    entry("deferred", "UNKNOWN", "DEFERRED_BY_SCOPE")
+  ] };
+  const pkg = {
+    cognitive: { coverage: { complete: false, itemSearchScopes: [{ domain: "D", objectId: "new-empty", scope: "BOUNDED_EVIDENCE_BATCH" }] }, coverageMatrix },
+    coverageMatrix
+  };
+  const rows = Object.fromEntries(criterionOutcomeRows(pkg).map((row) => [row.objectId, row.outcome]));
+  assert.equal(rows["new-empty"], "Searched in a bounded batch — no supported result retained");
+  assert.equal(rows["old-empty"], "No supported result recorded — search not established");
+  assert.equal(rows.unrouted, "No local evidence binding for this item");
+  assert.equal(rows.deferred, "Deferred by approved assessment scope");
+  const headline = Object.fromEntries(assessmentStatusRows(pkg))["Evidence coverage"];
+  assert.match(headline, /4 mandatory item\(s\): 4 unknown \(2 searched with no retained result; 1 deferred by approved scope\), 0 failed/);
+  assert.match(headline, /Coverage does not establish assurance/);
+});
+
 test("deployment targets use the production boundary label", async () => {
   const result = await assessSolution(request({ dossier: { targetStage: "DEPLOYMENT" } }));
   assert.equal(result.transitionBoundary.label, "Deterministic Production Boundary");

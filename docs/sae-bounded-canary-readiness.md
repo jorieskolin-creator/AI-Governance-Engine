@@ -12,12 +12,13 @@ The pinned Juniper A1 and D2 partial assessment meets its offline sizing and bud
 |---|---|
 | Knowledge Base manifest | `e1aa5f0c559535ef160fa99b6014e7bf269d6375b93ec627af7c88c6e69370b0` |
 | Acquisition manifest | `162b006b9dc09b95e107ee25018ed6caa68b73614a84c3fce9aae341464254cc` |
-| Confirmed Intake snapshot | `1d8034ba74ef13cb2bc899a76f70b56b7bd217aac64f95c234115f60423c1eb2` |
-| Execution packet manifest | `d6bd83d6a9a783d9f7cf0b59604885abd43a0cc852e4690843f0b666697e62ac` |
-| Full work plan | `ba36c7b29ba166771483880b4aeced73de4ca23f6da988c27d1cb0b2f107c7af` |
-| Partial proposal | `f3269d954e75f1e47bd9995e579f0171338075f0e72bade751f542bccf95b8aa` |
-| Reviewed forecast | `1034357d83548b77d444810e444151bceffaa726eb1376ebc6dca854bccd31c6` |
+| Confirmed Intake snapshot | `e2f9f9fe1deb69b1242501ce58293acbd3ea9ed157cadc9156ddd6b7c27363b4` |
+| Execution packet manifest | `d57818994b8860f4f0f8acbe04f33516cd724aaa129f3d8f7727866e9f9989f1` |
+| Full work plan | `d2b09b1c2cdc0793f4118009627c70af072406dfec52f90fff11ddae997ec49c` |
+| Partial proposal | `e723fb6fe3dd2ee2198993a18a4e9a574627e8adac0bdf71edecf9ae5400e4a0` |
+| Reviewed forecast | `5ea1eafff4a694d6c79363cde349842112587787bf94ef95276c30f7a50bb9ec` |
 | Configured routes | `2eb7c6dd21a52337e5584e186795be1ec1542f1e4503aa44fb533601282c15b9` |
+| Simulated approval | `9ff2ca10181d31e15614a1ef9d0f7303362fd0bb901bc7f6f4e1dc2f422374e9` |
 
 These are reproducible reference hashes for the fixture's fixed clock and confirmer. A fresh canary must bind its own run and snapshot to its forecast and approval. Rebuild and compare the fixture, policy, selected work, evidence bindings and limits before approving it. A changed model ID, packet selection or scope requires a new forecast and review.
 
@@ -55,7 +56,7 @@ Propose a combined maximum of USD 15 for one isolated run. Verify the exact acco
 
 Evaluate the retained scope by checking exact sent-unit citations and source hashes, the distinction between the competing A1 declarations, the D2 record's scope and assurance ceiling, independent reviews where applicable, publication disposition and visible deferrals. Record per-stage calls and elapsed times, domain-attempt latency and sample count, actual model identity, reported and estimated usage, available reasoning splits, and any truncation or timeout. A run with two primary batches provides a latency sample for this scope. It cannot establish production p95.
 
-Full Juniper still blocks under the default whole-run budget and estimates 8,400 input tokens at p95. The B2 batch alone reaches 8,106 on its largest eligible repair, which excluded it from this scope. The augmented D4 row experiment still exceeds its primary reservation target by 12,448 tokens and needs separate output-quality validation. The A1 and D2 candidate leaves all three findings open. Keep the executable renderer and existing defaults for this candidate. Follow-up policy changes need separate evidence and approval. [Juniper budget replay](sae-juniper-reviewed-budget-replay.md) · [D4 measurements](sae-step-d4-domain-request-sizing.md)
+Full Juniper still blocks under the default whole-run budget and estimates 8,400 input tokens at p95. The B2 batch alone reaches 8,106 on its largest eligible repair, which excluded it from this scope. The augmented D4 row experiment still exceeds its primary reservation target by 12,448 tokens and needs separate output-quality validation. The candidate uses the executable renderer and current stage defaults. Follow-up policy changes need separate evidence and approval. [Juniper budget replay](sae-juniper-reviewed-budget-replay.md) · [D4 measurements](sae-step-d4-domain-request-sizing.md)
 
 Reproduce the candidate offline with:
 

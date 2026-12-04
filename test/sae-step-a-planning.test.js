@@ -371,7 +371,9 @@ test("offline canary readiness replays the pinned Juniper A1 and D2 scope under 
   const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline canary fixture cannot fetch"); });
   const acquired = await acquire(false);
   const { run } = acquired;
+  t.mock.timers.enable({ apis: ["Date"], now });
   const { unitLabels } = await approve(acquired);
+  t.mock.timers.reset();
   const knowledge = await loadKnowledgeSnapshot({ manifestUrl: "" });
   const budget = new ModelBudget({ maxCalls: 14, maxTokens: 400_000, maxMs: 420_000 }).view();
   const limits = budgetReviewLimits(budget);

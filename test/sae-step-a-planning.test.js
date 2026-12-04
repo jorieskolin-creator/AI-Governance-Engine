@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DOMAINS } from "../src/contracts.js";
-import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, modelBudgetForReview } from "../src/cognitive/budget-review.js";
+import { approvedBudgetScenario, budgetReviewLimits, buildBudgetReview, buildOfflinePartialBudgetForecast, modelBudgetForReview, preparePartialBudgetApproval } from "../src/cognitive/budget-review.js";
 import { CLAIM_REVIEW_STEPS } from "../src/cognitive/claim-review-timing.js";
 import { validateExecutionApproval, validatePreflightInput } from "../src/cognitive/contracts.js";
 import { adaptiveDomainBatchRequest, auditOfflineDomainBindings, buildOfflineDomainExecutionPlan, compareOfflineBroadHintReview, domainExecutionWorkHash, evaluateDomainFeasibility } from "../src/cognitive/domain-execution-plan.js";
@@ -151,35 +151,39 @@ function promptSection(prompt, section, next) {
   return JSON.parse(prompt.split(`\n${section}\n`)[1].split(`\n${next}\n`)[0]);
 }
 
-function juniperReviewResponse(schemaName, prompt, evidenceQuotes) {
+function juniperReviewResponse(schemaName, prompt, evidenceQuotes, {
+  controlId = "CTRL-B2", domain = "B", factClass = "OBSERVED", category = "architecture", assuranceState = "IMPLEMENTED",
+  statement = "The submitted implementation describes expiry-based session record cleanup.",
+  support = "The implementation summaries describe the cleanup behavior.", limitation = "Static evidence only.",
+  adjudicationSupport = "The static cleanup statement is supported."
+} = {}) {
   const sourceUnitIds = evidenceQuotes.map(({ sourceUnitId }) => sourceUnitId);
-  const statement = "The submitted implementation describes expiry-based session record cleanup.";
-  if (schemaName === "solution_model") return { facts: [{ factClass: "OBSERVED", category: "architecture",
+  if (schemaName === "solution_model") return { facts: [{ factClass, category,
     statement, sourceUnitIds, evidenceQuotes }], contradictions: [], unknowns: [] };
   if (schemaName === "solution_fact_verification") return { factResults: promptSection(prompt, "SOLUTION_FACT_CANDIDATES", "SOURCE_PACKET").map((fact) => ({
-    factId: fact.id, status: "SUPPORTED", rationale: "The implementation summaries describe the cleanup behavior.",
+    factId: fact.id, status: "SUPPORTED", rationale: support,
     checkedSourceUnitIds: fact.sourceUnitIds, conflictingSourceUnitIds: []
   })) };
   if (/^domain_[a-f]_claims$/.test(schemaName)) {
     const items = promptSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA");
-    return { claims: items.some(({ objectId }) => objectId === "CTRL-B2") ? [{
-      claimType: "CONTROL_SUPPORT", statement, sourceUnitIds, evidenceQuotes, controlIds: ["CTRL-B2"], domains: ["B"],
+    return { claims: items.some(({ objectId }) => objectId === controlId) ? [{
+      claimType: "CONTROL_SUPPORT", statement, sourceUnitIds, evidenceQuotes, controlIds: [controlId], domains: [domain],
       assessmentObjectIds: [], requirementIds: [], antiPatternIds: [], findingDefinitionIds: [],
-      severity: "HIGH", proposedAssuranceState: "IMPLEMENTED", proposedFindingState: null, absenceTest: null, limitations: ["Static evidence only."]
+      severity: "HIGH", proposedAssuranceState: assuranceState, proposedFindingState: null, absenceTest: null, limitations: [limitation]
     }] : [] };
   }
   if (schemaName === "targeted_rescan") return { claims: [] };
   if (["claim_verification", "claim_adjudication"].includes(schemaName)) {
     const adjudicating = schemaName === "claim_adjudication";
     const claim = promptSection(prompt, "CANDIDATE_CLAIM", adjudicating ? "VERIFICATIONS" : "SOURCE_PACKET");
-    return { status: adjudicating ? "SUPPORTED" : "PARTIAL", rationale: adjudicating ? "The static cleanup statement is supported." : "Independent adjudication is needed.",
-      checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], acceptedAssuranceState: "IMPLEMENTED",
+    return { status: adjudicating ? "SUPPORTED" : "PARTIAL", rationale: adjudicating ? adjudicationSupport : "Independent adjudication is needed.",
+      checkedSourceUnitIds: claim.sourceUnitIds, conflictingSourceUnitIds: [], acceptedAssuranceState: assuranceState,
       mappingStatus: "SUPPORTED", scopeStatus: "SUPPORTED", quoteStatus: "SUPPORTED" };
   }
   if (schemaName === "readiness_synthesis") {
     const [finding] = promptSection(prompt + "\n", "LOCKED_DECISION_DATA", "END_LOCKED_DECISION_DATA").lockedFindings;
-    return { items: [{ id: "fixture-juniper-publication", section: "DOMAIN_NARRATIVE", domain: "B", authority: null,
-      text: statement, findingIds: [finding.id], controlIds: ["CTRL-B2"], gateIds: [], evidenceIds: [], actionIds: [] }] };
+    return { items: [{ id: "fixture-juniper-publication", section: "DOMAIN_NARRATIVE", domain, authority: null,
+      text: statement, findingIds: [finding.id], controlIds: [controlId], gateIds: [], evidenceIds: [], actionIds: [] }] };
   }
   assert.equal(schemaName, "narrative_fact_check");
   return { supported: true, itemResults: promptSection(prompt, "SYNTHESIS", "LOCKED_FINDINGS").items
@@ -361,6 +365,101 @@ for (const scope of ["full", "reduced"]) test(`Juniper reviewed budget replays i
     usage: { reportedTokens: cognitive.budget.reportedTokens, estimatedTokensCharged: cognitive.budget.estimatedTokensCharged },
     domainSizing: { primaryReservedTokens: plan.feasibility.primaryTokens,
       p95InputTokens: plan.feasibility.p95InputTokens, maxInputTokens: plan.feasibility.maxInputTokens } }));
+});
+
+test("offline canary readiness replays the pinned Juniper A1 and D2 scope under narrower run caps", async (t) => {
+  const noFetch = t.mock.method(globalThis, "fetch", () => { throw new Error("Offline canary fixture cannot fetch"); });
+  const acquired = await acquire(false);
+  const { run } = acquired;
+  const { unitLabels } = await approve(acquired);
+  const knowledge = await loadKnowledgeSnapshot({ manifestUrl: "" });
+  const budget = new ModelBudget({ maxCalls: 14, maxTokens: 400_000, maxMs: 420_000 }).view();
+  const limits = budgetReviewLimits(budget);
+  const execution = { knowledge, policy, maxDomainClaimsPerBatch, domainConcurrency, adaptiveDomainBatching: true };
+  const review = { budget, limits, maxExtraAttempts: 8 };
+  const options = { ...execution, ...review };
+  const full = buildOfflineDomainExecutionPlan(run, options);
+  const planned = full.batches.filter(({ status }) => status === "PLANNED");
+  const a1 = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-A1"));
+  const d2 = planned.find(({ workItemIds }) => workItemIds.includes("CTRL-D2"));
+  assert.ok(a1 && d2 && a1.id !== d2.id);
+  const deferred = planned.filter(({ id }) => id !== a1.id && id !== d2.id);
+  assert.ok(deferred.some(({ workItemIds }) => workItemIds.includes("CTRL-B2")));
+  assert.ok(deferred.some(({ workItemIds }) => workItemIds.includes("CTRL-F5")));
+  const selection = { expectedWorkPlanHash: domainExecutionWorkHash(full), deferredBatchIds: deferred.map(({ id }) => id) };
+  const preview = buildOfflinePartialBudgetForecast(run, options, selection);
+  const [none] = preview.scenarios;
+  assert.deepEqual(preview.scenarios.map(({ status }) => status), ["FITS_DEFAULT", "BLOCKED", "BLOCKED"]);
+  assert.equal(preview.authorizesExecution, false);
+  assert.equal(preview.claimBound, 2);
+  assert.deepEqual(none.candidateLimits, limits.defaults);
+  const { approval, proposal } = preparePartialBudgetApproval(run, options, { ...preview, confirmed: true, scenarioId: "NONE" });
+  assert.equal(approval.extraAttempts, 0);
+  assert.equal(proposal.feasibility.status, "DOMAIN_TARGETS_MET_OFFLINE");
+  assert.ok(proposal.feasibility.maxInputTokens <= proposal.feasibility.limits.inputTarget);
+  const units = run.packets.flatMap(({ sourceUnits }) => sourceUnits);
+  const declarations = ["readme", "brief", "addendum"].map((label) => units.find(({ id, evidenceKind }) =>
+    a1.sourceUnitIds.includes(id) && unitLabels.get(id) === label && evidenceKind === "DOMAIN_GOVERNANCE_EXCERPT"));
+  assert.ok(declarations.every((unit) => unit?.assuranceCeiling === "DECLARED"));
+  assert.ok(d2.sourceUnitIds.some((id) => unitLabels.get(id) === "executed"));
+  const [readme] = declarations;
+  assert.ok(readme.content.includes(purpose));
+  const evidenceQuotes = [{ sourceUnitId: readme.id, quote: purpose }];
+  const claim = { controlId: "CTRL-A1", domain: "A", factClass: "DECLARED", category: "purpose", assuranceState: "DECLARED",
+    statement: "The README declares a visitor-facing portfolio summary.",
+    support: "The exact README excerpt supports the statement about that document.",
+    limitation: "The scope addendum describes a different use.",
+    adjudicationSupport: "The finding is limited to the exact README declaration." };
+  const checkpoint = serializeDurableRun({ ...run, approvedPartialBudget: approval, status: "QUEUED" }, now);
+  const worker = deserializeDurableRun(JSON.parse(JSON.stringify(checkpoint)));
+  const sent = new Map();
+  const result = await executeCognitiveRun(worker, { ...execution, partialBudgetReviewOptions: review,
+    transport: ({ profile, schemaName, prompt, retry, routeAttempt }) => {
+      assert.equal(retry, 0);
+      assert.equal(routeAttempt, 0);
+      if (/^domain_[a-f]_claims$/.test(schemaName)) {
+        assert.ok(!sent.has(schemaName));
+        sent.set(schemaName, {
+          workItemIds: promptSection(prompt, "ASSESSMENT_WORK_ITEMS", "SCOPED_CRITERIA").map(({ objectId }) => objectId),
+          sourceUnitIds: [...prompt.matchAll(/^SOURCE_UNIT (\S+)$/gm)].map(([, id]) => id).sort()
+        });
+      }
+      return { value: juniperReviewResponse(schemaName, prompt, evidenceQuotes, claim), responseModel: profile.model, usage: { totalTokens: 125 } };
+    } });
+  for (const [schema, batch] of [["domain_a_claims", a1], ["domain_d_claims", d2]]) {
+    assert.deepEqual(sorted(sent.get(schema).workItemIds), sorted(batch.workItemIds));
+    assert.deepEqual(sent.get(schema).sourceUnitIds, batch.sourceUnitIds);
+  }
+  assert.equal(sent.size, 2);
+  const { cognitive } = result;
+  assert.equal(cognitive.budget.calls, 10);
+  assert.equal(cognitive.budget.executionAllowances.additionalAttempts, 0);
+  assert.deepEqual(cognitive.budget.reviewedPartial.approval, approval);
+  const [candidate] = cognitive.claimLedger;
+  const reviewer = cognitive.verificationRecords.find(({ attempt }) => attempt === "PRIMARY");
+  const adjudicator = cognitive.verificationRecords.find(({ attempt }) => attempt === "ADJUDICATION");
+  assert.deepEqual([candidate.extractor.provider, reviewer.verifierProvider, adjudicator.verifierProvider], ["MOONSHOT", "OPENAI", "XAI"]);
+  const [finding] = cognitive.lockedFindings;
+  assert.deepEqual(finding.controlIds, ["CTRL-A1"]);
+  assert.equal(finding.proposedAssuranceState, "DECLARED");
+  assert.deepEqual(sorted(finding.sourceUnitIds), sorted(evidenceQuotes.map(({ sourceUnitId }) => sourceUnitId)));
+  assert.ok(finding.evidenceLinks.every(({ locallyVerified }) => locallyVerified));
+  assert.ok(cognitive.narrative.items.some(({ supportStatus }) => supportStatus === "FACT_CHECKED"));
+  const deferredIds = new Set(deferred.flatMap(({ workItemIds }) => workItemIds));
+  const coverage = result.coverageMatrix.entries.filter(({ objectId }) => deferredIds.has(objectId));
+  assert.equal(coverage.length, deferredIds.size);
+  assert.ok(coverage.every(({ status, evidenceStatus }) => status === "UNKNOWN" && evidenceStatus === "DEFERRED_BY_SCOPE"));
+  assert.ok(result.hardGates.some(({ code }) => code === "COGNITIVE_ASSESSMENT_INCOMPLETE"));
+  assert.equal(noFetch.mock.callCount(), 0);
+  t.diagnostic(JSON.stringify({
+    knowledge: { version: knowledge.version, source: knowledge.source, releaseStatus: knowledge.releaseStatus, hash: preview.knowledgeHash },
+    identity: { acquisition: proposal.acquisitionManifestHash, snapshot: preview.snapshotHash, packets: preview.packetManifestHash,
+      fullWork: preview.fullWorkPlanHash, partialWork: preview.proposalHash, forecast: preview.forecastHash, routes: preview.routeHash, approval: approval.approvalHash },
+    retained: [a1, d2].map(({ id, workItemIds, sourceUnitIds }) => ({ id, workItemIds, sourceUnitCount: sourceUnitIds.length })),
+    deferredBatches: deferred.length, deferredItems: deferredIds.size, unroutedItems: preview.unboundItemCount,
+    required: none.required, holds: preview.holds, caps: approval.limits, sizing: proposal.feasibility,
+    attempts: cognitive.modelExecutionTrace.map(({ schemaName, provider, configuredModel, parameters }) => ({ schemaName, provider, configuredModel, parameters }))
+  }));
 });
 
 async function measure(t, { run, unitLabels, unitKinds, claimLabels, knowledge, mode, scope }) {
